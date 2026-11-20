@@ -1,0 +1,439 @@
+//! The serializable session ("show file") model.
+//!
+//! Sessions are stored as pretty-printed JSON so they can be diffed, kept in
+//! version control and repaired by hand at 2 a.m. before doors. Opaque plugin
+//! state is embedded as base64.
+
+use std::fmt;
+use std::path::Path;
+
+use base64::Engine as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::midi::MidiMapping;
+use crate::plugin::PluginDescriptor;
+
+/// Current session file format version.
+pub const SESSION_VERSION: u32 = 1;
+/// File extension of session files (without the dot).
+pub const SESSION_EXTENSION: &str = "olh";
+
+macro_rules! id_type {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(
+            Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub u64);
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0)
+            }
+        }
+    };
+}
+
+id_type!(
+    /// Identifies a chain within a session.
+    ChainId
+);
+id_type!(
+    /// Identifies a plugin slot within a session.
+    SlotId
+);
+id_type!(
+    /// Identifies a snapshot within a session.
+    SnapshotId
+);
+id_type!(
+    /// Identifies a cue within a session.
+    CueId
+);
+
+/// Opaque binary data, serialized as base64.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Blob(pub Vec<u8>);
+
+impl fmt::Debug for Blob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Blob({} bytes)", self.0.len())
+    }
+}
+
+impl Serialize for Blob {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Blob {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        base64::engine::general_purpose::STANDARD
+            .decode(text.as_bytes())
+            .map(Blob)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Where a route takes its signal from.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Source {
+    /// A hardware input channel (0-based).
+    Hardware { channel: u32 },
+    /// An output channel of a chain (post fader).
+    Chain { chain: ChainId, channel: u32 },
+}
+
+/// Where a route delivers its signal to.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Dest {
+    /// A hardware output channel (0-based).
+    Hardware { channel: u32 },
+    /// An input channel of a chain.
+    Chain { chain: ChainId, channel: u32 },
+}
+
+/// One connection in the patch matrix. Multiple routes into the same
+/// destination are summed.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Route {
+    pub from: Source,
+    pub to: Dest,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gain_db: f32,
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+impl Route {
+    pub fn new(from: Source, to: Dest) -> Self {
+        Self {
+            from,
+            to,
+            gain_db: 0.0,
+        }
+    }
+}
+
+/// A normalized parameter value, serialized as `[id, value]`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ParamValue(pub u32, pub f64);
+
+/// A plugin in a chain.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SlotState {
+    pub id: SlotId,
+    pub plugin: PluginDescriptor,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
+    /// Excluded from snapshot recall.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_safe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Blob>,
+}
+
+/// A serial chain of plugins with a fader on the end.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChainState {
+    pub id: ChainId,
+    pub name: String,
+    pub channels: u32,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
+    /// Excluded from snapshot recall.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_safe: bool,
+    #[serde(default)]
+    pub slots: Vec<SlotState>,
+}
+
+/// What one plugin looked like when a snapshot was taken.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SlotSnapshot {
+    pub slot: SlotId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
+    #[serde(default)]
+    pub params: Vec<ParamValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Blob>,
+}
+
+/// What one chain looked like when a snapshot was taken.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChainSnapshot {
+    pub chain: ChainId,
+    pub gain_db: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
+    #[serde(default)]
+    pub slots: Vec<SlotSnapshot>,
+}
+
+/// A global snapshot: the recallable state of every chain and plugin.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub id: SnapshotId,
+    pub name: String,
+    #[serde(default)]
+    pub chains: Vec<ChainSnapshot>,
+}
+
+/// An entry in the cue list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Cue {
+    pub id: CueId,
+    pub name: String,
+    /// Snapshot recalled when the cue fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<SnapshotId>,
+}
+
+/// How snapshots are applied to plugins.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallMode {
+    /// Set parameter values. Fast and glitch-free; the right choice for
+    /// recalling during a show.
+    #[default]
+    Parameters,
+    /// Restore the plugin's complete saved state. Covers things parameters
+    /// cannot (loaded impulse responses, internal presets) but may interrupt
+    /// audio while the plugin reloads.
+    FullState,
+}
+
+fn default_tempo() -> f64 {
+    120.0
+}
+
+/// A complete session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Session {
+    pub version: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_tempo")]
+    pub tempo_bpm: f64,
+    #[serde(default)]
+    pub recall_mode: RecallMode,
+    #[serde(default)]
+    pub chains: Vec<ChainState>,
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    #[serde(default)]
+    pub snapshots: Vec<Snapshot>,
+    #[serde(default)]
+    pub cues: Vec<Cue>,
+    #[serde(default)]
+    pub midi_mappings: Vec<MidiMapping>,
+    /// Next unused id; ids are never reused within a session.
+    #[serde(default)]
+    pub next_id: u64,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            version: SESSION_VERSION,
+            name: String::new(),
+            tempo_bpm: default_tempo(),
+            recall_mode: RecallMode::default(),
+            chains: Vec::new(),
+            routes: Vec::new(),
+            snapshots: Vec::new(),
+            cues: Vec::new(),
+            midi_mappings: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("could not read or write the session file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the session file is not valid: {0}")]
+    Format(#[from] serde_json::Error),
+    #[error("the session was saved by a newer version of OpenLiveHost (format {0})")]
+    TooNew(u32),
+}
+
+impl Session {
+    pub fn from_json(json: &str) -> Result<Self, SessionError> {
+        let session: Session = serde_json::from_str(json)?;
+        if session.version > SESSION_VERSION {
+            return Err(SessionError::TooNew(session.version));
+        }
+        Ok(session)
+    }
+
+    pub fn to_json(&self) -> Result<String, SessionError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, SessionError> {
+        Self::from_json(&std::fs::read_to_string(path)?)
+    }
+
+    /// Write the session atomically: a crash or power cut mid-save must
+    /// never leave a truncated show file behind.
+    pub fn save(&self, path: &Path) -> Result<(), SessionError> {
+        let json = self.to_json()?;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Largest id used anywhere in the session.
+    pub fn max_id(&self) -> u64 {
+        let mut max = 0;
+        for chain in &self.chains {
+            max = max.max(chain.id.0);
+            for slot in &chain.slots {
+                max = max.max(slot.id.0);
+            }
+        }
+        for snapshot in &self.snapshots {
+            max = max.max(snapshot.id.0);
+        }
+        for cue in &self.cues {
+            max = max.max(cue.id.0);
+        }
+        max
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::PluginFormat;
+
+    #[test]
+    fn blob_round_trips_as_base64() {
+        let blob = Blob(vec![0, 1, 2, 250, 255]);
+        let json = serde_json::to_string(&blob).unwrap();
+        assert_eq!(json, "\"AAEC+v8=\"");
+        assert_eq!(serde_json::from_str::<Blob>(&json).unwrap(), blob);
+    }
+
+    #[test]
+    fn session_round_trips_through_json() {
+        let session = Session {
+            name: "Friday".into(),
+            chains: vec![ChainState {
+                id: ChainId(1),
+                name: "Lead Vox".into(),
+                channels: 1,
+                gain_db: -3.0,
+                mute: false,
+                snapshot_safe: false,
+                slots: vec![SlotState {
+                    id: SlotId(2),
+                    plugin: PluginDescriptor {
+                        format: PluginFormat::AudioUnit,
+                        id: "aufx:dely:appl".into(),
+                        name: "AUDelay".into(),
+                        vendor: "Apple".into(),
+                        version: String::new(),
+                        category: String::new(),
+                        path: Default::default(),
+                        is_instrument: false,
+                    },
+                    bypass: true,
+                    snapshot_safe: false,
+                    state: Some(Blob(vec![1, 2, 3])),
+                }],
+            }],
+            routes: vec![
+                Route::new(
+                    Source::Hardware { channel: 0 },
+                    Dest::Chain {
+                        chain: ChainId(1),
+                        channel: 0,
+                    },
+                ),
+                Route {
+                    from: Source::Chain {
+                        chain: ChainId(1),
+                        channel: 0,
+                    },
+                    to: Dest::Hardware { channel: 1 },
+                    gain_db: -6.0,
+                },
+            ],
+            snapshots: vec![Snapshot {
+                id: SnapshotId(3),
+                name: "Verse".into(),
+                chains: vec![ChainSnapshot {
+                    chain: ChainId(1),
+                    gain_db: -3.0,
+                    mute: false,
+                    slots: vec![SlotSnapshot {
+                        slot: SlotId(2),
+                        bypass: false,
+                        params: vec![ParamValue(0, 0.5)],
+                        state: None,
+                    }],
+                }],
+            }],
+            cues: vec![Cue {
+                id: CueId(4),
+                name: "Song 1".into(),
+                snapshot: Some(SnapshotId(3)),
+            }],
+            next_id: 5,
+            ..Session::default()
+        };
+        let json = session.to_json().unwrap();
+        assert!(json.contains("\"au\""), "{json}");
+        let back = Session::from_json(&json).unwrap();
+        assert_eq!(back, session);
+        assert_eq!(back.max_id(), 4);
+    }
+
+    #[test]
+    fn minimal_and_future_files() {
+        let s = Session::from_json(r#"{"version":1}"#).unwrap();
+        assert_eq!(s.tempo_bpm, 120.0);
+        assert!(s.chains.is_empty());
+        assert!(matches!(
+            Session::from_json(r#"{"version":999}"#),
+            Err(SessionError::TooNew(999))
+        ));
+        assert!(Session::from_json("not json").is_err());
+    }
+
+    #[test]
+    fn save_is_atomic_and_loadable() {
+        let dir = std::env::temp_dir().join(format!("olh-session-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("show.olh");
+        let session = Session {
+            name: "Saved".into(),
+            ..Session::default()
+        };
+        session.save(&path).unwrap();
+        assert!(!dir.join("show.olh.tmp").exists());
+        assert_eq!(Session::load(&path).unwrap(), session);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

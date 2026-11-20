@@ -1,0 +1,2037 @@
+//! The control-thread side of the engine.
+//!
+//! [`Engine`] owns the session model and every plugin instance. It is not
+//! `Send`: create it on the main thread and keep it there. All communication
+//! with the audio thread goes through lock-free queues and atomics, so no
+//! method here ever blocks audio, and nothing here is ever blocked by audio.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
+
+use crate::graph::{
+    AudioConfig, ChainShared, EngineShared, Graph, GraphChain, MixSource, MixSourceKind, RtCommand,
+    RtMessage, RtProcessor, SlotShared,
+};
+use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
+use crate::plugin::{
+    ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent,
+    PluginInstance, PluginLoader,
+};
+use crate::session::{
+    Blob, ChainId, ChainSnapshot, ChainState, Cue, CueId, Dest, ParamValue, RecallMode, Route,
+    Session, SlotId, SlotSnapshot, SlotState, Snapshot, SnapshotId, Source, SESSION_VERSION,
+};
+use crate::util::{db_to_gain, fader_to_db, MAX_FADER_DB, MIN_DB};
+
+/// Widest chain the engine supports.
+pub const MAX_CHAIN_CHANNELS: usize = 64;
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("the audio engine is already running")]
+    AlreadyRunning,
+    #[error("the audio callback is still running; stop the audio device first")]
+    StillRunning,
+    #[error("chain {0} does not exist")]
+    NoSuchChain(ChainId),
+    #[error("plugin slot {0} does not exist")]
+    NoSuchSlot(SlotId),
+    #[error("snapshot {0} does not exist")]
+    NoSuchSnapshot(SnapshotId),
+    #[error("cue does not exist")]
+    NoSuchCue,
+    #[error("invalid route: {0}")]
+    InvalidRoute(String),
+    #[error("the plugin in this slot is not loaded")]
+    PluginMissing,
+    #[error(transparent)]
+    Plugin(#[from] PluginError),
+}
+
+/// Something the UI may want to react to, returned by [`Engine::idle`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineEvent {
+    /// A parameter was changed from the plugin's own editor.
+    ParamChanged {
+        slot: SlotId,
+        id: u32,
+        value: f64,
+    },
+    /// A plugin's parameter list or many of its values changed.
+    ParamsChanged {
+        slot: SlotId,
+    },
+    EditorResized {
+        slot: SlotId,
+        width: u32,
+        height: u32,
+    },
+    EditorClosed {
+        slot: SlotId,
+    },
+    LatencyChanged {
+        slot: SlotId,
+    },
+    PluginRestarted {
+        slot: SlotId,
+    },
+    MidiLearned {
+        mapping: MidiMapping,
+    },
+    SnapshotRecalled {
+        snapshot: SnapshotId,
+    },
+    CueFired {
+        index: usize,
+    },
+    Error(String),
+}
+
+/// A plugin in a chain.
+pub struct Slot {
+    id: SlotId,
+    descriptor: PluginDescriptor,
+    bypass: bool,
+    snapshot_safe: bool,
+    instance: Option<Box<dyn PluginInstance>>,
+    /// State of a plugin that could not be loaded, kept so that saving the
+    /// session again does not lose it.
+    saved_state: Option<Vec<u8>>,
+    shared: Option<Arc<SlotShared>>,
+    param_tx: Option<Producer<Event>>,
+    /// Parameter events that did not fit into the queue yet.
+    pending: VecDeque<Event>,
+    restarting: bool,
+    error: Option<String>,
+    latency: u32,
+}
+
+impl Slot {
+    fn new(id: SlotId, descriptor: PluginDescriptor) -> Self {
+        Self {
+            id,
+            descriptor,
+            bypass: false,
+            snapshot_safe: false,
+            instance: None,
+            saved_state: None,
+            shared: None,
+            param_tx: None,
+            pending: VecDeque::new(),
+            restarting: false,
+            error: None,
+            latency: 0,
+        }
+    }
+
+    pub fn id(&self) -> SlotId {
+        self.id
+    }
+
+    pub fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    pub fn bypass(&self) -> bool {
+        self.bypass
+    }
+
+    pub fn snapshot_safe(&self) -> bool {
+        self.snapshot_safe
+    }
+
+    /// False if the plugin could not be found or instantiated; the slot is
+    /// then a placeholder that keeps its saved state.
+    pub fn is_loaded(&self) -> bool {
+        self.instance.is_some()
+    }
+
+    /// True while the plugin is part of the audio signal path.
+    pub fn is_active(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    pub fn is_restarting(&self) -> bool {
+        self.restarting
+    }
+
+    /// Why the plugin is not loaded or not active, if so.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Reported processing latency in samples.
+    pub fn latency(&self) -> u32 {
+        self.latency
+    }
+
+    /// Direct access to the plugin, e.g. to open its editor.
+    pub fn instance_mut(&mut self) -> Option<&mut (dyn PluginInstance + 'static)> {
+        self.instance.as_deref_mut()
+    }
+
+    fn send(&mut self, event: Event) {
+        let Some(tx) = self.param_tx.as_mut() else {
+            return;
+        };
+        if self.pending.is_empty() {
+            if let Err(PushError::Full(event)) = tx.push(event) {
+                self.pending.push_back(event);
+            }
+            return;
+        }
+        // The queue is backed up. Coalesce repeated moves of one parameter so
+        // a controller sweep cannot grow the backlog without bound.
+        if let (EventKind::Param { id, .. }, true) = (event.kind, self.pending.len() <= 512) {
+            if let Some(slot) = self
+                .pending
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e.kind, EventKind::Param { id: other, .. } if other == id))
+            {
+                *slot = event;
+                return;
+            }
+        }
+        self.pending.push_back(event);
+    }
+
+    fn flush(&mut self) {
+        let Some(tx) = self.param_tx.as_mut() else {
+            self.pending.clear();
+            return;
+        };
+        while let Some(event) = self.pending.pop_front() {
+            if let Err(PushError::Full(event)) = tx.push(event) {
+                self.pending.push_front(event);
+                break;
+            }
+        }
+    }
+
+    fn activate(&mut self, channels: usize, config: &AudioConfig) {
+        let Some(instance) = self.instance.as_mut() else {
+            return;
+        };
+        let result = instance.activate(&ActivateConfig {
+            sample_rate: config.sample_rate,
+            max_block: config.max_block,
+            channels,
+        });
+        match result {
+            Ok(processor) => {
+                let (shared, tx) = SlotShared::new(
+                    self.id,
+                    processor,
+                    channels,
+                    config.max_block,
+                    config.sample_rate,
+                    self.bypass,
+                );
+                self.latency = instance.latency_samples();
+                self.shared = Some(shared);
+                self.param_tx = Some(tx);
+                self.pending.clear();
+                self.error = None;
+            }
+            Err(err) => {
+                log::error!("activating {} failed: {err}", self.descriptor.name);
+                self.error = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Deactivate immediately. Only valid when no graph references the slot.
+    fn deactivate_now(&mut self) {
+        self.param_tx = None;
+        self.pending.clear();
+        let Some(mut shared) = self.shared.take() else {
+            return;
+        };
+        match SlotShared::take_processor(&mut shared) {
+            Some(Some(processor)) => {
+                if let Some(instance) = self.instance.as_mut() {
+                    instance.deactivate(processor);
+                }
+            }
+            Some(None) => {}
+            None => log::error!(
+                "{} is still referenced by the audio thread; skipping deactivation",
+                self.descriptor.name
+            ),
+        }
+    }
+}
+
+/// A serial chain of plugins with a fader and meters.
+pub struct Chain {
+    id: ChainId,
+    name: String,
+    channels: usize,
+    gain_db: f32,
+    mute: bool,
+    snapshot_safe: bool,
+    slots: Vec<Slot>,
+    shared: Option<Arc<ChainShared>>,
+}
+
+impl Chain {
+    pub fn id(&self) -> ChainId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn gain_db(&self) -> f32 {
+        self.gain_db
+    }
+
+    pub fn mute(&self) -> bool {
+        self.mute
+    }
+
+    pub fn snapshot_safe(&self) -> bool {
+        self.snapshot_safe
+    }
+
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// Sum of the latencies of all active, non-bypassed plugins, in samples.
+    pub fn latency(&self) -> u32 {
+        self.slots
+            .iter()
+            .filter(|s| s.is_active() && !s.bypass)
+            .map(|s| s.latency)
+            .sum()
+    }
+
+    fn make_shared(&mut self, config: &AudioConfig) {
+        self.shared = Some(ChainShared::new(
+            self.channels,
+            config.max_block,
+            db_to_gain(self.gain_db),
+            self.mute,
+        ));
+    }
+}
+
+/// Peak levels of a chain since they were last read. Linear, per channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChainMeters {
+    pub input: Vec<f32>,
+    pub output: Vec<f32>,
+    /// Number of blocks silenced because a plugin produced invalid samples.
+    pub faults: u32,
+}
+
+/// How a chain's hardware input or output is patched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwarePatch {
+    /// Not connected to hardware.
+    None,
+    /// Connected 1:1 to consecutive hardware channels starting here.
+    Consecutive(u32),
+    /// Connected in some other way (see the routing matrix).
+    Custom,
+}
+
+/// Engine status for display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineStats {
+    pub running: bool,
+    pub config: Option<AudioConfig>,
+    /// Smoothed DSP load, 0..1 (can exceed 1 when overloaded).
+    pub load: f32,
+    /// Worst block since the last call.
+    pub load_peak: f32,
+}
+
+struct Link {
+    commands: Producer<RtCommand>,
+    messages: Consumer<RtMessage>,
+    /// A graph that did not fit into the command queue yet.
+    pending: Option<Box<Graph>>,
+}
+
+impl Link {
+    fn send_graph(&mut self, graph: Box<Graph>) {
+        // Only the newest graph matters; an unsent older one is superseded.
+        self.pending = Some(graph);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if let Some(graph) = self.pending.take() {
+            if let Err(PushError::Full(RtCommand::SwapGraph(graph))) =
+                self.commands.push(RtCommand::SwapGraph(graph))
+            {
+                self.pending = Some(graph);
+            }
+        }
+    }
+}
+
+/// A slot that left the graph and waits for the audio thread to let go.
+struct Retired {
+    shared: Arc<SlotShared>,
+    slot: SlotId,
+    /// `Some`: the slot was removed; deactivate and destroy the plugin.
+    /// `None`: the slot is restarting; deactivate and activate it in place.
+    instance: Option<Box<dyn PluginInstance>>,
+}
+
+/// The engine. See the module documentation.
+pub struct Engine {
+    loader: Box<dyn PluginLoader>,
+    name: String,
+    chains: Vec<Chain>,
+    routes: Vec<Route>,
+    snapshots: Vec<Snapshot>,
+    cues: Vec<Cue>,
+    current_cue: Option<usize>,
+    mappings: Vec<MidiMapping>,
+    learn: Option<ControlTarget>,
+    recall_mode: RecallMode,
+    next_id: u64,
+    config: Option<AudioConfig>,
+    link: Option<Link>,
+    retired: Vec<Retired>,
+    shared: Arc<EngineShared>,
+    events: Vec<EngineEvent>,
+    taps: Vec<Instant>,
+    modified: bool,
+    /// > 0 while a multi-step edit is in progress; graph commits are deferred.
+    batch: u32,
+    commit_needed: bool,
+}
+
+impl Engine {
+    pub fn new(loader: Box<dyn PluginLoader>) -> Self {
+        Self {
+            loader,
+            name: String::new(),
+            chains: Vec::new(),
+            routes: Vec::new(),
+            snapshots: Vec::new(),
+            cues: Vec::new(),
+            current_cue: None,
+            mappings: Vec::new(),
+            learn: None,
+            recall_mode: RecallMode::default(),
+            next_id: 1,
+            config: None,
+            link: None,
+            retired: Vec::new(),
+            shared: Arc::new(EngineShared::default()),
+            events: Vec::new(),
+            taps: Vec::new(),
+            modified: false,
+            batch: 0,
+            commit_needed: false,
+        }
+    }
+
+    // --- lifecycle ---------------------------------------------------------
+
+    /// Activate every plugin for `config` and return the audio-thread half.
+    ///
+    /// Move the returned [`RtProcessor`] into the audio callback. To change
+    /// the configuration, drop the processor, call [`stop`](Self::stop) and
+    /// start again.
+    pub fn start(&mut self, config: AudioConfig) -> Result<RtProcessor, EngineError> {
+        if self.link.is_some() {
+            return Err(EngineError::AlreadyRunning);
+        }
+        assert!(config.max_block > 0, "max_block must be positive");
+        assert!(config.sample_rate > 0.0, "sample_rate must be positive");
+        self.config = Some(config);
+        for chain in &mut self.chains {
+            chain.make_shared(&config);
+            let channels = chain.channels;
+            for slot in &mut chain.slots {
+                slot.activate(channels, &config);
+            }
+        }
+        let (command_tx, command_rx) = RingBuffer::new(16);
+        let (message_tx, message_rx) = RingBuffer::new(8192);
+        let graph = Box::new(self.build_graph());
+        self.link = Some(Link {
+            commands: command_tx,
+            messages: message_rx,
+            pending: None,
+        });
+        self.commit_needed = false;
+        Ok(RtProcessor::new(
+            graph,
+            command_rx,
+            message_tx,
+            self.shared.clone(),
+            config,
+        ))
+    }
+
+    /// Deactivate every plugin. The [`RtProcessor`] must have been dropped.
+    pub fn stop(&mut self) -> Result<(), EngineError> {
+        if self.link.is_none() {
+            return Ok(());
+        }
+        if self.shared.rt_alive.load(Ordering::Acquire) {
+            return Err(EngineError::StillRunning);
+        }
+        // Dropping the queues drops any graphs still travelling in them, so
+        // from here on the control thread holds the only references.
+        self.link = None;
+        self.finish_retired(false);
+        for chain in &mut self.chains {
+            chain.shared = None;
+            for slot in &mut chain.slots {
+                slot.deactivate_now();
+            }
+        }
+        self.config = None;
+        self.shared.load.set(0.0);
+        self.shared.load_peak.set(0.0);
+        Ok(())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.link.is_some()
+    }
+
+    pub fn config(&self) -> Option<&AudioConfig> {
+        self.config.as_ref()
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        EngineStats {
+            running: self.shared.rt_alive.load(Ordering::Relaxed),
+            config: self.config,
+            load: self.shared.load.get(),
+            load_peak: self.shared.load_peak.swap(0.0),
+        }
+    }
+
+    /// Run housekeeping and collect events. Call this regularly (every UI
+    /// frame, or every few milliseconds when headless) on the main thread.
+    pub fn idle(&mut self) -> Vec<EngineEvent> {
+        // Messages from the audio thread.
+        if let Some(link) = self.link.as_mut() {
+            link.flush();
+            while let Ok(message) = link.messages.pop() {
+                match message {
+                    RtMessage::GraphRetired(graph) => drop(graph),
+                    RtMessage::PluginEvent { slot, event } => {
+                        if let EventKind::Param { id, value } = event.kind {
+                            self.events
+                                .push(EngineEvent::ParamChanged { slot, id, value });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Slots the audio thread has let go of.
+        if self.finish_retired(true) {
+            self.commit();
+        }
+
+        // Plugin main-thread work.
+        let mut plugin_events = Vec::new();
+        let mut restart = Vec::new();
+        for chain in &mut self.chains {
+            for slot in &mut chain.slots {
+                slot.flush();
+                let Some(instance) = slot.instance.as_mut() else {
+                    continue;
+                };
+                plugin_events.clear();
+                instance.idle(&mut plugin_events);
+                for event in plugin_events.drain(..) {
+                    let id = slot.id;
+                    match event {
+                        PluginEvent::ParamChanged { id: param, value } => {
+                            self.events.push(EngineEvent::ParamChanged {
+                                slot: id,
+                                id: param,
+                                value,
+                            });
+                            self.modified = true;
+                        }
+                        PluginEvent::ParamsChanged => {
+                            self.events.push(EngineEvent::ParamsChanged { slot: id });
+                            self.modified = true;
+                        }
+                        PluginEvent::LatencyChanged => {
+                            slot.latency = instance.latency_samples();
+                            self.events.push(EngineEvent::LatencyChanged { slot: id });
+                        }
+                        PluginEvent::RestartRequested => restart.push(id),
+                        PluginEvent::EditorResized { width, height } => {
+                            self.events.push(EngineEvent::EditorResized {
+                                slot: id,
+                                width,
+                                height,
+                            })
+                        }
+                        PluginEvent::EditorClosed => {
+                            self.events.push(EngineEvent::EditorClosed { slot: id })
+                        }
+                    }
+                }
+            }
+        }
+        for slot in restart {
+            let _ = self.restart_plugin(slot);
+        }
+
+        std::mem::take(&mut self.events)
+    }
+
+    // --- session-level properties -------------------------------------------
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        self.name = name.into();
+        self.modified = true;
+    }
+
+    /// True if the session changed since it was last loaded or saved.
+    pub fn is_modified(&self) -> bool {
+        self.modified
+    }
+
+    pub fn clear_modified(&mut self) {
+        self.modified = false;
+    }
+
+    pub fn tempo(&self) -> f64 {
+        self.shared.tempo_bpm.get()
+    }
+
+    pub fn set_tempo(&mut self, bpm: f64) {
+        self.shared.tempo_bpm.set(bpm.clamp(20.0, 400.0));
+        self.modified = true;
+    }
+
+    /// Register a tap; from the second tap on, the tempo follows the taps.
+    pub fn tap_tempo(&mut self) {
+        self.tap_tempo_at(Instant::now());
+    }
+
+    fn tap_tempo_at(&mut self, now: Instant) {
+        if let Some(last) = self.taps.last() {
+            if now.saturating_duration_since(*last) > Duration::from_secs(2) {
+                self.taps.clear();
+            }
+        }
+        self.taps.push(now);
+        if self.taps.len() > 8 {
+            self.taps.remove(0);
+        }
+        if self.taps.len() >= 2 {
+            let span = now.saturating_duration_since(self.taps[0]).as_secs_f64();
+            let interval = span / (self.taps.len() - 1) as f64;
+            if interval > 0.0 {
+                self.set_tempo(60.0 / interval);
+            }
+        }
+    }
+
+    pub fn recall_mode(&self) -> RecallMode {
+        self.recall_mode
+    }
+
+    pub fn set_recall_mode(&mut self, mode: RecallMode) {
+        self.recall_mode = mode;
+        self.modified = true;
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    // --- chains ---------------------------------------------------------------
+
+    pub fn chains(&self) -> &[Chain] {
+        &self.chains
+    }
+
+    pub fn chain(&self, id: ChainId) -> Option<&Chain> {
+        self.chains.iter().find(|c| c.id == id)
+    }
+
+    fn chain_index(&self, id: ChainId) -> Result<usize, EngineError> {
+        self.chains
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or(EngineError::NoSuchChain(id))
+    }
+
+    pub fn add_chain(&mut self, name: impl Into<String>, channels: usize) -> ChainId {
+        let id = ChainId(self.alloc_id());
+        let mut chain = Chain {
+            id,
+            name: name.into(),
+            channels: channels.clamp(1, MAX_CHAIN_CHANNELS),
+            gain_db: 0.0,
+            mute: false,
+            snapshot_safe: false,
+            slots: Vec::new(),
+            shared: None,
+        };
+        if let Some(config) = self.config {
+            chain.make_shared(&config);
+        }
+        self.chains.push(chain);
+        self.modified = true;
+        self.commit();
+        id
+    }
+
+    pub fn remove_chain(&mut self, id: ChainId) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = self.chains.remove(index);
+        let slot_ids: Vec<SlotId> = chain.slots.iter().map(|s| s.id).collect();
+        for slot in chain.slots {
+            self.retire_slot(slot);
+        }
+        self.routes.retain(|r| {
+            !matches!(r.from, Source::Chain { chain, .. } if chain == id)
+                && !matches!(r.to, Dest::Chain { chain, .. } if chain == id)
+        });
+        self.mappings.retain(|m| match m.target {
+            ControlTarget::ChainGain { chain } | ControlTarget::ChainMute { chain } => chain != id,
+            ControlTarget::SlotBypass { slot } | ControlTarget::Param { slot, .. } => {
+                !slot_ids.contains(&slot)
+            }
+            _ => true,
+        });
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    pub fn rename_chain(
+        &mut self,
+        id: ChainId,
+        name: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        self.chains[index].name = name.into();
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Move a chain to a new position in the display order.
+    pub fn move_chain(&mut self, id: ChainId, to_index: usize) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = self.chains.remove(index);
+        let to_index = to_index.min(self.chains.len());
+        self.chains.insert(to_index, chain);
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    pub fn set_chain_gain_db(&mut self, id: ChainId, gain_db: f32) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = &mut self.chains[index];
+        chain.gain_db = if gain_db.is_finite() {
+            gain_db.clamp(MIN_DB, MAX_FADER_DB)
+        } else {
+            MIN_DB
+        };
+        if let Some(shared) = &chain.shared {
+            shared.gain.set(db_to_gain(chain.gain_db));
+        }
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn set_chain_mute(&mut self, id: ChainId, mute: bool) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = &mut self.chains[index];
+        chain.mute = mute;
+        if let Some(shared) = &chain.shared {
+            shared.mute.store(mute, Ordering::Relaxed);
+        }
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn set_chain_snapshot_safe(&mut self, id: ChainId, safe: bool) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        self.chains[index].snapshot_safe = safe;
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Change the width of a chain. Its plugins are restarted with the new
+    /// channel count and routes to channels that no longer exist are removed.
+    pub fn set_chain_channels(&mut self, id: ChainId, channels: usize) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let channels = channels.clamp(1, MAX_CHAIN_CHANNELS);
+        if self.chains[index].channels == channels {
+            return Ok(());
+        }
+        let config = self.config;
+        let chain = &mut self.chains[index];
+        for slot in &mut chain.slots {
+            Self::take_out_of_graph(slot, &mut self.retired);
+        }
+        chain.channels = channels;
+        if let Some(config) = config {
+            chain.make_shared(&config);
+            for slot in &mut chain.slots {
+                if !slot.restarting && slot.shared.is_none() {
+                    slot.activate(channels, &config);
+                }
+            }
+        }
+        let limit = channels as u32;
+        self.routes.retain(|r| {
+            !matches!(r.from, Source::Chain { chain, channel } if chain == id && channel >= limit)
+                && !matches!(r.to, Dest::Chain { chain, channel } if chain == id && channel >= limit)
+        });
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// Read and reset the peak meters of a chain.
+    pub fn take_meters(&self, id: ChainId) -> Option<ChainMeters> {
+        let shared = self.chain(id)?.shared.as_ref()?;
+        Some(ChainMeters {
+            input: shared.input_peaks.iter().map(|p| p.swap(0.0)).collect(),
+            output: shared.output_peaks.iter().map(|p| p.swap(0.0)).collect(),
+            faults: shared.faults.load(Ordering::Relaxed),
+        })
+    }
+
+    // --- plugins --------------------------------------------------------------
+
+    fn slot_pos(&self, id: SlotId) -> Result<(usize, usize), EngineError> {
+        for (ci, chain) in self.chains.iter().enumerate() {
+            if let Some(si) = chain.slots.iter().position(|s| s.id == id) {
+                return Ok((ci, si));
+            }
+        }
+        Err(EngineError::NoSuchSlot(id))
+    }
+
+    pub fn slot(&self, id: SlotId) -> Option<&Slot> {
+        let (ci, si) = self.slot_pos(id).ok()?;
+        Some(&self.chains[ci].slots[si])
+    }
+
+    pub fn slot_mut(&mut self, id: SlotId) -> Option<&mut Slot> {
+        let (ci, si) = self.slot_pos(id).ok()?;
+        Some(&mut self.chains[ci].slots[si])
+    }
+
+    /// The chain a slot currently sits in.
+    pub fn chain_of(&self, id: SlotId) -> Option<ChainId> {
+        let (ci, _) = self.slot_pos(id).ok()?;
+        Some(self.chains[ci].id)
+    }
+
+    /// Instantiate a plugin and insert it into a chain (`index` `None`
+    /// appends). On failure the session is unchanged.
+    pub fn add_plugin(
+        &mut self,
+        chain: ChainId,
+        index: Option<usize>,
+        descriptor: &PluginDescriptor,
+    ) -> Result<SlotId, EngineError> {
+        let ci = self.chain_index(chain)?;
+        let instance = self.loader.instantiate(descriptor)?;
+        let id = SlotId(self.alloc_id());
+        let mut slot = Slot::new(id, instance.descriptor().clone());
+        slot.instance = Some(instance);
+        let channels = self.chains[ci].channels;
+        if let Some(config) = self.config {
+            slot.activate(channels, &config);
+        }
+        let slots = &mut self.chains[ci].slots;
+        let index = index.unwrap_or(slots.len()).min(slots.len());
+        slots.insert(index, slot);
+        self.modified = true;
+        self.commit();
+        Ok(id)
+    }
+
+    pub fn remove_plugin(&mut self, id: SlotId) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let slot = self.chains[ci].slots.remove(si);
+        self.retire_slot(slot);
+        self.mappings.retain(|m| {
+            !matches!(
+                m.target,
+                ControlTarget::SlotBypass { slot } | ControlTarget::Param { slot, .. } if slot == id
+            )
+        });
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// Move a plugin to another position, possibly in another chain.
+    pub fn move_plugin(
+        &mut self,
+        id: SlotId,
+        to_chain: ChainId,
+        to_index: usize,
+    ) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let to_ci = self.chain_index(to_chain)?;
+        let mut slot = self.chains[ci].slots.remove(si);
+        if self.chains[ci].channels != self.chains[to_ci].channels {
+            // Different width: the plugin has to be re-activated.
+            Self::take_out_of_graph(&mut slot, &mut self.retired);
+            if let (Some(config), false, true) =
+                (self.config, slot.restarting, slot.shared.is_none())
+            {
+                slot.activate(self.chains[to_ci].channels, &config);
+            }
+        }
+        let slots = &mut self.chains[to_ci].slots;
+        let to_index = to_index.min(slots.len());
+        slots.insert(to_index, slot);
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    pub fn set_bypass(&mut self, id: SlotId, bypass: bool) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let slot = &mut self.chains[ci].slots[si];
+        slot.bypass = bypass;
+        if let Some(shared) = &slot.shared {
+            shared.bypass.store(bypass, Ordering::Relaxed);
+        }
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn set_slot_snapshot_safe(&mut self, id: SlotId, safe: bool) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        self.chains[ci].slots[si].snapshot_safe = safe;
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Deactivate and re-activate a plugin (applies latency or I/O changes).
+    /// The chain keeps passing audio around it in the meantime.
+    pub fn restart_plugin(&mut self, id: SlotId) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let channels = self.chains[ci].channels;
+        let config = self.config;
+        let slot = &mut self.chains[ci].slots[si];
+        Self::take_out_of_graph(slot, &mut self.retired);
+        if let (Some(config), false, true) = (config, slot.restarting, slot.shared.is_none()) {
+            // It was not active (earlier activation failed): just try again.
+            slot.activate(channels, &config);
+        }
+        self.commit();
+        Ok(())
+    }
+
+    /// Detach an active slot from the audio path; it is re-activated by
+    /// `finish_retired` once the audio thread has released it.
+    fn take_out_of_graph(slot: &mut Slot, retired: &mut Vec<Retired>) {
+        if let Some(shared) = slot.shared.take() {
+            slot.param_tx = None;
+            slot.pending.clear();
+            slot.restarting = true;
+            retired.push(Retired {
+                shared,
+                slot: slot.id,
+                instance: None,
+            });
+        }
+    }
+
+    /// Hand a removed slot over for deactivation and destruction.
+    fn retire_slot(&mut self, mut slot: Slot) {
+        if let Some(instance) = slot.instance.as_mut() {
+            instance.close_editor();
+        }
+        if slot.restarting {
+            if let Some(entry) = self
+                .retired
+                .iter_mut()
+                .find(|r| r.slot == slot.id && r.instance.is_none())
+            {
+                entry.instance = slot.instance.take();
+            }
+            return;
+        }
+        if let (Some(shared), Some(instance)) = (slot.shared.take(), slot.instance.take()) {
+            self.retired.push(Retired {
+                shared,
+                slot: slot.id,
+                instance: Some(instance),
+            });
+        }
+    }
+
+    /// Complete the retirement of every slot the audio thread no longer
+    /// references. Returns true if a slot was re-activated (the graph must
+    /// then be committed).
+    fn finish_retired(&mut self, reactivate: bool) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.retired.len() {
+            let Some(processor) = SlotShared::take_processor(&mut self.retired[i].shared) else {
+                i += 1;
+                continue;
+            };
+            let entry = self.retired.swap_remove(i);
+            match entry.instance {
+                Some(mut instance) => {
+                    if let Some(processor) = processor {
+                        instance.deactivate(processor);
+                    }
+                }
+                None => {
+                    let Ok((ci, si)) = self.slot_pos(entry.slot) else {
+                        continue;
+                    };
+                    let channels = self.chains[ci].channels;
+                    let slot = &mut self.chains[ci].slots[si];
+                    if let (Some(processor), Some(instance)) = (processor, slot.instance.as_mut()) {
+                        instance.deactivate(processor);
+                    }
+                    slot.restarting = false;
+                    if let (true, Some(config)) = (reactivate, self.config) {
+                        slot.activate(channels, &config);
+                        self.events
+                            .push(EngineEvent::PluginRestarted { slot: entry.slot });
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    // --- parameters -----------------------------------------------------------
+
+    fn instance_of(&mut self, id: SlotId) -> Result<&mut Box<dyn PluginInstance>, EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        self.chains[ci].slots[si]
+            .instance
+            .as_mut()
+            .ok_or(EngineError::PluginMissing)
+    }
+
+    pub fn params(&mut self, id: SlotId) -> Result<Vec<ParamInfo>, EngineError> {
+        Ok(self.instance_of(id)?.params())
+    }
+
+    pub fn param_value(&mut self, id: SlotId, param: u32) -> Option<f64> {
+        self.instance_of(id).ok()?.param_value(param)
+    }
+
+    pub fn param_text(&mut self, id: SlotId, param: u32, value: f64) -> String {
+        match self.instance_of(id) {
+            Ok(instance) => instance.param_text(param, value),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Set a parameter to a normalized value.
+    pub fn set_param(&mut self, id: SlotId, param: u32, value: f64) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let slot = &mut self.chains[ci].slots[si];
+        let instance = slot.instance.as_mut().ok_or(EngineError::PluginMissing)?;
+        let value = if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        instance.param_changed_by_host(param, value);
+        slot.send(Event::param(param, value));
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn save_plugin_state(&mut self, id: SlotId) -> Result<Vec<u8>, EngineError> {
+        Ok(self.instance_of(id)?.save_state()?)
+    }
+
+    pub fn load_plugin_state(&mut self, id: SlotId, data: &[u8]) -> Result<(), EngineError> {
+        self.instance_of(id)?.load_state(data)?;
+        self.modified = true;
+        self.events.push(EngineEvent::ParamsChanged { slot: id });
+        Ok(())
+    }
+
+    // --- routing --------------------------------------------------------------
+
+    pub fn routes(&self) -> &[Route] {
+        &self.routes
+    }
+
+    fn validate_route(&self, route: &Route) -> Result<(), EngineError> {
+        let check = |chain: ChainId, channel: u32| -> Result<(), EngineError> {
+            let c = self.chain(chain).ok_or_else(|| {
+                EngineError::InvalidRoute(format!("chain {chain} does not exist"))
+            })?;
+            if channel as usize >= c.channels {
+                return Err(EngineError::InvalidRoute(format!(
+                    "{} has no channel {}",
+                    c.name,
+                    channel + 1
+                )));
+            }
+            Ok(())
+        };
+        if let Source::Chain { chain, channel } = route.from {
+            check(chain, channel)?;
+        }
+        if let Dest::Chain { chain, channel } = route.to {
+            check(chain, channel)?;
+        }
+        if let (Source::Chain { chain: from, .. }, Dest::Chain { chain: to, .. }) =
+            (route.from, route.to)
+        {
+            if from == to || self.reaches(to, from) {
+                return Err(EngineError::InvalidRoute(
+                    "this connection would create a feedback loop".into(),
+                ));
+            }
+        }
+        if !route.gain_db.is_finite() {
+            return Err(EngineError::InvalidRoute("gain is not a number".into()));
+        }
+        Ok(())
+    }
+
+    /// Is there a chain-to-chain path from `from` to `to`?
+    fn reaches(&self, from: ChainId, to: ChainId) -> bool {
+        let mut stack = vec![from];
+        let mut seen = vec![from];
+        while let Some(current) = stack.pop() {
+            for route in &self.routes {
+                if let (Source::Chain { chain: a, .. }, Dest::Chain { chain: b, .. }) =
+                    (route.from, route.to)
+                {
+                    if a == current {
+                        if b == to {
+                            return true;
+                        }
+                        if !seen.contains(&b) {
+                            seen.push(b);
+                            stack.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Add a connection, or update its gain if it already exists.
+    pub fn add_route(&mut self, route: Route) -> Result<(), EngineError> {
+        self.validate_route(&route)?;
+        match self
+            .routes
+            .iter_mut()
+            .find(|r| r.from == route.from && r.to == route.to)
+        {
+            Some(existing) => existing.gain_db = route.gain_db,
+            None => self.routes.push(route),
+        }
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// Remove a connection. Returns whether it existed.
+    pub fn remove_route(&mut self, from: Source, to: Dest) -> bool {
+        let before = self.routes.len();
+        self.routes.retain(|r| !(r.from == from && r.to == to));
+        let removed = self.routes.len() != before;
+        if removed {
+            self.modified = true;
+            self.commit();
+        }
+        removed
+    }
+
+    pub fn has_route(&self, from: Source, to: Dest) -> bool {
+        self.routes.iter().any(|r| r.from == from && r.to == to)
+    }
+
+    /// Patch a chain's inputs 1:1 to consecutive hardware inputs starting at
+    /// `first`, replacing any existing hardware input routes. `None`
+    /// disconnects it from hardware inputs.
+    pub fn set_chain_input(&mut self, id: ChainId, first: Option<u32>) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let channels = self.chains[index].channels as u32;
+        self.routes.retain(|r| {
+            !(matches!(r.from, Source::Hardware { .. })
+                && matches!(r.to, Dest::Chain { chain, .. } if chain == id))
+        });
+        if let Some(first) = first {
+            for ch in 0..channels {
+                self.routes.push(Route::new(
+                    Source::Hardware {
+                        channel: first + ch,
+                    },
+                    Dest::Chain {
+                        chain: id,
+                        channel: ch,
+                    },
+                ));
+            }
+        }
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// Patch a chain's outputs 1:1 to consecutive hardware outputs starting
+    /// at `first`, replacing any existing hardware output routes.
+    pub fn set_chain_output(&mut self, id: ChainId, first: Option<u32>) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let channels = self.chains[index].channels as u32;
+        self.routes.retain(|r| {
+            !(matches!(r.from, Source::Chain { chain, .. } if chain == id)
+                && matches!(r.to, Dest::Hardware { .. }))
+        });
+        if let Some(first) = first {
+            for ch in 0..channels {
+                self.routes.push(Route::new(
+                    Source::Chain {
+                        chain: id,
+                        channel: ch,
+                    },
+                    Dest::Hardware {
+                        channel: first + ch,
+                    },
+                ));
+            }
+        }
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// How a chain's inputs are patched to hardware.
+    pub fn chain_input(&self, id: ChainId) -> HardwarePatch {
+        let Some(chain) = self.chain(id) else {
+            return HardwarePatch::None;
+        };
+        let pairs: Vec<(u32, u32)> = self
+            .routes
+            .iter()
+            .filter_map(|r| match (r.from, r.to) {
+                (Source::Hardware { channel: hw }, Dest::Chain { chain, channel })
+                    if chain == id =>
+                {
+                    Some((channel, hw))
+                }
+                _ => None,
+            })
+            .collect();
+        classify_patch(pairs, chain.channels as u32)
+    }
+
+    /// How a chain's outputs are patched to hardware.
+    pub fn chain_output(&self, id: ChainId) -> HardwarePatch {
+        let Some(chain) = self.chain(id) else {
+            return HardwarePatch::None;
+        };
+        let pairs: Vec<(u32, u32)> = self
+            .routes
+            .iter()
+            .filter_map(|r| match (r.from, r.to) {
+                (Source::Chain { chain, channel }, Dest::Hardware { channel: hw })
+                    if chain == id =>
+                {
+                    Some((channel, hw))
+                }
+                _ => None,
+            })
+            .collect();
+        classify_patch(pairs, chain.channels as u32)
+    }
+
+    // --- graph ----------------------------------------------------------------
+
+    /// Chain indices in an order where every chain comes after the chains
+    /// it takes signal from. Stable with respect to the display order.
+    fn processing_order(&self) -> Vec<usize> {
+        let n = self.chains.len();
+        let index_of: HashMap<ChainId, usize> = self
+            .chains
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id, i))
+            .collect();
+        let mut indegree = vec![0_usize; n];
+        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for route in &self.routes {
+            if let (Source::Chain { chain: a, .. }, Dest::Chain { chain: b, .. }) =
+                (route.from, route.to)
+            {
+                if let (Some(&ia), Some(&ib)) = (index_of.get(&a), index_of.get(&b)) {
+                    if ia != ib && !edges[ia].contains(&ib) {
+                        edges[ia].push(ib);
+                        indegree[ib] += 1;
+                    }
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut placed = vec![false; n];
+        while let Some(next) = (0..n).find(|&i| !placed[i] && indegree[i] == 0) {
+            placed[next] = true;
+            order.push(next);
+            for &to in &edges[next] {
+                indegree[to] -= 1;
+            }
+        }
+        // Routes are validated against loops, so nothing should be left; if
+        // something is, it is still processed (its looping inputs are dropped
+        // when the graph is built).
+        order.extend((0..n).filter(|&i| !placed[i]));
+        order
+    }
+
+    fn build_graph(&self) -> Graph {
+        let config = self.config.expect("build_graph requires a configuration");
+        let mut position: HashMap<ChainId, usize> = HashMap::new();
+        let mut chains: Vec<GraphChain> = Vec::with_capacity(self.chains.len());
+
+        let resolve = |from: Source,
+                       position: &HashMap<ChainId, usize>,
+                       chains: &[GraphChain]|
+         -> Option<MixSourceKind> {
+            match from {
+                Source::Hardware { channel } => ((channel as usize) < config.inputs)
+                    .then_some(MixSourceKind::Hardware(channel as usize)),
+                Source::Chain { chain, channel } => {
+                    let index = *position.get(&chain)?;
+                    ((channel as usize) < chains[index].shared.channels).then_some(
+                        MixSourceKind::Chain {
+                            index,
+                            channel: channel as usize,
+                        },
+                    )
+                }
+            }
+        };
+
+        for ci in self.processing_order() {
+            let chain = &self.chains[ci];
+            let Some(shared) = chain.shared.clone() else {
+                continue;
+            };
+            let mut inputs = vec![Vec::new(); chain.channels];
+            for route in &self.routes {
+                let Dest::Chain { chain: to, channel } = route.to else {
+                    continue;
+                };
+                if to != chain.id || channel as usize >= chain.channels {
+                    continue;
+                }
+                if let Some(kind) = resolve(route.from, &position, &chains) {
+                    inputs[channel as usize].push(MixSource {
+                        kind,
+                        gain: db_to_gain(route.gain_db),
+                    });
+                }
+            }
+            position.insert(chain.id, chains.len());
+            chains.push(GraphChain {
+                shared,
+                slots: chain
+                    .slots
+                    .iter()
+                    .filter_map(|s| s.shared.clone())
+                    .collect(),
+                inputs,
+            });
+        }
+
+        let mut outputs = vec![Vec::new(); config.outputs];
+        for route in &self.routes {
+            let Dest::Hardware { channel } = route.to else {
+                continue;
+            };
+            if channel as usize >= config.outputs {
+                continue;
+            }
+            if let Some(kind) = resolve(route.from, &position, &chains) {
+                outputs[channel as usize].push(MixSource {
+                    kind,
+                    gain: db_to_gain(route.gain_db),
+                });
+            }
+        }
+
+        let graph = Graph { chains, outputs };
+        graph.validate(config.inputs, config.outputs, config.max_block);
+        graph
+    }
+
+    /// Compile the current model and send it to the audio thread.
+    fn commit(&mut self) {
+        if self.batch > 0 {
+            self.commit_needed = true;
+            return;
+        }
+        self.commit_needed = false;
+        if self.link.is_none() {
+            return;
+        }
+        let graph = Box::new(self.build_graph());
+        if let Some(link) = self.link.as_mut() {
+            link.send_graph(graph);
+        }
+    }
+
+    fn begin_batch(&mut self) {
+        self.batch += 1;
+    }
+
+    fn end_batch(&mut self) {
+        self.batch -= 1;
+        if self.batch == 0 && self.commit_needed {
+            self.commit();
+        }
+    }
+
+    // --- snapshots and cues ---------------------------------------------------
+
+    pub fn snapshots(&self) -> &[Snapshot] {
+        &self.snapshots
+    }
+
+    fn capture(&mut self) -> Vec<ChainSnapshot> {
+        self.chains
+            .iter_mut()
+            .map(|chain| ChainSnapshot {
+                chain: chain.id,
+                gain_db: chain.gain_db,
+                mute: chain.mute,
+                slots: chain
+                    .slots
+                    .iter_mut()
+                    .filter_map(|slot| {
+                        let instance = slot.instance.as_mut()?;
+                        let params = instance
+                            .params()
+                            .iter()
+                            .filter(|p| p.is_recallable())
+                            .filter_map(|p| instance.param_value(p.id).map(|v| ParamValue(p.id, v)))
+                            .collect();
+                        Some(SlotSnapshot {
+                            slot: slot.id,
+                            bypass: slot.bypass,
+                            params,
+                            state: instance.save_state().ok().map(Blob),
+                        })
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Store the current state of every chain and plugin as a new snapshot.
+    pub fn capture_snapshot(&mut self, name: impl Into<String>) -> SnapshotId {
+        let id = SnapshotId(self.alloc_id());
+        let chains = self.capture();
+        self.snapshots.push(Snapshot {
+            id,
+            name: name.into(),
+            chains,
+        });
+        self.modified = true;
+        id
+    }
+
+    /// Overwrite an existing snapshot with the current state.
+    pub fn update_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
+        let chains = self.capture();
+        let snapshot = self
+            .snapshots
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(EngineError::NoSuchSnapshot(id))?;
+        snapshot.chains = chains;
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn rename_snapshot(
+        &mut self,
+        id: SnapshotId,
+        name: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        let snapshot = self
+            .snapshots
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(EngineError::NoSuchSnapshot(id))?;
+        snapshot.name = name.into();
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn delete_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
+        let index = self
+            .snapshots
+            .iter()
+            .position(|s| s.id == id)
+            .ok_or(EngineError::NoSuchSnapshot(id))?;
+        self.snapshots.remove(index);
+        for cue in &mut self.cues {
+            if cue.snapshot == Some(id) {
+                cue.snapshot = None;
+            }
+        }
+        self.mappings
+            .retain(|m| m.target != ControlTarget::RecallSnapshot { snapshot: id });
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Apply a snapshot. Chains and plugins marked snapshot-safe, and those
+    /// added after the snapshot was taken, are left alone.
+    pub fn recall_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or(EngineError::NoSuchSnapshot(id))?;
+
+        for cs in &snapshot.chains {
+            if let Ok(ci) = self.chain_index(cs.chain) {
+                if !self.chains[ci].snapshot_safe {
+                    let _ = self.set_chain_gain_db(cs.chain, cs.gain_db);
+                    let _ = self.set_chain_mute(cs.chain, cs.mute);
+                }
+            }
+            for ss in &cs.slots {
+                // Plugins may have been moved to another chain since.
+                let Ok((ci, si)) = self.slot_pos(ss.slot) else {
+                    continue;
+                };
+                if self.chains[ci].snapshot_safe || self.chains[ci].slots[si].snapshot_safe {
+                    continue;
+                }
+                let _ = self.set_bypass(ss.slot, ss.bypass);
+                let mode = self.recall_mode;
+                let slot = &mut self.chains[ci].slots[si];
+                let Some(instance) = slot.instance.as_mut() else {
+                    continue;
+                };
+                match (mode, &ss.state) {
+                    (RecallMode::FullState, Some(state)) => {
+                        if let Err(err) = instance.load_state(&state.0) {
+                            self.events.push(EngineEvent::Error(format!(
+                                "{}: could not restore state: {err}",
+                                slot.descriptor.name
+                            )));
+                        }
+                    }
+                    _ => {
+                        let mut changes = Vec::new();
+                        for &ParamValue(param, value) in &ss.params {
+                            // Only send what actually changes.
+                            let unchanged = instance
+                                .param_value(param)
+                                .is_some_and(|current| (current - value).abs() < 1e-7);
+                            if !unchanged {
+                                instance.param_changed_by_host(param, value);
+                                changes.push(Event::param(param, value));
+                            }
+                        }
+                        for event in changes {
+                            slot.send(event);
+                        }
+                    }
+                }
+                self.events
+                    .push(EngineEvent::ParamsChanged { slot: ss.slot });
+            }
+        }
+        self.modified = true;
+        self.events
+            .push(EngineEvent::SnapshotRecalled { snapshot: id });
+        Ok(())
+    }
+
+    pub fn cues(&self) -> &[Cue] {
+        &self.cues
+    }
+
+    /// Index of the cue that fired last.
+    pub fn current_cue(&self) -> Option<usize> {
+        self.current_cue
+    }
+
+    pub fn add_cue(&mut self, name: impl Into<String>, snapshot: Option<SnapshotId>) -> CueId {
+        let id = CueId(self.alloc_id());
+        self.cues.push(Cue {
+            id,
+            name: name.into(),
+            snapshot,
+        });
+        self.modified = true;
+        id
+    }
+
+    fn cue_index(&self, id: CueId) -> Result<usize, EngineError> {
+        self.cues
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or(EngineError::NoSuchCue)
+    }
+
+    pub fn update_cue(
+        &mut self,
+        id: CueId,
+        name: impl Into<String>,
+        snapshot: Option<SnapshotId>,
+    ) -> Result<(), EngineError> {
+        let index = self.cue_index(id)?;
+        self.cues[index].name = name.into();
+        self.cues[index].snapshot = snapshot;
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn remove_cue(&mut self, id: CueId) -> Result<(), EngineError> {
+        let index = self.cue_index(id)?;
+        self.cues.remove(index);
+        self.current_cue = match self.current_cue {
+            Some(current) if current == index => None,
+            Some(current) if current > index => Some(current - 1),
+            other => other,
+        };
+        self.mappings
+            .retain(|m| m.target != ControlTarget::GoCue { cue: id });
+        self.modified = true;
+        Ok(())
+    }
+
+    pub fn move_cue(&mut self, id: CueId, to_index: usize) -> Result<(), EngineError> {
+        let index = self.cue_index(id)?;
+        let current_id = self.current_cue.map(|i| self.cues[i].id);
+        let cue = self.cues.remove(index);
+        let to_index = to_index.min(self.cues.len());
+        self.cues.insert(to_index, cue);
+        self.current_cue = current_id.and_then(|id| self.cues.iter().position(|c| c.id == id));
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Fire the cue at `index`.
+    pub fn go_cue(&mut self, index: usize) -> Result<(), EngineError> {
+        let cue = self.cues.get(index).ok_or(EngineError::NoSuchCue)?;
+        let snapshot = cue.snapshot;
+        self.current_cue = Some(index);
+        self.events.push(EngineEvent::CueFired { index });
+        if let Some(snapshot) = snapshot {
+            self.recall_snapshot(snapshot)?;
+        }
+        Ok(())
+    }
+
+    /// Fire the cue after the current one (the first if none fired yet).
+    /// Does nothing at the end of the list.
+    pub fn next_cue(&mut self) -> Result<(), EngineError> {
+        let next = self.current_cue.map_or(0, |i| i + 1);
+        if next < self.cues.len() {
+            self.go_cue(next)?;
+        }
+        Ok(())
+    }
+
+    /// Fire the cue before the current one. Does nothing at the start.
+    pub fn previous_cue(&mut self) -> Result<(), EngineError> {
+        match self.current_cue {
+            Some(current) if current > 0 => self.go_cue(current - 1),
+            _ => Ok(()),
+        }
+    }
+
+    // --- MIDI control ---------------------------------------------------------
+
+    pub fn mappings(&self) -> &[MidiMapping] {
+        &self.mappings
+    }
+
+    /// Assign a controller to a target, replacing the target's previous
+    /// assignment.
+    pub fn set_mapping(&mut self, trigger: MidiTrigger, target: ControlTarget) {
+        self.mappings.retain(|m| m.target != target);
+        self.mappings.push(MidiMapping { trigger, target });
+        self.modified = true;
+    }
+
+    pub fn remove_mapping(&mut self, target: ControlTarget) {
+        self.mappings.retain(|m| m.target != target);
+        self.modified = true;
+    }
+
+    pub fn mapping_for(&self, target: ControlTarget) -> Option<MidiTrigger> {
+        self.mappings
+            .iter()
+            .find(|m| m.target == target)
+            .map(|m| m.trigger)
+    }
+
+    /// Arm MIDI learn: the next controller, note or program change received
+    /// is assigned to `target`.
+    pub fn start_midi_learn(&mut self, target: ControlTarget) {
+        self.learn = Some(target);
+    }
+
+    pub fn cancel_midi_learn(&mut self) {
+        self.learn = None;
+    }
+
+    pub fn midi_learn_target(&self) -> Option<ControlTarget> {
+        self.learn
+    }
+
+    /// Feed one incoming MIDI message through learn and the mappings.
+    pub fn handle_midi(&mut self, bytes: &[u8]) {
+        let Some(message) = MidiMessage::parse(bytes) else {
+            return;
+        };
+        if let Some(target) = self.learn {
+            if let Some(trigger) = MidiTrigger::from_message(&message) {
+                self.learn = None;
+                self.set_mapping(trigger, target);
+                self.events.push(EngineEvent::MidiLearned {
+                    mapping: MidiMapping { trigger, target },
+                });
+            }
+            return;
+        }
+        let hits: Vec<(ControlTarget, TriggerValue)> = self
+            .mappings
+            .iter()
+            .filter_map(|m| m.trigger.matches(&message).map(|v| (m.target, v)))
+            .collect();
+        for (target, value) in hits {
+            if let Err(err) = self.apply_control(target, value) {
+                log::debug!("MIDI mapping target unavailable: {err}");
+            }
+        }
+    }
+
+    fn apply_control(
+        &mut self,
+        target: ControlTarget,
+        value: TriggerValue,
+    ) -> Result<(), EngineError> {
+        match target {
+            ControlTarget::ChainGain { chain } => {
+                if let TriggerValue::Continuous(v) = value {
+                    self.set_chain_gain_db(chain, fader_to_db(v))?;
+                }
+            }
+            ControlTarget::ChainMute { chain } => {
+                let current = self
+                    .chain(chain)
+                    .ok_or(EngineError::NoSuchChain(chain))?
+                    .mute;
+                if let Some(mute) = midi::switch_state(value, current) {
+                    self.set_chain_mute(chain, mute)?;
+                }
+            }
+            ControlTarget::SlotBypass { slot } => {
+                let current = self.slot(slot).ok_or(EngineError::NoSuchSlot(slot))?.bypass;
+                if let Some(bypass) = midi::switch_state(value, current) {
+                    self.set_bypass(slot, bypass)?;
+                }
+            }
+            ControlTarget::Param { slot, param } => match value {
+                TriggerValue::Continuous(v) => self.set_param(slot, param, v as f64)?,
+                TriggerValue::Press => {
+                    let current = self.param_value(slot, param).unwrap_or(0.0);
+                    let next = if current >= 0.5 { 0.0 } else { 1.0 };
+                    self.set_param(slot, param, next)?;
+                }
+                TriggerValue::Release => {}
+            },
+            ControlTarget::RecallSnapshot { snapshot } => {
+                if midi::fires(value) {
+                    self.recall_snapshot(snapshot)?;
+                }
+            }
+            ControlTarget::GoCue { cue } => {
+                if midi::fires(value) {
+                    let index = self.cue_index(cue)?;
+                    self.go_cue(index)?;
+                }
+            }
+            ControlTarget::NextCue => {
+                if midi::fires(value) {
+                    self.next_cue()?;
+                }
+            }
+            ControlTarget::PreviousCue => {
+                if midi::fires(value) {
+                    self.previous_cue()?;
+                }
+            }
+            ControlTarget::TapTempo => {
+                if midi::fires(value) {
+                    self.tap_tempo();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- sessions -------------------------------------------------------------
+
+    /// Capture the complete session, including the state of every plugin.
+    pub fn to_session(&mut self) -> Session {
+        let chains = self
+            .chains
+            .iter_mut()
+            .map(|chain| ChainState {
+                id: chain.id,
+                name: chain.name.clone(),
+                channels: chain.channels as u32,
+                gain_db: chain.gain_db,
+                mute: chain.mute,
+                snapshot_safe: chain.snapshot_safe,
+                slots: chain
+                    .slots
+                    .iter_mut()
+                    .map(|slot| {
+                        let state = match slot.instance.as_mut() {
+                            Some(instance) => match instance.save_state() {
+                                Ok(data) => Some(data),
+                                Err(err) => {
+                                    log::warn!("{}: state not saved: {err}", slot.descriptor.name);
+                                    slot.saved_state.clone()
+                                }
+                            },
+                            None => slot.saved_state.clone(),
+                        };
+                        SlotState {
+                            id: slot.id,
+                            plugin: slot.descriptor.clone(),
+                            bypass: slot.bypass,
+                            snapshot_safe: slot.snapshot_safe,
+                            state: state.map(Blob),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        Session {
+            version: SESSION_VERSION,
+            name: self.name.clone(),
+            tempo_bpm: self.tempo(),
+            recall_mode: self.recall_mode,
+            chains,
+            routes: self.routes.clone(),
+            snapshots: self.snapshots.clone(),
+            cues: self.cues.clone(),
+            midi_mappings: self.mappings.clone(),
+            next_id: self.next_id,
+        }
+    }
+
+    /// Remove everything and start an empty session.
+    pub fn new_session(&mut self) {
+        self.load_session(Session::default());
+    }
+
+    /// Replace the current session. Plugins that cannot be loaded become
+    /// placeholders that keep their saved state; the returned list describes
+    /// everything that did not load cleanly.
+    pub fn load_session(&mut self, session: Session) -> Vec<String> {
+        let mut warnings = Vec::new();
+        self.begin_batch();
+
+        let old = std::mem::take(&mut self.chains);
+        for chain in old {
+            for slot in chain.slots {
+                self.retire_slot(slot);
+            }
+        }
+        self.routes.clear();
+        self.learn = None;
+        self.current_cue = None;
+
+        self.next_id = session.next_id.max(session.max_id() + 1).max(1);
+        self.name = session.name;
+        self.shared
+            .tempo_bpm
+            .set(session.tempo_bpm.clamp(20.0, 400.0));
+        self.recall_mode = session.recall_mode;
+
+        for cs in session.chains {
+            let mut chain = Chain {
+                id: cs.id,
+                name: cs.name,
+                channels: (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS),
+                gain_db: if cs.gain_db.is_finite() {
+                    cs.gain_db.clamp(MIN_DB, MAX_FADER_DB)
+                } else {
+                    0.0
+                },
+                mute: cs.mute,
+                snapshot_safe: cs.snapshot_safe,
+                slots: Vec::with_capacity(cs.slots.len()),
+                shared: None,
+            };
+            if let Some(config) = self.config {
+                chain.make_shared(&config);
+            }
+            for ss in cs.slots {
+                let mut slot = Slot::new(ss.id, ss.plugin.clone());
+                slot.bypass = ss.bypass;
+                slot.snapshot_safe = ss.snapshot_safe;
+                match self.loader.instantiate(&ss.plugin) {
+                    Ok(mut instance) => {
+                        if let Some(state) = &ss.state {
+                            if let Err(err) = instance.load_state(&state.0) {
+                                warnings.push(format!(
+                                    "{}: saved settings could not be restored ({err})",
+                                    ss.plugin.name
+                                ));
+                            }
+                        }
+                        slot.instance = Some(instance);
+                        if let Some(config) = self.config {
+                            slot.activate(chain.channels, &config);
+                            if let Some(err) = &slot.error {
+                                warnings.push(format!("{}: {err}", ss.plugin.name));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(format!("{}: {err}", ss.plugin.name));
+                        slot.error = Some(err.to_string());
+                        slot.saved_state = ss.state.map(|b| b.0);
+                    }
+                }
+                chain.slots.push(slot);
+            }
+            self.chains.push(chain);
+        }
+
+        for route in session.routes {
+            match self.validate_route(&route) {
+                Ok(()) => self.routes.push(route),
+                Err(err) => warnings.push(format!("a route was dropped: {err}")),
+            }
+        }
+        self.snapshots = session.snapshots;
+        self.cues = session.cues;
+        self.mappings = session.midi_mappings;
+
+        self.commit_needed = true;
+        self.end_batch();
+        self.modified = false;
+        warnings
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if self.stop().is_err() {
+            // The audio callback still owns processors that belong to these
+            // plugins. Destroying the plugins now would leave it with
+            // dangling state, so leak them instead: a leak at shutdown is
+            // harmless, a crash on the audio thread is not.
+            log::error!("engine dropped while audio is running; leaking plugin instances");
+            std::mem::forget(std::mem::take(&mut self.chains));
+            std::mem::forget(std::mem::take(&mut self.retired));
+        }
+    }
+}
+
+/// Classify `(chain channel, hardware channel)` pairs.
+fn classify_patch(mut pairs: Vec<(u32, u32)>, channels: u32) -> HardwarePatch {
+    if pairs.is_empty() {
+        return HardwarePatch::None;
+    }
+    pairs.sort_unstable();
+    let first = pairs[0].1;
+    let consecutive = pairs.len() == channels as usize
+        && pairs
+            .iter()
+            .enumerate()
+            .all(|(i, (ch, hw))| *ch == i as u32 && *hw == first + i as u32);
+    if consecutive {
+        HardwarePatch::Consecutive(first)
+    } else {
+        HardwarePatch::Custom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin::BuiltinLoader;
+
+    #[test]
+    fn tap_tempo_follows_the_taps() {
+        let mut engine = Engine::new(Box::new(BuiltinLoader));
+        let start = Instant::now();
+        engine.tap_tempo_at(start);
+        assert_eq!(engine.tempo(), 120.0, "one tap changes nothing");
+        engine.tap_tempo_at(start + Duration::from_millis(600));
+        assert!((engine.tempo() - 100.0).abs() < 1e-6);
+        engine.tap_tempo_at(start + Duration::from_millis(1200));
+        engine.tap_tempo_at(start + Duration::from_millis(1800));
+        assert!((engine.tempo() - 100.0).abs() < 1e-6);
+        // After a long pause the next tap starts a new measurement.
+        engine.tap_tempo_at(start + Duration::from_secs(10));
+        assert!((engine.tempo() - 100.0).abs() < 1e-6);
+        engine.tap_tempo_at(start + Duration::from_millis(10_500));
+        assert!((engine.tempo() - 120.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn patch_classification() {
+        assert_eq!(classify_patch(vec![], 2), HardwarePatch::None);
+        assert_eq!(
+            classify_patch(vec![(1, 5), (0, 4)], 2),
+            HardwarePatch::Consecutive(4)
+        );
+        assert_eq!(classify_patch(vec![(0, 4)], 2), HardwarePatch::Custom);
+        assert_eq!(
+            classify_patch(vec![(0, 4), (1, 4)], 2),
+            HardwarePatch::Custom
+        );
+        assert_eq!(
+            classify_patch(vec![(0, 4), (0, 5)], 2),
+            HardwarePatch::Custom
+        );
+    }
+}

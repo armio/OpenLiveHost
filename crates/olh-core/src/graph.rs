@@ -1,0 +1,639 @@
+//! The real-time side of the engine.
+//!
+//! # Ownership model
+//!
+//! The control thread compiles the session into an immutable [`Graph`]: an
+//! ordered list of chains with pre-resolved routing. The audio thread owns
+//! exactly one graph at a time and swaps to a new one when it arrives over a
+//! lock-free queue; the old graph travels back on a second queue so that it
+//! is always freed on the control thread.
+//!
+//! Chains and plugin slots outlive individual graphs, so their real-time
+//! state lives in reference-counted cells ([`ChainShared`], [`SlotShared`])
+//! that successive graphs share. Two rules make that sound:
+//!
+//! 1. The mutable part of a cell (`rt`) is only ever touched by the thread
+//!    that is currently processing a graph containing it, and only one graph
+//!    is processed at a time.
+//! 2. The control thread only touches `rt` once it holds the *last*
+//!    reference to the cell (`Arc::get_mut`), which proves no graph on the
+//!    audio thread can still reach it.
+//!
+//! Everything else in a cell is atomics, written by one side and read by the
+//! other.
+
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
+
+use crate::buffer::{add_scaled, apply_gain_ramp, AudioBuffer};
+use crate::plugin::{Event, EventQueue, PluginProcessor, ProcessContext, Transport};
+use crate::session::SlotId;
+use crate::util::{AtomicF32, AtomicF64, NoDenormals};
+
+/// Parameter events that can be queued for one plugin between two blocks.
+/// Anything beyond this waits on the control thread and is sent later.
+pub(crate) const PARAM_QUEUE_CAPACITY: usize = 4096;
+/// Events delivered to one plugin in a single block.
+const MAX_EVENTS_PER_BLOCK: usize = 1024;
+/// Length of the bypass crossfade.
+const BYPASS_FADE_SECONDS: f32 = 0.010;
+
+/// Real-time state of one plugin slot, shared by every graph that contains it.
+pub(crate) struct SlotShared {
+    pub id: SlotId,
+    /// Written by the control thread, read by the audio thread.
+    pub bypass: AtomicBool,
+    rt: UnsafeCell<SlotRt>,
+}
+
+// SAFETY: see the module documentation. `rt` is only accessed by the thread
+// processing the owning graph, or through `Arc::get_mut`.
+unsafe impl Sync for SlotShared {}
+
+struct SlotRt {
+    processor: Option<Box<dyn PluginProcessor>>,
+    params: Consumer<Event>,
+    events_in: Vec<Event>,
+    events_out: EventQueue,
+    /// Copy of the unprocessed signal, for the bypass crossfade.
+    dry: AudioBuffer,
+    /// 0 = fully processed, 1 = fully bypassed.
+    bypass_mix: f32,
+    fade_step: f32,
+}
+
+impl SlotShared {
+    /// Wrap an activated processor. Returns the shared cell and the sending
+    /// end of its parameter queue.
+    pub fn new(
+        id: SlotId,
+        processor: Box<dyn PluginProcessor>,
+        channels: usize,
+        max_block: usize,
+        sample_rate: f64,
+        bypass: bool,
+    ) -> (Arc<Self>, Producer<Event>) {
+        let (tx, rx) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
+        let shared = Arc::new(Self {
+            id,
+            bypass: AtomicBool::new(bypass),
+            rt: UnsafeCell::new(SlotRt {
+                processor: Some(processor),
+                params: rx,
+                events_in: Vec::with_capacity(MAX_EVENTS_PER_BLOCK),
+                events_out: EventQueue::with_capacity(MAX_EVENTS_PER_BLOCK),
+                dry: AudioBuffer::new(channels, max_block),
+                bypass_mix: if bypass { 1.0 } else { 0.0 },
+                fade_step: 1.0 / (BYPASS_FADE_SECONDS * sample_rate as f32).max(1.0),
+            }),
+        });
+        (shared, tx)
+    }
+
+    /// Take the processor back for deactivation. Fails (returning `None`)
+    /// while any graph still references this slot.
+    pub fn take_processor(this: &mut Arc<Self>) -> Option<Option<Box<dyn PluginProcessor>>> {
+        Arc::get_mut(this).map(|shared| shared.rt.get_mut().processor.take())
+    }
+
+    /// # Safety
+    /// Must only be called by the thread processing the graph that owns this
+    /// slot (see module documentation).
+    unsafe fn process(
+        &self,
+        audio: &mut AudioBuffer,
+        transport: &Transport,
+        messages: &mut Producer<RtMessage>,
+    ) {
+        let rt = &mut *self.rt.get();
+        let Some(processor) = rt.processor.as_mut() else {
+            return;
+        };
+
+        rt.events_in.clear();
+        while rt.events_in.len() < MAX_EVENTS_PER_BLOCK {
+            match rt.params.pop() {
+                Ok(event) => rt.events_in.push(event),
+                Err(_) => break,
+            }
+        }
+
+        let bypass = self.bypass.load(Ordering::Relaxed);
+        let target = if bypass { 1.0 } else { 0.0 };
+        let fading = rt.bypass_mix != target;
+
+        // Fully bypassed: skip the plugin entirely, unless it has parameter
+        // changes waiting (a snapshot recall must still reach it).
+        if bypass && !fading && rt.events_in.is_empty() {
+            return;
+        }
+
+        let keep_dry = bypass || fading;
+        if keep_dry {
+            rt.dry.copy_from(audio);
+        }
+
+        rt.events_out.clear();
+        processor.process(&mut ProcessContext {
+            audio,
+            events_in: &rt.events_in,
+            events_out: &mut rt.events_out,
+            transport,
+        });
+
+        if keep_dry {
+            let start = rt.bypass_mix;
+            let step = if target > start {
+                rt.fade_step
+            } else {
+                -rt.fade_step
+            };
+            let mut end = start;
+            for (wet, dry) in audio.iter_mut().zip(rt.dry.iter()) {
+                let mut mix = start;
+                for (w, d) in wet.iter_mut().zip(dry) {
+                    if mix != target {
+                        mix = (mix + step).clamp(0.0, 1.0);
+                    }
+                    *w += (*d - *w) * mix;
+                }
+                end = mix;
+            }
+            if audio.channels() == 0 {
+                end = target;
+            }
+            rt.bypass_mix = end;
+        }
+
+        for event in rt.events_out.iter() {
+            // If the control thread is not keeping up these are dropped; they
+            // are notifications, not state.
+            let _ = messages.push(RtMessage::PluginEvent {
+                slot: self.id,
+                event: *event,
+            });
+        }
+    }
+}
+
+/// Real-time state of one chain, shared by every graph that contains it.
+pub(crate) struct ChainShared {
+    pub channels: usize,
+    /// Linear fader gain. Written by the control thread.
+    pub gain: AtomicF32,
+    pub mute: AtomicBool,
+    /// Peak per channel since the control thread last read it.
+    pub input_peaks: Vec<AtomicF32>,
+    pub output_peaks: Vec<AtomicF32>,
+    /// Blocks in which a plugin produced NaN/infinity and the chain was
+    /// silenced to protect the PA.
+    pub faults: AtomicU32,
+    rt: UnsafeCell<ChainRt>,
+}
+
+// SAFETY: see the module documentation.
+unsafe impl Sync for ChainShared {}
+
+struct ChainRt {
+    buffer: AudioBuffer,
+    /// Gain applied at the end of the previous block.
+    gain: f32,
+}
+
+impl ChainShared {
+    pub fn new(channels: usize, max_block: usize, gain: f32, mute: bool) -> Arc<Self> {
+        Arc::new(Self {
+            channels,
+            gain: AtomicF32::new(gain),
+            mute: AtomicBool::new(mute),
+            input_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
+            output_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
+            faults: AtomicU32::new(0),
+            rt: UnsafeCell::new(ChainRt {
+                buffer: AudioBuffer::new(channels, max_block),
+                gain: if mute { 0.0 } else { gain },
+            }),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MixSourceKind {
+    Hardware(usize),
+    /// A channel of a chain that sits *earlier* in the graph's order.
+    Chain {
+        index: usize,
+        channel: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MixSource {
+    pub kind: MixSourceKind,
+    pub gain: f32,
+}
+
+pub(crate) struct GraphChain {
+    pub shared: Arc<ChainShared>,
+    pub slots: Vec<Arc<SlotShared>>,
+    /// Sources summed into each chain input channel.
+    pub inputs: Vec<Vec<MixSource>>,
+}
+
+/// A compiled, immutable snapshot of the session's signal flow.
+pub(crate) struct Graph {
+    /// Chains in processing order: a chain only reads from chains before it.
+    pub chains: Vec<GraphChain>,
+    /// Sources summed into each hardware output channel.
+    pub outputs: Vec<Vec<MixSource>>,
+}
+
+impl Graph {
+    /// Check the invariants `process` relies on for memory safety.
+    pub fn validate(&self, hardware_inputs: usize, hardware_outputs: usize, max_block: usize) {
+        assert_eq!(self.outputs.len(), hardware_outputs);
+        let check = |source: &MixSource, limit: usize| match source.kind {
+            MixSourceKind::Hardware(ch) => assert!(ch < hardware_inputs),
+            MixSourceKind::Chain { index, channel } => {
+                assert!(index < limit, "chain reads from a later chain");
+                assert!(channel < self.chains[index].shared.channels);
+            }
+        };
+        for (index, chain) in self.chains.iter().enumerate() {
+            assert_eq!(chain.inputs.len(), chain.shared.channels);
+            // SAFETY: the graph has not been handed to the audio thread yet
+            // and chain buffers are only resized at construction.
+            let capacity = unsafe { (*chain.shared.rt.get()).buffer.capacity() };
+            assert!(capacity >= max_block);
+            chain.inputs.iter().flatten().for_each(|s| check(s, index));
+        }
+        self.outputs
+            .iter()
+            .flatten()
+            .for_each(|s| check(s, self.chains.len()));
+    }
+
+    /// # Safety
+    /// The caller must be the only thread processing this graph, and no other
+    /// graph sharing cells with it may be processed concurrently.
+    unsafe fn process(
+        &self,
+        hw_in: &AudioBuffer,
+        hw_out: &mut AudioBuffer,
+        transport: &Transport,
+        messages: &mut Producer<RtMessage>,
+    ) {
+        let frames = hw_out.frames();
+
+        for chain in &self.chains {
+            let shared = &*chain.shared;
+            let rt = &mut *shared.rt.get();
+            rt.buffer.set_frames(frames);
+
+            for (ch, sources) in chain.inputs.iter().enumerate() {
+                let dst = rt.buffer.channel_mut(ch);
+                dst.fill(0.0);
+                for source in sources {
+                    self.mix(dst, source, hw_in);
+                }
+                shared.input_peaks[ch].raise(crate::buffer::peak(dst));
+            }
+
+            for slot in &chain.slots {
+                slot.process(&mut rt.buffer, transport, messages);
+            }
+
+            let target = if shared.mute.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                shared.gain.get()
+            };
+            let from = rt.gain;
+            rt.gain = target;
+
+            let mut fault = false;
+            for (ch, samples) in rt.buffer.iter_mut().enumerate() {
+                apply_gain_ramp(samples, from, target);
+                let mut peak = 0.0_f32;
+                for s in samples.iter() {
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    fault |= !a.is_finite();
+                }
+                if !fault {
+                    shared.output_peaks[ch].raise(peak);
+                }
+            }
+            if fault {
+                // A plugin produced NaN or infinity. Never pass that on.
+                rt.buffer.clear();
+                shared.faults.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for (ch, sources) in self.outputs.iter().enumerate() {
+            let dst = hw_out.channel_mut(ch);
+            dst.fill(0.0);
+            for source in sources {
+                self.mix(dst, source, hw_in);
+            }
+        }
+    }
+
+    /// # Safety
+    /// Same contract as [`process`](Self::process); additionally a
+    /// `MixSourceKind::Chain` source must not refer to the chain whose buffer
+    /// `dst` belongs to (guaranteed by [`validate`](Self::validate)).
+    #[inline]
+    unsafe fn mix(&self, dst: &mut [f32], source: &MixSource, hw_in: &AudioBuffer) {
+        match source.kind {
+            MixSourceKind::Hardware(ch) => add_scaled(dst, hw_in.channel(ch), source.gain),
+            MixSourceKind::Chain { index, channel } => {
+                let other = &*self.chains[index].shared.rt.get();
+                add_scaled(dst, other.buffer.channel(channel), source.gain);
+            }
+        }
+    }
+}
+
+/// Control → audio messages.
+pub(crate) enum RtCommand {
+    SwapGraph(Box<Graph>),
+}
+
+/// Audio → control messages.
+pub(crate) enum RtMessage {
+    /// A replaced graph, returned so it is dropped off the audio thread.
+    GraphRetired(Box<Graph>),
+    PluginEvent {
+        slot: SlotId,
+        event: Event,
+    },
+}
+
+/// Counters shared between the engine, the audio thread and the UI.
+#[derive(Debug)]
+pub struct EngineShared {
+    pub(crate) tempo_bpm: AtomicF64,
+    /// Smoothed fraction of the available time spent processing (0..1+).
+    pub(crate) load: AtomicF32,
+    /// Worst block since the control thread last read it.
+    pub(crate) load_peak: AtomicF32,
+    pub(crate) sample_pos: AtomicU64,
+    /// True while an [`RtProcessor`] created by the engine is alive.
+    pub(crate) rt_alive: AtomicBool,
+}
+
+impl Default for EngineShared {
+    fn default() -> Self {
+        Self {
+            tempo_bpm: AtomicF64::new(120.0),
+            load: AtomicF32::new(0.0),
+            load_peak: AtomicF32::new(0.0),
+            sample_pos: AtomicU64::new(0),
+            rt_alive: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Hardware configuration the engine is running with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioConfig {
+    pub sample_rate: f64,
+    /// Largest block the engine processes at once. Device callbacks larger
+    /// than this are split.
+    pub max_block: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+}
+
+/// The audio-thread half of the engine. Create it with
+/// [`Engine::start`](crate::engine::Engine::start), move it into the audio
+/// callback and call one of the `process_*` methods for every block.
+pub struct RtProcessor {
+    graph: Box<Graph>,
+    /// A replaced graph that could not be sent back yet.
+    retiring: Option<Box<Graph>>,
+    commands: Consumer<RtCommand>,
+    messages: Producer<RtMessage>,
+    hw_in: AudioBuffer,
+    hw_out: AudioBuffer,
+    shared: Arc<EngineShared>,
+    config: AudioConfig,
+    transport: Transport,
+    /// Declared last so it is dropped last: by the time the engine sees the
+    /// processor as gone, the graph above has already been released.
+    _alive: AliveGuard,
+}
+
+/// Clears [`EngineShared::rt_alive`] when the processor has been torn down.
+struct AliveGuard(Arc<EngineShared>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.rt_alive.store(false, Ordering::Release);
+    }
+}
+
+impl RtProcessor {
+    pub(crate) fn new(
+        graph: Box<Graph>,
+        commands: Consumer<RtCommand>,
+        messages: Producer<RtMessage>,
+        shared: Arc<EngineShared>,
+        config: AudioConfig,
+    ) -> Self {
+        shared.rt_alive.store(true, Ordering::Release);
+        Self {
+            graph,
+            retiring: None,
+            commands,
+            messages,
+            hw_in: AudioBuffer::new(config.inputs, config.max_block),
+            hw_out: AudioBuffer::new(config.outputs, config.max_block),
+            _alive: AliveGuard(shared.clone()),
+            shared,
+            config,
+            transport: Transport {
+                sample_rate: config.sample_rate,
+                ..Transport::default()
+            },
+        }
+    }
+
+    pub fn config(&self) -> &AudioConfig {
+        &self.config
+    }
+
+    /// Begin a block of `frames` (≤ `max_block`) and return the hardware
+    /// input buffer for the caller to fill.
+    #[inline]
+    pub fn begin_block(&mut self, frames: usize) -> &mut AudioBuffer {
+        self.hw_in.set_frames(frames);
+        self.hw_out.set_frames(frames);
+        &mut self.hw_in
+    }
+
+    /// Process the block started with [`begin_block`](Self::begin_block).
+    /// The result is available from [`output`](Self::output).
+    pub fn process_block(&mut self) {
+        let _no_denormals = NoDenormals::enter();
+        let started = Instant::now();
+        let frames = self.hw_out.frames();
+
+        self.apply_commands();
+
+        self.transport.tempo_bpm = self.shared.tempo_bpm.get();
+        // SAFETY: this processor is the unique owner of `graph`, and
+        // `&mut self` guarantees a single processing thread.
+        unsafe {
+            self.graph.process(
+                &self.hw_in,
+                &mut self.hw_out,
+                &self.transport,
+                &mut self.messages,
+            );
+        }
+        self.transport.sample_pos += frames as u64;
+        self.shared
+            .sample_pos
+            .store(self.transport.sample_pos, Ordering::Relaxed);
+
+        if frames > 0 {
+            let budget = frames as f64 / self.config.sample_rate;
+            let load = (started.elapsed().as_secs_f64() / budget) as f32;
+            let smoothed = self.shared.load.get();
+            self.shared.load.set(smoothed + (load - smoothed) * 0.1);
+            self.shared.load_peak.raise(load);
+        }
+    }
+
+    /// Hardware output of the last processed block.
+    #[inline]
+    pub fn output(&self) -> &AudioBuffer {
+        &self.hw_out
+    }
+
+    fn apply_commands(&mut self) {
+        if let Some(old) = self.retiring.take() {
+            self.retire(old);
+        }
+        // Only take a new graph once the previous one is on its way back, so
+        // that at most one retired graph is ever parked here.
+        while self.retiring.is_none() {
+            match self.commands.pop() {
+                Ok(RtCommand::SwapGraph(graph)) => {
+                    let old = std::mem::replace(&mut self.graph, graph);
+                    self.retire(old);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn retire(&mut self, graph: Box<Graph>) {
+        if let Err(PushError::Full(RtMessage::GraphRetired(graph))) =
+            self.messages.push(RtMessage::GraphRetired(graph))
+        {
+            self.retiring = Some(graph);
+        }
+    }
+
+    /// Process interleaved device buffers of any length, splitting into
+    /// engine blocks as needed.
+    ///
+    /// `input` holds `in_channels` interleaved channels and `output`
+    /// `out_channels`; device channels beyond what the engine was configured
+    /// for are ignored (inputs) or silenced (outputs). The number of frames
+    /// is taken from `output`, or from `input` if there are no outputs.
+    pub fn process_interleaved(
+        &mut self,
+        input: &[f32],
+        in_channels: usize,
+        output: &mut [f32],
+        out_channels: usize,
+    ) {
+        let in_frames = input.len().checked_div(in_channels).unwrap_or(0);
+        let total = output.len().checked_div(out_channels).unwrap_or(in_frames);
+        let max_block = self.config.max_block.max(1);
+        let mut done = 0;
+        while done < total {
+            let frames = (total - done).min(max_block);
+            let hw_in = self.begin_block(frames);
+            let usable = hw_in.channels().min(in_channels);
+            for ch in 0..hw_in.channels() {
+                let dst = hw_in.channel_mut(ch);
+                if ch < usable {
+                    for (i, d) in dst.iter_mut().enumerate() {
+                        let frame = done + i;
+                        *d = if frame < in_frames {
+                            input[frame * in_channels + ch]
+                        } else {
+                            0.0
+                        };
+                    }
+                } else {
+                    dst.fill(0.0);
+                }
+            }
+
+            self.process_block();
+
+            let engine_out = self.hw_out.channels();
+            for ch in 0..out_channels {
+                if ch < engine_out {
+                    let src = self.hw_out.channel(ch);
+                    for (i, s) in src.iter().enumerate() {
+                        output[(done + i) * out_channels + ch] = *s;
+                    }
+                } else {
+                    for i in 0..frames {
+                        output[(done + i) * out_channels + ch] = 0.0;
+                    }
+                }
+            }
+            done += frames;
+        }
+    }
+
+    /// Process planar buffers of any length. Mostly useful for tests and
+    /// offline rendering.
+    pub fn process_planar(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]]) {
+        let total = outputs
+            .first()
+            .map(|o| o.len())
+            .or_else(|| inputs.first().map(|i| i.len()))
+            .unwrap_or(0);
+        let max_block = self.config.max_block.max(1);
+        let mut done = 0;
+        while done < total {
+            let frames = (total - done).min(max_block);
+            let hw_in = self.begin_block(frames);
+            for ch in 0..hw_in.channels() {
+                let dst = hw_in.channel_mut(ch);
+                match inputs.get(ch) {
+                    Some(src) if src.len() >= done + frames => {
+                        dst.copy_from_slice(&src[done..done + frames])
+                    }
+                    _ => dst.fill(0.0),
+                }
+            }
+            self.process_block();
+            for (ch, out) in outputs.iter_mut().enumerate() {
+                let dst = &mut out[done..done + frames];
+                if ch < self.hw_out.channels() {
+                    dst.copy_from_slice(self.hw_out.channel(ch));
+                } else {
+                    dst.fill(0.0);
+                }
+            }
+            done += frames;
+        }
+    }
+}
