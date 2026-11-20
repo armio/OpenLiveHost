@@ -1,0 +1,29 @@
+[package]
+name = "olh-plugins"
+description = "OpenLiveHost plugin format hosts (Audio Unit, VST3, CLAP) and the plugin registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+olh-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-audio-toolbox = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-core-foundation = "0.3"
+objc2-foundation = "0.3"
+
+# Runs on the process's main thread (AppKit and asynchronous Audio Unit
+# instantiation need it), so it cannot use the default test harness.
+[[test]]
+name = "au_main_thread"
+harness = false
