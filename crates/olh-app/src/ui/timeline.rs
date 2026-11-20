@@ -86,6 +86,12 @@ pub fn tick_step(span: f64, max_labels: f64) -> f64 {
         .unwrap_or(STEPS[STEPS.len() - 1])
 }
 
+/// Left edge of a label `width` wide that wants to be centred on `x` but has
+/// to stay between `min` and `max`. Too wide for both: the start stays visible.
+pub fn label_left(x: f32, width: f32, min: f32, max: f32) -> f32 {
+    (x - width / 2.0).min(max - width).max(min)
+}
+
 /// Top of the vertical axis when fitting to data that peaks at `peak`.
 pub fn fitted_axis(peak: f32) -> f32 {
     const TOPS: [f32; 11] = [0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0];
@@ -424,11 +430,17 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
                 [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
                 Stroke::new(1.0, theme::BORDER.gamma_multiply(0.35)),
             );
-            painter.text(
-                egui::pos2(x, plot.bottom() + 2.0),
-                Align2::CENTER_TOP,
+            // Centred under its tick, but kept whole at either end of the
+            // graph: the newest tick sits at the right edge in the live view.
+            let galley = painter.layout_no_wrap(
                 clock(tick, with_seconds),
                 FontId::proportional(9.5),
+                theme::TEXT_DIM,
+            );
+            let left = label_left(x, galley.size().x, plot.left(), rect.right() - 2.0);
+            painter.galley(
+                egui::pos2(left, plot.bottom() + 2.0),
+                galley,
                 theme::TEXT_DIM,
             );
             tick += step;
@@ -553,6 +565,18 @@ mod tests {
             let step = tick_step(span, 6.0);
             assert!(span / step <= 6.0 || step == 14400.0, "{span} -> {step}");
         }
+    }
+
+    #[test]
+    fn clock_labels_stay_whole_at_the_edges() {
+        // In the middle: centred on the tick.
+        assert_eq!(label_left(200.0, 40.0, 50.0, 400.0), 180.0);
+        // The newest tick, at the right edge: pulled in, not cut off.
+        assert_eq!(label_left(398.0, 40.0, 50.0, 400.0), 360.0);
+        // The oldest tick, at the left edge.
+        assert_eq!(label_left(52.0, 40.0, 50.0, 400.0), 50.0);
+        // A graph narrower than the label keeps the hours visible.
+        assert_eq!(label_left(60.0, 40.0, 50.0, 70.0), 50.0);
     }
 
     #[test]
