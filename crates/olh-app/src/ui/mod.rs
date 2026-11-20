@@ -16,8 +16,10 @@ use olh_core::{
 
 pub mod browser;
 pub mod chains;
+pub mod processing;
 pub mod snapshots;
 pub mod theme;
+pub mod timeline;
 pub mod top_bar;
 pub mod widgets;
 pub mod windows;
@@ -132,6 +134,11 @@ pub struct UiState {
     pub show_routing: bool,
     pub show_mappings: bool,
     pub audio_draft: AudioSettingsDraft,
+    /// Whether the CPU timeline panel is shown (remembered in the settings).
+    pub show_timeline: bool,
+    pub timeline: timeline::TimelineState,
+    /// The processing-time figures as shown in the status bar.
+    pub processing: processing::ProcessingReadout,
 }
 
 /// Something the user asked for. Applied by the app after drawing.
@@ -189,6 +196,10 @@ pub enum Action {
     ApplyAudioSettings(StreamRequest),
     RefreshDevices,
     RescanPlugins,
+
+    ToggleTimeline,
+    ClearLoadHistory,
+    ExportLoadHistory,
 }
 
 /// `1`, `1–2`, `5–10`: the hardware channels a chain is patched to.

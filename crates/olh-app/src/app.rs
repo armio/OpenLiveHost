@@ -10,7 +10,7 @@ use olh_audio::midi::MidiInputs;
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
 use olh_core::session::{Route, Session, SESSION_EXTENSION};
-use olh_core::{ChainId, Engine, EngineEvent, PluginDescriptor, PluginFormat, SlotId};
+use olh_core::{ChainId, Engine, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat, SlotId};
 use olh_plugins::HostLoader;
 
 use crate::audio::AudioManager;
@@ -57,6 +57,8 @@ pub struct App {
     status: Status,
     last_frame: Instant,
     last_slow_poll: Instant,
+    /// Device dropouts already put on the CPU timeline.
+    marked_dropouts: u64,
     shown_title: String,
     started: Instant,
     open_editors_pending: bool,
@@ -84,6 +86,7 @@ impl App {
         let repaint = cc.egui_ctx.clone();
         let midi = MidiInputs::open(Some(Arc::new(move || repaint.request_repaint())));
 
+        let show_timeline = settings.show_cpu_timeline;
         let mut app = Self {
             engine: Engine::new(Box::new(HostLoader::new())),
             audio: AudioManager::new(request.clone()),
@@ -91,7 +94,10 @@ impl App {
             settings,
             plugins: olh_plugins::scan(),
             editors: EditorWindows::default(),
-            state: UiState::default(),
+            state: UiState {
+                show_timeline,
+                ..UiState::default()
+            },
             session_path: None,
             status: Status {
                 text: "Ready".into(),
@@ -99,6 +105,7 @@ impl App {
             },
             last_frame: Instant::now(),
             last_slow_poll: Instant::now(),
+            marked_dropouts: 0,
             shown_title: String::new(),
             started: Instant::now(),
             open_editors_pending: options.open_editors,
@@ -496,6 +503,15 @@ impl App {
                 }
                 Ok(Some(message))
             }
+            Action::ToggleTimeline => {
+                self.state.show_timeline = !self.state.show_timeline;
+                Ok(None)
+            }
+            Action::ClearLoadHistory => {
+                self.engine.clear_load_history();
+                Ok(Some("CPU timeline cleared".into()))
+            }
+            Action::ExportLoadHistory => self.export_load_history(),
         }
     }
 
@@ -604,6 +620,45 @@ impl App {
         }
     }
 
+    /// Put dropouts the audio device reported on the CPU timeline.
+    fn mark_dropouts(&mut self) {
+        let reported = self.audio.xruns();
+        if reported > self.marked_dropouts {
+            let new = reported - self.marked_dropouts;
+            let label = if new == 1 {
+                "Dropout".to_string()
+            } else {
+                format!("{new} dropouts")
+            };
+            self.engine.mark_load(MarkerKind::Dropout, label);
+        }
+        // A restarted stream counts from zero again.
+        self.marked_dropouts = reported;
+    }
+
+    /// Save the CPU timeline as a CSV file.
+    fn export_load_history(&mut self) -> Result<Option<String>, String> {
+        let history = self.engine.load_history();
+        if history.is_empty() {
+            return Err("Nothing has been recorded yet".into());
+        }
+        let name = format!("cpu-{}.csv", chrono::Local::now().format("%Y-%m-%d-%H%M"));
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CSV", &["csv"])
+            .set_file_name(name)
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        let csv = ui::timeline::to_csv(history.points(), history.markers());
+        std::fs::write(&path, csv).map_err(|e| format!("Could not export: {e}"))?;
+        Ok(Some(format!(
+            "Exported {} measurements to {}",
+            history.len(),
+            path.display()
+        )))
+    }
+
     /// Things that only need doing about once a second.
     fn slow_poll(&mut self) {
         self.midi.refresh();
@@ -709,6 +764,11 @@ impl eframe::App for App {
         }
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
+        self.mark_dropouts();
+        if self.state.show_timeline != self.settings.show_cpu_timeline {
+            self.settings.show_cpu_timeline = self.state.show_timeline;
+            self.settings.save();
+        }
         if self.last_slow_poll.elapsed() >= Duration::from_secs(1) {
             self.last_slow_poll = Instant::now();
             self.slow_poll();
@@ -745,11 +805,14 @@ impl eframe::App for App {
             .midi_learn_target()
             .map(|target| windows::target_label(target, &self.engine));
         let midi_ports = self.midi.port_names();
+        // Read once per frame: reading resets the engine's peaks.
+        let stats = self.engine.stats();
+        self.state.processing.update(&stats, dt);
         let top = TopBarInfo {
             session_name: self.engine.name(),
             modified: self.engine.is_modified(),
             stream: self.audio.info(),
-            stats: self.engine.stats(),
+            stats,
             xruns: self.audio.xruns(),
             tempo: self.engine.tempo(),
             learning,
@@ -760,8 +823,22 @@ impl eframe::App for App {
             ui::top_bar::top_bar(ui, &top, &mut self.state, &mut actions);
         });
         egui::Panel::bottom("status-bar").show(ui, |ui| {
-            ui::top_bar::status_bar(ui, &self.status.text, self.status.is_error);
+            ui::top_bar::status_bar(ui, &self.status.text, self.status.is_error, &mut self.state);
         });
+        if self.state.show_timeline {
+            egui::Panel::bottom("cpu-timeline")
+                .resizable(true)
+                .default_size(150.0)
+                .min_size(90.0)
+                .show(ui, |ui| {
+                    ui::timeline::timeline_panel(
+                        ui,
+                        self.engine.load_history(),
+                        &mut self.state.timeline,
+                        &mut actions,
+                    );
+                });
+        }
         egui::Panel::left("browser")
             .resizable(true)
             .default_size(230.0)

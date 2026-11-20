@@ -52,7 +52,15 @@ fn engine_runs_on_the_null_driver() {
         peak = peak.max(engine.take_meters(chain).unwrap().output[0]);
     }
     assert!(peak > 0.05, "tone should reach the meters, got {peak}");
-    assert!(engine.stats().running);
+    let stats = engine.stats();
+    assert!(stats.running);
+    // Each buffer the driver asks for is timed against its own duration.
+    assert!(
+        (stats.buffer_time - 64.0 / 44_100.0).abs() < 1e-7,
+        "{stats:?}"
+    );
+    assert!(stats.processing_time > 0.0, "{stats:?}");
+    assert!(stats.processing_peak >= stats.processing_time, "{stats:?}");
 
     // Stopping is synchronous: once the stream is dropped the engine can stop.
     drop(stream);

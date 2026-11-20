@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use olh_core::builtin::{self, gain, BuiltinLoader};
 use olh_core::engine::{Engine, EngineError, EngineEvent, HardwarePatch};
@@ -40,6 +41,8 @@ struct Probe {
     fail_activation: AtomicBool,
     /// Last value received for parameter 0, in 1/1000.
     last_param: AtomicUsize,
+    /// Microseconds of work the processor does in every block.
+    work_micros: AtomicUsize,
 }
 
 struct ProbeInstance {
@@ -140,6 +143,13 @@ impl PluginProcessor for ProbeProcessor {
         if self.probe.emit_nan.load(Ordering::SeqCst) {
             for ch in ctx.audio.iter_mut() {
                 ch.fill(f32::NAN);
+            }
+        }
+        let work = self.probe.work_micros.load(Ordering::SeqCst) as u64;
+        if work > 0 {
+            let until = Instant::now() + Duration::from_micros(work);
+            while Instant::now() < until {
+                std::hint::spin_loop();
             }
         }
     }
@@ -1076,4 +1086,187 @@ fn the_audio_side_runs_on_another_thread() {
     assert!(blocks > 0);
     engine.stop().unwrap();
     assert_eq!(engine.chain(chain).unwrap().slots().len(), 100);
+}
+
+#[test]
+fn dsp_load_is_recorded_on_a_timeline_with_markers() {
+    use olh_core::MarkerKind;
+
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    assert!(engine.load_history().is_empty());
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    // 64-frame blocks at 48 kHz: 75 blocks are 100 ms, one timeline bucket.
+    run(&mut rt, 0.1, 74);
+    engine.idle();
+    assert!(
+        engine.load_history().is_empty(),
+        "nothing is recorded before a bucket is complete"
+    );
+    run(&mut rt, 0.1, 1);
+    engine.idle();
+    assert_eq!(engine.load_history().len(), 1);
+
+    run(&mut rt, 0.1, 75 * 5);
+    engine.idle();
+    let history = engine.load_history();
+    assert_eq!(history.len(), 6);
+    let now = history.now();
+    for point in history.points() {
+        assert!(
+            point.average > 0.0 && point.average.is_finite(),
+            "{point:?}"
+        );
+        assert!(point.peak >= point.average, "{point:?}");
+        assert!(point.time <= now && point.time > now - 60.0, "{point:?}");
+    }
+    let times: Vec<f64> = history.points().map(|p| p.time).collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "oldest first");
+    let summary = history.summary(0.0, now).unwrap();
+    assert!(summary.peak >= summary.average);
+    assert_eq!(summary.dropouts, 0);
+
+    // The engine marks what it knows about; the application adds the rest.
+    let snapshot = engine.capture_snapshot("Verse");
+    engine.recall_snapshot(snapshot).unwrap();
+    engine.add_cue("Song 1", Some(snapshot));
+    engine.go_cue(0).unwrap();
+    engine.mark_load(MarkerKind::Dropout, "2 dropouts");
+    let markers: Vec<(MarkerKind, String)> = engine
+        .load_history()
+        .markers()
+        .map(|m| (m.kind, m.label.clone()))
+        .collect();
+    assert_eq!(markers.len(), 4, "{markers:?}");
+    assert_eq!(markers[0].0, MarkerKind::AudioStarted);
+    assert!(markers[0].1.contains("48000 Hz"), "{markers:?}");
+    assert_eq!(markers[1], (MarkerKind::Snapshot, "Snapshot: Verse".into()));
+    // A cue that recalls a snapshot is one event, not two.
+    assert_eq!(markers[2], (MarkerKind::Cue, "Cue 1: Song 1".into()));
+    assert_eq!(markers[3], (MarkerKind::Dropout, "2 dropouts".into()));
+    assert_eq!(
+        engine
+            .load_history()
+            .summary(0.0, f64::MAX)
+            .unwrap()
+            .dropouts,
+        1
+    );
+
+    // The timeline outlives an audio restart: measurements still in flight
+    // are kept, and the restart itself is marked.
+    run(&mut rt, 0.1, 75);
+    drop(rt);
+    engine.stop().unwrap();
+    assert_eq!(engine.load_history().len(), 7);
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    run(&mut rt, 0.1, 75);
+    engine.idle();
+    assert_eq!(engine.load_history().len(), 8);
+    assert_eq!(
+        engine
+            .load_history()
+            .markers()
+            .filter(|m| m.kind == MarkerKind::AudioStarted)
+            .count(),
+        2
+    );
+
+    engine.clear_load_history();
+    assert!(engine.load_history().is_empty());
+    assert_eq!(engine.load_history().markers().count(), 0);
+    let _ = chain;
+}
+
+#[test]
+fn processing_time_is_reported_per_buffer() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+
+    // Nothing to report before audio runs.
+    let stats = engine.stats();
+    assert_eq!(
+        (
+            stats.processing_time,
+            stats.processing_peak,
+            stats.buffer_time
+        ),
+        (0.0, 0.0, 0.0)
+    );
+
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    // A plugin that takes 200 µs over every block, for two seconds of audio:
+    // long enough for the smoothed figure to settle.
+    probe.work_micros.store(200, Ordering::SeqCst);
+    run(&mut rt, 0.1, 1500);
+    let stats = engine.stats();
+    let buffer = BLOCK as f32 / 48_000.0;
+    assert!(
+        (stats.buffer_time - buffer).abs() < 1e-9,
+        "a buffer of {BLOCK} frames lasts {buffer} s, got {}",
+        stats.buffer_time
+    );
+    // In seconds, and never less than the work that was really done. (How
+    // much more depends on the machine running the test.)
+    assert!(
+        (0.000_199..0.005).contains(&stats.processing_time),
+        "{stats:?}"
+    );
+    assert!(stats.processing_peak >= 0.000_2, "{stats:?}");
+    // The load is the same measurement, as a fraction of the buffer.
+    let as_load = stats.processing_time / stats.buffer_time;
+    assert!(
+        (stats.load - as_load).abs() < 0.01 * as_load,
+        "load {} vs {as_load}",
+        stats.load
+    );
+
+    // The peak is the slowest buffer since the last look.
+    assert_eq!(engine.stats().processing_peak, 0.0);
+    run(&mut rt, 0.1, 1);
+    assert!(engine.stats().processing_peak >= 0.000_2);
+
+    // A device that delivers a shorter buffer leaves less time for it.
+    rt.begin_block(BLOCK / 2);
+    rt.process_block();
+    let stats = engine.stats();
+    assert!(
+        (stats.buffer_time - buffer / 2.0).abs() < 1e-9,
+        "{}",
+        stats.buffer_time
+    );
+
+    drop(rt);
+    engine.stop().unwrap();
+    let stats = engine.stats();
+    assert_eq!(
+        (
+            stats.processing_time,
+            stats.processing_peak,
+            stats.buffer_time
+        ),
+        (0.0, 0.0, 0.0)
+    );
+}
+
+#[test]
+fn the_load_timeline_survives_a_control_thread_that_falls_behind() {
+    let mut engine = engine();
+    stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    // Far more buckets than the queue holds, without a single `idle`.
+    run(&mut rt, 0.1, 75 * 5000);
+    engine.idle();
+    let recorded = engine.load_history().len();
+    assert!((4000..=4096).contains(&recorded), "{recorded}");
+    // Once drained, recording carries on at full resolution.
+    run(&mut rt, 0.1, 75 * 3);
+    engine.idle();
+    let after = engine.load_history().len();
+    assert!(
+        after > recorded && after <= recorded + 3,
+        "{recorded} -> {after}"
+    );
 }

@@ -3,6 +3,8 @@
 //! here, the way a plugin is laid out on disk.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use olh_core::plugin::{
     ActivateConfig, Event, EventQueue, PluginDescriptor, PluginError, PluginFormat, PluginInstance,
@@ -18,27 +20,127 @@ use olh_test_vst3::{
 
 const BLOCK: usize = 128;
 
-/// The plugin binary cargo built for the `olh-test-vst3` dependency.
-fn plugin_library() -> PathBuf {
-    let executable = std::env::current_exe().expect("test executable path");
-    let deps = executable.parent().expect("deps directory");
-    let names = [
-        "libolh_test_vst3.so",
-        "libolh_test_vst3.dylib",
-        "olh_test_vst3.dll",
-    ];
-    for folder in [deps, deps.parent().expect("target directory")] {
-        for name in names {
-            let candidate = folder.join(name);
-            if candidate.exists() {
-                return candidate;
+/// File name of the test plugin's library on this platform.
+fn library_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "libolh_test_vst3.dylib"
+    } else if cfg!(target_os = "windows") {
+        "olh_test_vst3.dll"
+    } else {
+        "libolh_test_vst3.so"
+    }
+}
+
+/// Every file called `name` below `folder`, with its modification time.
+fn find_below(folder: &Path, name: &str, depth: usize, found: &mut Vec<(SystemTime, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if depth > 0 {
+                find_below(&path, name, depth - 1, found);
             }
+        } else if path.file_name().is_some_and(|n| n == name) {
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            found.push((modified, path));
         }
     }
-    panic!(
-        "the test plugin library was not found near {}",
-        deps.display()
+}
+
+/// Find the library `name` that belongs to the test executable at
+/// `executable`.
+///
+/// Where cargo puts a dependency's dynamic library relative to a test
+/// executable depends on the cargo version (next to it in `deps/`, or in a
+/// per-package build directory). So instead of assuming a layout, search
+/// outwards from the executable, nearest folder first, and take the most
+/// recently built copy.
+fn locate_library(executable: &Path, name: &str) -> Option<PathBuf> {
+    for (level, folder) in executable.ancestors().skip(1).take(7).enumerate() {
+        let mut found = Vec::new();
+        // Each step outwards may look one level deeper, enough to reach a
+        // sibling package's output folder.
+        find_below(folder, name, level + 1, &mut found);
+        if let Some((_, newest)) = found.into_iter().max_by_key(|(time, _)| *time) {
+            return Some(newest);
+        }
+        // Cargo marks the top of a target directory with this file; there
+        // is nothing of ours above it.
+        if folder.join("CACHEDIR.TAG").exists() {
+            break;
+        }
+    }
+    None
+}
+
+/// The plugin binary cargo built for the `olh-test-vst3` dependency.
+fn plugin_library() -> PathBuf {
+    static LIBRARY: OnceLock<PathBuf> = OnceLock::new();
+    LIBRARY
+        .get_or_init(|| {
+            let executable = std::env::current_exe().expect("test executable path");
+            locate_library(&executable, library_name()).unwrap_or_else(|| {
+                panic!(
+                    "{} was not found around {}; is olh-test-vst3 still a dev-dependency?",
+                    library_name(),
+                    executable.display()
+                )
+            })
+        })
+        .clone()
+}
+
+#[test]
+fn the_test_plugin_is_found_in_either_cargo_layout() {
+    let root = std::env::temp_dir().join(format!("olh-vst3-layout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let touch = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    };
+
+    // Classic layout: everything side by side in `deps/`.
+    let classic = root.join("classic");
+    touch(&classic.join("CACHEDIR.TAG"));
+    touch(&classic.join("debug/deps/vst3_host-0001"));
+    touch(&classic.join("debug/deps/libplugin.so"));
+    assert_eq!(
+        locate_library(&classic.join("debug/deps/vst3_host-0001"), "libplugin.so"),
+        Some(classic.join("debug/deps/libplugin.so"))
     );
+
+    // Per-package layout: the library lives in a sibling package's folder,
+    // possibly next to a stale copy from an earlier build.
+    let packaged = root.join("packaged");
+    touch(&packaged.join("CACHEDIR.TAG"));
+    let executable = packaged.join("debug/build/olh-plugins/aaaa/out/vst3_host-aaaa");
+    touch(&executable);
+    let stale = packaged.join("debug/build/olh-test-vst3/bbbb/out/libplugin.so");
+    let fresh = packaged.join("debug/build/olh-test-vst3/cccc/out/libplugin.so");
+    touch(&stale);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    touch(&fresh);
+    assert_eq!(locate_library(&executable, "libplugin.so"), Some(fresh));
+
+    // A library outside the target directory is never picked up.
+    let outside = root.join("outside");
+    touch(&root.join("libstray.so"));
+    touch(&outside.join("CACHEDIR.TAG"));
+    touch(&outside.join("debug/deps/vst3_host-0002"));
+    assert_eq!(
+        locate_library(&outside.join("debug/deps/vst3_host-0002"), "libstray.so"),
+        None
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// A scratch folder holding a freshly assembled bundle; removed on drop.

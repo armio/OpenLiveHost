@@ -186,9 +186,10 @@ pub fn meter(ui: &mut Ui, levels: &[f32], holds: &[f32], height: f32) {
     );
 }
 
-/// A small horizontal load bar (0..1, turns red near overload).
-pub fn load_bar(ui: &mut Ui, load: f32, peak: f32) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(70.0, 12.0), Sense::hover());
+/// A small horizontal load bar (0..1, turns red near overload). Clicking it
+/// is how the CPU timeline is shown and hidden.
+pub fn load_bar(ui: &mut Ui, load: f32, peak: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(70.0, 12.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect_filled(rect, 2.0, theme::BACKGROUND);
@@ -209,10 +210,10 @@ pub fn load_bar(ui: &mut Ui, load: f32, peak: f32) {
         );
     }
     response.on_hover_text(format!(
-        "DSP load {:.0} % (recent peak {:.0} %)",
+        "DSP load {:.0} % (recent peak {:.0} %) · click for the timeline",
         load * 100.0,
         peak * 100.0
-    ));
+    ))
 }
 
 /// A small round indicator light.

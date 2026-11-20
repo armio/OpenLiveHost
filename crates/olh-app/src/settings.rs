@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppSettings {
     /// Device id; `None` follows the system default output device.
     #[serde(default)]
@@ -17,6 +17,25 @@ pub struct AppSettings {
     /// Session reopened on launch.
     #[serde(default)]
     pub last_session: Option<PathBuf>,
+    /// Whether the CPU timeline panel is shown.
+    #[serde(default = "shown")]
+    pub show_cpu_timeline: bool,
+}
+
+fn shown() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            device: None,
+            sample_rate: None,
+            buffer_size: None,
+            last_session: None,
+            show_cpu_timeline: true,
+        }
+    }
 }
 
 impl AppSettings {

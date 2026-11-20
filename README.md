@@ -40,6 +40,14 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
   and buffer size give you. Plugin latency is shown per chain.
+- **CPU timeline** — DSP load is recorded for the whole session, not just
+  shown as a number: the average and the worst single block of every 100 ms,
+  measured on the audio thread and kept for up to twelve hours. Dropouts,
+  snapshot recalls and cues are marked on it, so a spike can be matched to
+  what happened. Drag to look back, scroll to zoom, export as CSV.
+- **Processing time** — the status bar shows how long the engine takes over
+  one buffer, in milliseconds, next to the slowest recent buffer and how long
+  a buffer lasts: the headroom as a time, not just a percentage.
 - **Built for a show** — the audio thread never waits on the interface:
   edits are compiled off to the side and swapped in. Bypass crossfades, fader
   moves ramp, and a plugin that outputs garbage (NaN) has its chain silenced
@@ -102,6 +110,43 @@ Notes for macOS:
    snapshot, GO or TAP): choose it and move a control.
 
 For buses and sends, open *Setup → Routing matrix*.
+
+### The CPU timeline
+
+![The CPU timeline](docs/cpu-timeline.png)
+
+The strip along the bottom is a recording of DSP load. The solid bars are
+the average; the lighter bars above them are the worst single block in that
+stretch of time, which is what causes a dropout. Blue markers are snapshot
+recalls and cues, red ones are dropouts reported by the audio device.
+
+- **Drag** the graph to look back in time; double-click or press *live* to
+  return to the present.
+- **Scroll** over it to zoom, or pick a range: 1 m, 5 m, 30 m, 2 h, all.
+- *fit* scales the vertical axis to what is on screen instead of 0–100 %.
+- The figures above the graph (average, peak and when it happened) describe
+  what is currently in view.
+- *export…* saves the whole recording as a CSV file.
+
+Click the load bar in the top bar to hide or show it. Recording continues
+either way, and survives audio device restarts.
+
+### Processing time
+
+![The processing-time readout](docs/processing-time.png)
+
+The status bar shows how long the engine takes to process one buffer of
+audio: the typical time, the slowest buffer of the last few seconds, and how
+long one buffer lasts at the current buffer size and sample rate. The small
+meter fills as the typical time approaches the buffer's duration; the line
+across it is the slowest recent buffer.
+
+A buffer that takes longer than it lasts is a dropout, so the figure to watch
+is the slowest one against the buffer's duration. Milliseconds also make the
+cost of a plugin plain: add one and see what it adds to every buffer. Hover
+for the details; click to show or hide the timeline.
+
+`olh run` prints the same figures every few seconds.
 
 ## Command line
 

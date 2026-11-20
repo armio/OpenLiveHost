@@ -69,22 +69,39 @@ fn the_default_device_runs_the_engine() {
     let stream = prepared.start(processor).expect("start stream");
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while engine.stats().frames_processed < info.sample_rate as u64 / 4 && Instant::now() < deadline
-    {
+    let mut stats = engine.stats();
+    // Peaks are "since the last look": keep the worst of them.
+    let (mut worst_load, mut slowest) = (0.0_f32, 0.0_f32);
+    while stats.frames_processed < info.sample_rate as u64 / 4 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
         engine.idle();
+        stats = engine.stats();
+        worst_load = worst_load.max(stats.load_peak);
+        slowest = slowest.max(stats.processing_peak);
     }
-    let stats = engine.stats();
     println!(
-        "processed {} frames, load {:.1} %, peak {:.1} %, xruns {}",
+        "processed {} frames, load {:.1} %, peak {:.1} %, \
+         processing {:.3} ms, slowest {:.3} ms of {:.3} ms, xruns {}",
         stats.frames_processed,
         stats.load * 100.0,
-        stats.load_peak * 100.0,
+        worst_load * 100.0,
+        stats.processing_time * 1000.0,
+        slowest * 1000.0,
+        stats.buffer_time * 1000.0,
         stream.xruns()
     );
     assert!(
         stats.frames_processed >= info.sample_rate as u64 / 4,
         "the device callback should be running"
+    );
+    // Every device buffer is timed, against a duration no longer than the
+    // largest buffer the engine was started for.
+    assert!(stats.processing_time > 0.0 && slowest > 0.0, "{stats:?}");
+    let longest = info.engine_config().max_block as f32 / info.sample_rate as f32;
+    assert!(
+        stats.buffer_time > 0.0 && stats.buffer_time <= longest * 1.001,
+        "a buffer of {} s, expected at most {longest} s",
+        stats.buffer_time
     );
     assert_eq!(stream.failure(), None);
 

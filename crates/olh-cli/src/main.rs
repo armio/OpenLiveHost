@@ -334,9 +334,12 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
             last_report = Instant::now();
             let stats = engine.stats();
             println!(
-                "load {:>3.0} %  peak {:>3.0} %  dropouts {}",
+                "load {:>3.0} %  peak {:>3.0} %  processing {:.2} ms  slowest {:.2} ms  of {:.2} ms  dropouts {}",
                 stats.load * 100.0,
                 stats.load_peak * 100.0,
+                stats.processing_time * 1000.0,
+                stats.processing_peak * 1000.0,
+                stats.buffer_time * 1000.0,
                 stream.xruns()
             );
         }
