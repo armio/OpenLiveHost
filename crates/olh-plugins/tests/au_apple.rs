@@ -415,20 +415,37 @@ fn engine_runs_audio_units_in_a_chain() {
     engine.set_param(slot, cutoff.id, 1.0).unwrap();
     let open = run(&mut rt);
     let open_snapshot = engine.capture_snapshot("Open");
+    assert!(open > 0.2, "open filter should pass the tone, got {open}");
+
+    // AULowpass glides to a new cutoff rather than jumping, so give it time
+    // to arrive (each `run` is about 0.2 s of audio).
     engine.set_param(slot, cutoff.id, 0.0).unwrap();
-    let closed = run(&mut rt);
-    println!("open {open:.4} closed {closed:.6}");
-    assert!(open > 0.2);
-    assert!(closed < open * 0.1);
+    let mut closed = open;
+    for pass in 0..20 {
+        closed = run(&mut rt);
+        println!("closing, pass {pass}: {closed:.6}");
+        if closed < open * 0.1 {
+            break;
+        }
+    }
+    assert!(closed < open * 0.1, "closed filter should remove the tone");
 
     // Snapshot recall brings the filter back.
     engine.recall_snapshot(open_snapshot).unwrap();
     assert!(engine.param_value(slot, cutoff.id).unwrap() > 0.99);
-    assert!(run(&mut rt) > 0.2);
+    let mut reopened = 0.0;
+    for _ in 0..20 {
+        reopened = run(&mut rt);
+        if reopened > 0.2 {
+            break;
+        }
+    }
+    assert!(reopened > 0.2, "recalled snapshot should reopen the filter");
 
-    // Bypass passes the dry signal.
+    // Bypass passes the dry signal, whatever the filter is doing.
     engine.set_param(slot, cutoff.id, 0.0).unwrap();
     engine.set_bypass(slot, true).unwrap();
+    run(&mut rt);
     assert!(run(&mut rt) > 0.3);
 
     // The whole thing survives a save and a load into a fresh engine.

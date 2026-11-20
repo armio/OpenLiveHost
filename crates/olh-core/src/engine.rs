@@ -356,6 +356,8 @@ pub struct EngineStats {
     pub load: f32,
     /// Worst block since the last call.
     pub load_peak: f32,
+    /// Frames processed since the engine was started.
+    pub frames_processed: u64,
 }
 
 struct Link {
@@ -520,6 +522,7 @@ impl Engine {
             config: self.config,
             load: self.shared.load.get(),
             load_peak: self.shared.load_peak.swap(0.0),
+            frames_processed: self.shared.sample_pos.load(Ordering::Relaxed),
         }
     }
 
