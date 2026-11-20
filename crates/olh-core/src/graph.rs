@@ -30,6 +30,7 @@ use std::time::Instant;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::buffer::{add_scaled, apply_gain_ramp, AudioBuffer};
+use crate::load::{LoadMeter, LoadSample};
 use crate::plugin::{Event, EventQueue, PluginProcessor, ProcessContext, Transport};
 use crate::session::SlotId;
 use crate::util::{AtomicF32, AtomicF64, NoDenormals};
@@ -427,6 +428,8 @@ pub struct RtProcessor {
     shared: Arc<EngineShared>,
     config: AudioConfig,
     transport: Transport,
+    /// Folds block timings into the load timeline.
+    load: LoadMeter,
     /// Declared last so it is dropped last: by the time the engine sees the
     /// processor as gone, the graph above has already been released.
     _alive: AliveGuard,
@@ -446,6 +449,7 @@ impl RtProcessor {
         graph: Box<Graph>,
         commands: Consumer<RtCommand>,
         messages: Producer<RtMessage>,
+        load_samples: Producer<LoadSample>,
         shared: Arc<EngineShared>,
         config: AudioConfig,
     ) -> Self {
@@ -464,6 +468,7 @@ impl RtProcessor {
                 sample_rate: config.sample_rate,
                 ..Transport::default()
             },
+            load: LoadMeter::new(load_samples),
         }
     }
 
@@ -507,10 +512,13 @@ impl RtProcessor {
 
         if frames > 0 {
             let budget = frames as f64 / self.config.sample_rate;
-            let load = (started.elapsed().as_secs_f64() / budget) as f32;
+            let elapsed = started.elapsed();
+            let busy = elapsed.as_secs_f64();
+            let load = (busy / budget) as f32;
             let smoothed = self.shared.load.get();
             self.shared.load.set(smoothed + (load - smoothed) * 0.1);
             self.shared.load_peak.raise(load);
+            self.load.record(busy, budget, started + elapsed);
         }
     }
 

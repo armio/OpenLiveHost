@@ -40,6 +40,11 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
   and buffer size give you. Plugin latency is shown per chain.
+- **CPU timeline** — DSP load is recorded for the whole session, not just
+  shown as a number: the average and the worst single block of every 100 ms,
+  measured on the audio thread and kept for up to twelve hours. Dropouts,
+  snapshot recalls and cues are marked on it, so a spike can be matched to
+  what happened. Drag to look back, scroll to zoom, export as CSV.
 - **Built for a show** — the audio thread never waits on the interface:
   edits are compiled off to the side and swapped in. Bypass crossfades, fader
   moves ramp, and a plugin that outputs garbage (NaN) has its chain silenced
@@ -102,6 +107,26 @@ Notes for macOS:
    snapshot, GO or TAP): choose it and move a control.
 
 For buses and sends, open *Setup → Routing matrix*.
+
+### The CPU timeline
+
+![The CPU timeline](docs/cpu-timeline.png)
+
+The strip along the bottom is a recording of DSP load. The solid bars are
+the average; the lighter bars above them are the worst single block in that
+stretch of time, which is what causes a dropout. Blue markers are snapshot
+recalls and cues, red ones are dropouts reported by the audio device.
+
+- **Drag** the graph to look back in time; double-click or press *live* to
+  return to the present.
+- **Scroll** over it to zoom, or pick a range: 1 m, 5 m, 30 m, 2 h, all.
+- *fit* scales the vertical axis to what is on screen instead of 0–100 %.
+- The figures above the graph (average, peak and when it happened) describe
+  what is currently in view.
+- *export…* saves the whole recording as a CSV file.
+
+Click the load bar in the top bar to hide or show it. Recording continues
+either way, and survives audio device restarts.
 
 ## Command line
 

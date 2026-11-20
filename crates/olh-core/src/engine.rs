@@ -16,6 +16,7 @@ use crate::graph::{
     AudioConfig, ChainShared, EngineShared, Graph, GraphChain, MixSource, MixSourceKind, RtCommand,
     RtMessage, RtProcessor, SlotShared,
 };
+use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
 use crate::plugin::{
     ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent,
@@ -363,6 +364,8 @@ pub struct EngineStats {
 struct Link {
     commands: Producer<RtCommand>,
     messages: Consumer<RtMessage>,
+    /// Load measurements from the audio thread.
+    load_samples: Consumer<LoadSample>,
     /// A graph that did not fit into the command queue yet.
     pending: Option<Box<Graph>>,
 }
@@ -413,6 +416,8 @@ pub struct Engine {
     shared: Arc<EngineShared>,
     events: Vec<EngineEvent>,
     taps: Vec<Instant>,
+    /// The recorded DSP load timeline.
+    load_history: LoadHistory,
     modified: bool,
     /// > 0 while a multi-step edit is in progress; graph commits are deferred.
     batch: u32,
@@ -439,6 +444,7 @@ impl Engine {
             shared: Arc::new(EngineShared::default()),
             events: Vec::new(),
             taps: Vec::new(),
+            load_history: LoadHistory::default(),
             modified: false,
             batch: 0,
             commit_needed: false,
@@ -468,17 +474,30 @@ impl Engine {
         }
         let (command_tx, command_rx) = RingBuffer::new(16);
         let (message_tx, message_rx) = RingBuffer::new(8192);
+        // Ten samples a second: room for several minutes of a control thread
+        // that is not calling `idle`, after which samples merge (see
+        // `LoadMeter`).
+        let (load_tx, load_rx) = RingBuffer::new(4096);
         let graph = Box::new(self.build_graph());
         self.link = Some(Link {
             commands: command_tx,
             messages: message_rx,
+            load_samples: load_rx,
             pending: None,
         });
         self.commit_needed = false;
+        self.load_history.mark(
+            MarkerKind::AudioStarted,
+            format!(
+                "Audio started · {} Hz · {} in / {} out",
+                config.sample_rate, config.inputs, config.outputs
+            ),
+        );
         Ok(RtProcessor::new(
             graph,
             command_rx,
             message_tx,
+            load_tx,
             self.shared.clone(),
             config,
         ))
@@ -491,6 +510,12 @@ impl Engine {
         }
         if self.shared.rt_alive.load(Ordering::Acquire) {
             return Err(EngineError::StillRunning);
+        }
+        // Keep what the audio thread measured before it stopped.
+        if let Some(link) = self.link.as_mut() {
+            while let Ok(sample) = link.load_samples.pop() {
+                self.load_history.push(sample);
+            }
         }
         // Dropping the queues drops any graphs still travelling in them, so
         // from here on the control thread holds the only references.
@@ -526,12 +551,33 @@ impl Engine {
         }
     }
 
+    /// The recorded timeline of DSP load, with markers for the events worth
+    /// correlating it with. Updated by [`idle`](Self::idle).
+    pub fn load_history(&self) -> &LoadHistory {
+        &self.load_history
+    }
+
+    /// Put a marker on the load timeline at the current time. The engine
+    /// marks audio starts, snapshot recalls and cues itself; use this for
+    /// what only the application knows about (device dropouts).
+    pub fn mark_load(&mut self, kind: MarkerKind, label: impl Into<String>) {
+        self.load_history.mark(kind, label);
+    }
+
+    /// Forget the recorded load timeline.
+    pub fn clear_load_history(&mut self) {
+        self.load_history.clear();
+    }
+
     /// Run housekeeping and collect events. Call this regularly (every UI
     /// frame, or every few milliseconds when headless) on the main thread.
     pub fn idle(&mut self) -> Vec<EngineEvent> {
         // Messages from the audio thread.
         if let Some(link) = self.link.as_mut() {
             link.flush();
+            while let Ok(sample) = link.load_samples.pop() {
+                self.load_history.push(sample);
+            }
             while let Ok(message) = link.messages.pop() {
                 match message {
                     RtMessage::GraphRetired(graph) => drop(graph),
@@ -1523,12 +1569,22 @@ impl Engine {
     /// Apply a snapshot. Chains and plugins marked snapshot-safe, and those
     /// added after the snapshot was taken, are left alone.
     pub fn recall_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
+        self.recall(id, true)
+    }
+
+    /// Recall a snapshot; `mark` puts it on the load timeline (a cue that
+    /// recalls a snapshot is marked as the cue instead).
+    fn recall(&mut self, id: SnapshotId, mark: bool) -> Result<(), EngineError> {
         let snapshot = self
             .snapshots
             .iter()
             .find(|s| s.id == id)
             .cloned()
             .ok_or(EngineError::NoSuchSnapshot(id))?;
+        if mark {
+            self.load_history
+                .mark(MarkerKind::Snapshot, format!("Snapshot: {}", snapshot.name));
+        }
 
         for cs in &snapshot.chains {
             if let Ok(ci) = self.chain_index(cs.chain) {
@@ -1656,10 +1712,12 @@ impl Engine {
     pub fn go_cue(&mut self, index: usize) -> Result<(), EngineError> {
         let cue = self.cues.get(index).ok_or(EngineError::NoSuchCue)?;
         let snapshot = cue.snapshot;
+        self.load_history
+            .mark(MarkerKind::Cue, format!("Cue {}: {}", index + 1, cue.name));
         self.current_cue = Some(index);
         self.events.push(EngineEvent::CueFired { index });
         if let Some(snapshot) = snapshot {
-            self.recall_snapshot(snapshot)?;
+            self.recall(snapshot, false)?;
         }
         Ok(())
     }

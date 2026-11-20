@@ -66,6 +66,14 @@ pub fn top_bar(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions:
                 state.show_mappings = true;
                 ui.close();
             }
+            ui.separator();
+            if ui
+                .checkbox(&mut state.show_timeline, "CPU timeline")
+                .on_hover_text("A recording of DSP load over time, with dropouts and cues marked")
+                .clicked()
+            {
+                ui.close();
+            }
         });
 
         ui.separator();
@@ -155,7 +163,9 @@ fn engine_status(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
     if device.clicked() {
         state.show_audio_settings = true;
     }
-    widgets::load_bar(ui, info.stats.load, info.stats.load_peak);
+    if widgets::load_bar(ui, info.stats.load, info.stats.load_peak).clicked() {
+        state.show_timeline = !state.show_timeline;
+    }
     ui.label(
         RichText::new(format!("{:>3.0}%", info.stats.load * 100.0))
             .monospace()

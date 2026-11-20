@@ -1077,3 +1077,114 @@ fn the_audio_side_runs_on_another_thread() {
     engine.stop().unwrap();
     assert_eq!(engine.chain(chain).unwrap().slots().len(), 100);
 }
+
+#[test]
+fn dsp_load_is_recorded_on_a_timeline_with_markers() {
+    use olh_core::MarkerKind;
+
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    assert!(engine.load_history().is_empty());
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    // 64-frame blocks at 48 kHz: 75 blocks are 100 ms, one timeline bucket.
+    run(&mut rt, 0.1, 74);
+    engine.idle();
+    assert!(
+        engine.load_history().is_empty(),
+        "nothing is recorded before a bucket is complete"
+    );
+    run(&mut rt, 0.1, 1);
+    engine.idle();
+    assert_eq!(engine.load_history().len(), 1);
+
+    run(&mut rt, 0.1, 75 * 5);
+    engine.idle();
+    let history = engine.load_history();
+    assert_eq!(history.len(), 6);
+    let now = history.now();
+    for point in history.points() {
+        assert!(
+            point.average > 0.0 && point.average.is_finite(),
+            "{point:?}"
+        );
+        assert!(point.peak >= point.average, "{point:?}");
+        assert!(point.time <= now && point.time > now - 60.0, "{point:?}");
+    }
+    let times: Vec<f64> = history.points().map(|p| p.time).collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "oldest first");
+    let summary = history.summary(0.0, now).unwrap();
+    assert!(summary.peak >= summary.average);
+    assert_eq!(summary.dropouts, 0);
+
+    // The engine marks what it knows about; the application adds the rest.
+    let snapshot = engine.capture_snapshot("Verse");
+    engine.recall_snapshot(snapshot).unwrap();
+    engine.add_cue("Song 1", Some(snapshot));
+    engine.go_cue(0).unwrap();
+    engine.mark_load(MarkerKind::Dropout, "2 dropouts");
+    let markers: Vec<(MarkerKind, String)> = engine
+        .load_history()
+        .markers()
+        .map(|m| (m.kind, m.label.clone()))
+        .collect();
+    assert_eq!(markers.len(), 4, "{markers:?}");
+    assert_eq!(markers[0].0, MarkerKind::AudioStarted);
+    assert!(markers[0].1.contains("48000 Hz"), "{markers:?}");
+    assert_eq!(markers[1], (MarkerKind::Snapshot, "Snapshot: Verse".into()));
+    // A cue that recalls a snapshot is one event, not two.
+    assert_eq!(markers[2], (MarkerKind::Cue, "Cue 1: Song 1".into()));
+    assert_eq!(markers[3], (MarkerKind::Dropout, "2 dropouts".into()));
+    assert_eq!(
+        engine
+            .load_history()
+            .summary(0.0, f64::MAX)
+            .unwrap()
+            .dropouts,
+        1
+    );
+
+    // The timeline outlives an audio restart: measurements still in flight
+    // are kept, and the restart itself is marked.
+    run(&mut rt, 0.1, 75);
+    drop(rt);
+    engine.stop().unwrap();
+    assert_eq!(engine.load_history().len(), 7);
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    run(&mut rt, 0.1, 75);
+    engine.idle();
+    assert_eq!(engine.load_history().len(), 8);
+    assert_eq!(
+        engine
+            .load_history()
+            .markers()
+            .filter(|m| m.kind == MarkerKind::AudioStarted)
+            .count(),
+        2
+    );
+
+    engine.clear_load_history();
+    assert!(engine.load_history().is_empty());
+    assert_eq!(engine.load_history().markers().count(), 0);
+    let _ = chain;
+}
+
+#[test]
+fn the_load_timeline_survives_a_control_thread_that_falls_behind() {
+    let mut engine = engine();
+    stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    // Far more buckets than the queue holds, without a single `idle`.
+    run(&mut rt, 0.1, 75 * 5000);
+    engine.idle();
+    let recorded = engine.load_history().len();
+    assert!((4000..=4096).contains(&recorded), "{recorded}");
+    // Once drained, recording carries on at full resolution.
+    run(&mut rt, 0.1, 75 * 3);
+    engine.idle();
+    let after = engine.load_history().len();
+    assert!(
+        after > recorded && after <= recorded + 3,
+        "{recorded} -> {after}"
+    );
+}

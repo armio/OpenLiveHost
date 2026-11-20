@@ -123,6 +123,22 @@ units through the system's bridge.
 
 The engine, sessions, snapshots and the interface need no changes.
 
+## The load timeline
+
+The audio thread times every block it processes. `LoadMeter` (in
+`olh_core::load`) folds those timings into 100 ms buckets — total processing
+time over total audio time, plus the worst single block — and pushes one
+sample per bucket into a lock-free queue. `Engine::idle` drains the queue
+into `LoadHistory`, which places the samples on the wall clock and keeps the
+last twelve hours along with markers for audio starts, dropouts, snapshot
+recalls and cues.
+
+Recording on the audio thread rather than sampling from the interface is
+deliberate: the interface is busy (a file dialog, a plugin scan) at exactly
+the moments worth looking at later. If the queue fills because the control
+thread is not draining it, the meter keeps accumulating into the current
+bucket, so a stall costs time resolution but never hides a peak.
+
 ## Audio I/O
 
 `olh-audio` opens a device in two steps — `prepare` (configure the device,
