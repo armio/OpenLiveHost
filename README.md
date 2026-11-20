@@ -71,6 +71,9 @@ audio setup, start with an example session and no device:
 cargo run --release -- --demo --null-audio
 ```
 
+The app reopens the last session on launch. If that ever goes wrong (a
+plugin that misbehaves while loading, say), `--new` starts empty instead.
+
 Notes for macOS:
 
 - **Microphone permission.** macOS only delivers audio input to apps the user
@@ -165,7 +168,9 @@ Roughly in order:
 
 - VST3 hardening against commercial plugins; scanning in a separate process
 - CLAP hosting
+- MIDI routed to instrument plugins (today MIDI only drives controls)
 - Latency compensation between parallel chains
+- Spreading chains across CPU cores
 - A signed `.app` bundle
 - Separate input and output devices without a manual Aggregate Device
 - Sidechain inputs, per-route send levels in the interface

@@ -12,6 +12,9 @@ use olh_core::{Engine, EngineEvent, SlotId};
 pub struct EditorWindows {
     #[cfg(target_os = "macos")]
     windows: std::collections::HashMap<SlotId, macos::EditorWindow>,
+    /// Where the next window goes, so that windows do not stack exactly.
+    #[cfg(target_os = "macos")]
+    cascade: Option<(f64, f64)>,
 }
 
 impl EditorWindows {
@@ -41,7 +44,11 @@ impl EditorWindows {
                 window.focus();
                 return Ok(());
             }
-            let window = macos::EditorWindow::open(engine, slot, title)?;
+            // Start over from the centre once every window has been closed.
+            if self.windows.is_empty() {
+                self.cascade = None;
+            }
+            let window = macos::EditorWindow::open(engine, slot, title, &mut self.cascade)?;
             self.windows.insert(slot, window);
             Ok(())
         }
@@ -145,7 +152,12 @@ mod macos {
     }
 
     impl EditorWindow {
-        pub fn open(engine: &mut Engine, slot: SlotId, title: &str) -> Result<Self, String> {
+        pub fn open(
+            engine: &mut Engine,
+            slot: SlotId,
+            title: &str,
+            cascade: &mut Option<(f64, f64)>,
+        ) -> Result<Self, String> {
             let mtm = MainThreadMarker::new()
                 .ok_or("plugin editors can only be opened from the main thread")?;
             let instance = engine
@@ -192,7 +204,16 @@ mod macos {
                 );
             }
             window.setContentSize(NSSize::new(size.0 as f64, size.1 as f64));
-            window.center();
+            // The first window is centred; each further one is offset from
+            // the previous so that none hides another completely.
+            let next = match *cascade {
+                Some((x, y)) => window.cascadeTopLeftFromPoint(NSPoint::new(x, y)),
+                None => {
+                    window.center();
+                    window.cascadeTopLeftFromPoint(NSPoint::new(0.0, 0.0))
+                }
+            };
+            *cascade = Some((next.x, next.y));
             window.makeKeyAndOrderFront(None);
 
             Ok(Self {

@@ -30,6 +30,8 @@ pub struct Options {
     pub null_audio: bool,
     /// Start with a small example session.
     pub demo: bool,
+    /// Start empty instead of reopening the last session.
+    pub new_session: bool,
     /// Open the editors of the first few plugins once running (used by the
     /// automated launch check).
     pub open_editors: bool,
@@ -110,6 +112,8 @@ impl App {
 
         if options.demo {
             app.build_demo();
+        } else if options.new_session {
+            // Nothing to load; the way out if the last session misbehaves.
         } else if let Some(path) = options.session.or(app.settings.last_session.clone()) {
             if path.exists() {
                 app.load_session(&path);

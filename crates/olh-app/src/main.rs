@@ -19,6 +19,7 @@ Arguments:
   [SESSION]            Session file to open (default: the last one used)
 
 Options:
+      --new            Start with an empty session
       --null-audio     Do not open an audio device
       --demo           Start with a small example session
       --renderer <R>   Graphics backend: wgpu (default) or glow
@@ -45,6 +46,7 @@ fn main() -> eframe::Result {
                 println!("openlivehost {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--new" => options.new_session = true,
             "--null-audio" => options.null_audio = true,
             "--demo" => options.demo = true,
             // Undocumented aids for the automated launch check.
