@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use olh_core::builtin::{self, gain, BuiltinLoader};
 use olh_core::engine::{Engine, EngineError, EngineEvent, HardwarePatch};
@@ -40,6 +41,8 @@ struct Probe {
     fail_activation: AtomicBool,
     /// Last value received for parameter 0, in 1/1000.
     last_param: AtomicUsize,
+    /// Microseconds of work the processor does in every block.
+    work_micros: AtomicUsize,
 }
 
 struct ProbeInstance {
@@ -140,6 +143,13 @@ impl PluginProcessor for ProbeProcessor {
         if self.probe.emit_nan.load(Ordering::SeqCst) {
             for ch in ctx.audio.iter_mut() {
                 ch.fill(f32::NAN);
+            }
+        }
+        let work = self.probe.work_micros.load(Ordering::SeqCst) as u64;
+        if work > 0 {
+            let until = Instant::now() + Duration::from_micros(work);
+            while Instant::now() < until {
+                std::hint::spin_loop();
             }
         }
     }
@@ -1167,6 +1177,78 @@ fn dsp_load_is_recorded_on_a_timeline_with_markers() {
     assert!(engine.load_history().is_empty());
     assert_eq!(engine.load_history().markers().count(), 0);
     let _ = chain;
+}
+
+#[test]
+fn processing_time_is_reported_per_buffer() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+
+    // Nothing to report before audio runs.
+    let stats = engine.stats();
+    assert_eq!(
+        (
+            stats.processing_time,
+            stats.processing_peak,
+            stats.buffer_time
+        ),
+        (0.0, 0.0, 0.0)
+    );
+
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    // A plugin that takes 200 µs over every block, for two seconds of audio:
+    // long enough for the smoothed figure to settle.
+    probe.work_micros.store(200, Ordering::SeqCst);
+    run(&mut rt, 0.1, 1500);
+    let stats = engine.stats();
+    let buffer = BLOCK as f32 / 48_000.0;
+    assert!(
+        (stats.buffer_time - buffer).abs() < 1e-9,
+        "a buffer of {BLOCK} frames lasts {buffer} s, got {}",
+        stats.buffer_time
+    );
+    // In seconds, and never less than the work that was really done. (How
+    // much more depends on the machine running the test.)
+    assert!(
+        (0.000_199..0.005).contains(&stats.processing_time),
+        "{stats:?}"
+    );
+    assert!(stats.processing_peak >= 0.000_2, "{stats:?}");
+    // The load is the same measurement, as a fraction of the buffer.
+    let as_load = stats.processing_time / stats.buffer_time;
+    assert!(
+        (stats.load - as_load).abs() < 0.01 * as_load,
+        "load {} vs {as_load}",
+        stats.load
+    );
+
+    // The peak is the slowest buffer since the last look.
+    assert_eq!(engine.stats().processing_peak, 0.0);
+    run(&mut rt, 0.1, 1);
+    assert!(engine.stats().processing_peak >= 0.000_2);
+
+    // A device that delivers a shorter buffer leaves less time for it.
+    rt.begin_block(BLOCK / 2);
+    rt.process_block();
+    let stats = engine.stats();
+    assert!(
+        (stats.buffer_time - buffer / 2.0).abs() < 1e-9,
+        "{}",
+        stats.buffer_time
+    );
+
+    drop(rt);
+    engine.stop().unwrap();
+    let stats = engine.stats();
+    assert_eq!(
+        (
+            stats.processing_time,
+            stats.processing_peak,
+            stats.buffer_time
+        ),
+        (0.0, 0.0, 0.0)
+    );
 }
 
 #[test]

@@ -378,6 +378,9 @@ pub(crate) enum RtMessage {
     },
 }
 
+/// Time constant of the smoothed load and processing-time figures.
+const SMOOTHING_SECONDS: f64 = 0.25;
+
 /// Counters shared between the engine, the audio thread and the UI.
 #[derive(Debug)]
 pub struct EngineShared {
@@ -386,6 +389,13 @@ pub struct EngineShared {
     pub(crate) load: AtomicF32,
     /// Worst block since the control thread last read it.
     pub(crate) load_peak: AtomicF32,
+    /// Smoothed time spent processing one block, in seconds.
+    pub(crate) block_time: AtomicF32,
+    /// Slowest block since the control thread last read it, in seconds.
+    pub(crate) block_time_peak: AtomicF32,
+    /// How much audio the latest block held, in seconds: the time there was
+    /// to process it.
+    pub(crate) block_budget: AtomicF32,
     pub(crate) sample_pos: AtomicU64,
     /// True while an [`RtProcessor`] created by the engine is alive.
     pub(crate) rt_alive: AtomicBool,
@@ -397,6 +407,9 @@ impl Default for EngineShared {
             tempo_bpm: AtomicF64::new(120.0),
             load: AtomicF32::new(0.0),
             load_peak: AtomicF32::new(0.0),
+            block_time: AtomicF32::new(0.0),
+            block_time_peak: AtomicF32::new(0.0),
+            block_budget: AtomicF32::new(0.0),
             sample_pos: AtomicU64::new(0),
             rt_alive: AtomicBool::new(false),
         }
@@ -515,9 +528,19 @@ impl RtProcessor {
             let elapsed = started.elapsed();
             let busy = elapsed.as_secs_f64();
             let load = (busy / budget) as f32;
-            let smoothed = self.shared.load.get();
-            self.shared.load.set(smoothed + (load - smoothed) * 0.1);
-            self.shared.load_peak.raise(load);
+            // Smooth over a stretch of time rather than a number of blocks,
+            // so the figures settle the same way at any buffer size.
+            let weight = (budget / SMOOTHING_SECONDS).min(1.0) as f32;
+            let shared = &self.shared;
+            let smoothed = shared.load.get();
+            shared.load.set(smoothed + (load - smoothed) * weight);
+            shared.load_peak.raise(load);
+            let smoothed = shared.block_time.get();
+            shared
+                .block_time
+                .set(smoothed + (busy as f32 - smoothed) * weight);
+            shared.block_time_peak.raise(busy as f32);
+            shared.block_budget.set(budget as f32);
             self.load.record(busy, budget, started + elapsed);
         }
     }

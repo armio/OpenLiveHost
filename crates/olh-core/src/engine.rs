@@ -357,6 +357,13 @@ pub struct EngineStats {
     pub load: f32,
     /// Worst block since the last call.
     pub load_peak: f32,
+    /// Smoothed time the engine takes to process one buffer, in seconds.
+    pub processing_time: f32,
+    /// Slowest buffer since the last call, in seconds.
+    pub processing_peak: f32,
+    /// How long one buffer of audio lasts, in seconds: what the processing
+    /// time has to stay under. Zero until audio has run.
+    pub buffer_time: f32,
     /// Frames processed since the engine was started.
     pub frames_processed: u64,
 }
@@ -530,6 +537,9 @@ impl Engine {
         self.config = None;
         self.shared.load.set(0.0);
         self.shared.load_peak.set(0.0);
+        self.shared.block_time.set(0.0);
+        self.shared.block_time_peak.set(0.0);
+        self.shared.block_budget.set(0.0);
         Ok(())
     }
 
@@ -547,6 +557,9 @@ impl Engine {
             config: self.config,
             load: self.shared.load.get(),
             load_peak: self.shared.load_peak.swap(0.0),
+            processing_time: self.shared.block_time.get(),
+            processing_peak: self.shared.block_time_peak.swap(0.0),
+            buffer_time: self.shared.block_budget.get(),
             frames_processed: self.shared.sample_pos.load(Ordering::Relaxed),
         }
     }

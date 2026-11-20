@@ -805,11 +805,14 @@ impl eframe::App for App {
             .midi_learn_target()
             .map(|target| windows::target_label(target, &self.engine));
         let midi_ports = self.midi.port_names();
+        // Read once per frame: reading resets the engine's peaks.
+        let stats = self.engine.stats();
+        self.state.processing.update(&stats, dt);
         let top = TopBarInfo {
             session_name: self.engine.name(),
             modified: self.engine.is_modified(),
             stream: self.audio.info(),
-            stats: self.engine.stats(),
+            stats,
             xruns: self.audio.xruns(),
             tempo: self.engine.tempo(),
             learning,
@@ -820,7 +823,7 @@ impl eframe::App for App {
             ui::top_bar::top_bar(ui, &top, &mut self.state, &mut actions);
         });
         egui::Panel::bottom("status-bar").show(ui, |ui| {
-            ui::top_bar::status_bar(ui, &self.status.text, self.status.is_error);
+            ui::top_bar::status_bar(ui, &self.status.text, self.status.is_error, &mut self.state);
         });
         if self.state.show_timeline {
             egui::Panel::bottom("cpu-timeline")

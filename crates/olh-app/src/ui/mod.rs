@@ -16,6 +16,7 @@ use olh_core::{
 
 pub mod browser;
 pub mod chains;
+pub mod processing;
 pub mod snapshots;
 pub mod theme;
 pub mod timeline;
@@ -136,6 +137,8 @@ pub struct UiState {
     /// Whether the CPU timeline panel is shown (remembered in the settings).
     pub show_timeline: bool,
     pub timeline: timeline::TimelineState,
+    /// The processing-time figures as shown in the status bar.
+    pub processing: processing::ProcessingReadout,
 }
 
 /// Something the user asked for. Applied by the app after drawing.

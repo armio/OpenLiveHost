@@ -139,6 +139,17 @@ the moments worth looking at later. If the queue fills because the control
 thread is not draining it, the meter keeps accumulating into the current
 bucket, so a stall costs time resolution but never hides a peak.
 
+The same timings feed the live figures in `EngineStats`: the load, and the
+processing time of one buffer in seconds next to the buffer's own duration.
+Both are smoothed over a quarter of a second of audio rather than over a
+number of buffers, so they settle the same way at 32 samples as at 2048.
+The engine is started with a block size at least as large as the device's
+buffer, so one device buffer is one engine block and the figure is the time
+for a whole buffer. (Should a device deliver more than it was opened for, the
+buffer is split and each part is timed against its own share.) The peaks are
+the worst buffer since the figures were last read; holding them long enough
+to be seen is the interface's job (`ui/processing.rs`).
+
 ## Audio I/O
 
 `olh-audio` opens a device in two steps — `prepare` (configure the device,

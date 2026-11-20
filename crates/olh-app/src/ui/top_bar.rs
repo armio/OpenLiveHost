@@ -1,10 +1,10 @@
-//! The top bar: session menu, engine status, tempo.
+//! The top bar (session menu, engine status, tempo) and the status bar.
 
-use eframe::egui::{self, Button, DragValue, MenuBar, RichText, Ui};
+use eframe::egui::{Align, Button, DragValue, Label, Layout, MenuBar, RichText, Ui};
 use olh_audio::StreamInfo;
 use olh_core::{ControlTarget, EngineStats};
 
-use super::{theme, widgets, Action, UiState};
+use super::{processing, theme, widgets, Action, UiState};
 
 pub struct TopBarInfo<'a> {
     pub session_name: &'a str,
@@ -163,7 +163,9 @@ fn engine_status(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
     if device.clicked() {
         state.show_audio_settings = true;
     }
-    if widgets::load_bar(ui, info.stats.load, info.stats.load_peak).clicked() {
+    // The peak the engine reports is the worst buffer since the last frame;
+    // the readout holds on to it long enough to be seen.
+    if widgets::load_bar(ui, info.stats.load, state.processing.peak_load()).clicked() {
         state.show_timeline = !state.show_timeline;
     }
     ui.label(
@@ -189,21 +191,32 @@ fn trim_float(value: f64) -> String {
     text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
 }
 
-/// The status line at the bottom of the window.
-pub fn status_bar(ui: &mut Ui, message: &str, is_error: bool) {
+/// The status bar at the bottom of the window: the last message on the left,
+/// the processing time on the right.
+pub fn status_bar(ui: &mut Ui, message: &str, is_error: bool, state: &mut UiState) {
     ui.horizontal(|ui| {
-        let color = if is_error {
-            theme::DANGER
-        } else {
-            theme::TEXT_DIM
-        };
-        ui.label(RichText::new(message).small().color(color));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(concat!("OpenLiveHost ", env!("CARGO_PKG_VERSION")))
                     .small()
                     .color(theme::TEXT_DIM),
             );
+            ui.separator();
+            if processing::processing_time(ui, &state.processing).clicked() {
+                state.show_timeline = !state.show_timeline;
+            }
+            ui.separator();
+            // The message gets what is left, and is cut short rather than
+            // pushing the figures out of the window.
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let color = if is_error {
+                    theme::DANGER
+                } else {
+                    theme::TEXT_DIM
+                };
+                ui.add(Label::new(RichText::new(message).small().color(color)).truncate())
+                    .on_hover_text(message);
+            });
         });
     });
 }
