@@ -1,0 +1,36 @@
+[package]
+name = "olh-app"
+description = "OpenLiveHost desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "openlivehost"
+path = "src/main.rs"
+
+[dependencies]
+olh-core.workspace = true
+olh-plugins.workspace = true
+olh-audio.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs = "6"
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wgpu",
+    "x11",
+    "wayland",
+] }
+env_logger = "0.11"
+rfd = "0.15"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"

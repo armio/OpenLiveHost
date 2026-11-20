@@ -1,0 +1,78 @@
+//! OpenLiveHost — a live sound plugin host.
+
+mod app;
+mod audio;
+mod editor_window;
+mod settings;
+mod ui;
+
+use std::path::PathBuf;
+
+use eframe::egui;
+
+const USAGE: &str = "\
+OpenLiveHost — live sound plugin host
+
+Usage: openlivehost [OPTIONS] [SESSION]
+
+Arguments:
+  [SESSION]            Session file to open (default: the last one used)
+
+Options:
+      --null-audio     Do not open an audio device
+      --demo           Start with a small example session
+      --renderer <R>   Graphics backend: wgpu (default) or glow
+  -h, --help           Print help
+  -V, --version        Print version
+";
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp_millis()
+        .init();
+
+    let mut options = app::Options::default();
+    let mut renderer = eframe::Renderer::Wgpu;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("openlivehost {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--null-audio" => options.null_audio = true,
+            "--demo" => options.demo = true,
+            "--renderer" => match args.next().as_deref() {
+                Some("glow") => renderer = eframe::Renderer::Glow,
+                Some("wgpu") => renderer = eframe::Renderer::Wgpu,
+                other => {
+                    eprintln!("unknown renderer {other:?}; expected wgpu or glow");
+                    std::process::exit(2);
+                }
+            },
+            other if other.starts_with('-') => {
+                eprintln!("unknown option {other}\n\n{USAGE}");
+                std::process::exit(2);
+            }
+            path => options.session = Some(PathBuf::from(path)),
+        }
+    }
+
+    let native_options = eframe::NativeOptions {
+        renderer,
+        viewport: egui::ViewportBuilder::default()
+            .with_title("OpenLiveHost")
+            .with_inner_size([1320.0, 820.0])
+            .with_min_inner_size([940.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "OpenLiveHost",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, options)))),
+    )
+}

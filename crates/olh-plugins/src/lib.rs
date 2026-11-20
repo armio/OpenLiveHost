@@ -70,6 +70,24 @@ pub fn scan() -> Vec<PluginDescriptor> {
     }
 }
 
+/// Let the platform's main event loop run for up to `seconds`.
+///
+/// Audio Units deliver parameter notifications and asynchronous callbacks
+/// through the main thread's run loop. A GUI application runs that loop
+/// anyway; a headless host must call this regularly from its main thread.
+/// On other platforms it simply sleeps.
+pub fn run_main_loop(seconds: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_core_foundation::{kCFRunLoopDefaultMode, CFRunLoop};
+        // SAFETY: reading an immutable CoreFoundation constant.
+        let mode = unsafe { kCFRunLoopDefaultMode };
+        CFRunLoop::run_in_mode(mode, seconds, false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::thread::sleep(std::time::Duration::from_secs_f64(seconds.max(0.0)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

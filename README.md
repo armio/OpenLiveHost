@@ -1,1 +1,169 @@
 # OpenLiveHost
+
+An open-source plugin host for live sound, written in Rust. Run Audio Unit
+plugins as inserts, buses and effect returns on your Mac, recall them with
+snapshots and a cue list, and drive it all from a MIDI controller — in the
+spirit of LiveProfessor, with a codebase anyone can read and extend.
+
+![OpenLiveHost](docs/screenshot.png)
+
+> **Status: early.** The engine, Audio Unit hosting and CoreAudio I/O are
+> working and covered by tests that run on macOS in CI. It has not been used
+> on a show yet. Treat it as something to try in rehearsal, not something to
+> put between the band and the PA tonight.
+
+## What it does
+
+- **Chains** — a row of plugins with a fader, mute and meters. Mono, stereo
+  or up to 64 channels wide.
+- **Routing** — patch any hardware input or chain output to any chain input
+  or hardware output. Chains can feed other chains, so buses, parallel
+  processing and effect returns are just routes. Feedback loops are refused.
+- **Audio Units** — every effect, instrument and generator installed on the
+  Mac (v2 and v3), with their own editor windows. Plugins that publish no
+  editor get the system's generic one.
+- **Snapshots** — store and recall the parameters of every plugin plus
+  faders, mutes and bypasses. Recall is by parameter (glitch-free, the
+  default) or by full plugin state. Any chain or plugin can be made
+  snapshot-safe.
+- **Cue list** — a running order of snapshots with a big GO button.
+- **MIDI control** — MIDI learn for faders, mutes, bypasses, plugin
+  parameters, snapshot recall, cues and tap tempo. Controllers plugged in
+  mid-session are picked up automatically.
+- **Low latency** — input and output run in a single CoreAudio callback with
+  nothing buffered in between, so the round trip is whatever your interface
+  and buffer size give you. Plugin latency is shown per chain.
+- **Built for a show** — the audio thread never waits on the interface:
+  edits are compiled off to the side and swapped in. Bypass crossfades, fader
+  moves ramp, and a plugin that outputs garbage (NaN) has its chain silenced
+  for that block instead of reaching the PA. Sessions are saved atomically; a
+  session opened on a machine missing a plugin keeps that plugin's settings.
+- **Utilities included** — trim/polarity, an alignment delay and a tone/pink
+  noise generator.
+
+## Running it
+
+You need a Mac and the Rust toolchain ([rustup.rs](https://rustup.rs)).
+
+```bash
+git clone https://github.com/armio/OpenLiveHost.git
+```
+
+```bash
+cd OpenLiveHost
+```
+
+```bash
+cargo run --release
+```
+
+The first build takes a few minutes. To look around without touching your
+audio setup, start with an example session and no device:
+
+```bash
+cargo run --release -- --demo --null-audio
+```
+
+Notes for macOS:
+
+- **Microphone permission.** macOS only delivers audio input to apps the user
+  has approved. When started from a terminal, the prompt names your terminal
+  app; approve it, or inputs will be silent. A proper `.app` bundle is on the
+  roadmap.
+- **One device for input and output.** Pick your interface under
+  *Setup → Audio device*. To combine two devices (say, the built-in
+  microphone and speakers), create an Aggregate Device in *Audio MIDI Setup*
+  and select that.
+- New chains are patched to outputs 1–2 but to **no input**; opening a
+  microphone is always a deliberate choice.
+
+## Using it
+
+1. **Chain → Add stereo chain** (or mono). Pick its input and output at the
+   top and bottom of the strip.
+2. Click the chain's name to select it, then **double-click a plugin** in the
+   list on the left to add it. Click a plugin's name to open its editor; its
+   dot bypasses it; its `…` menu reorders or removes it.
+3. Set things up for a song, type a name under *Snapshots* and press
+   **Store new**. Double-click a snapshot to recall it.
+4. Right-click a snapshot → *Add to cue list*, then step through the show
+   with **GO**.
+5. Most controls have *MIDI learn* in their menu (right-click a parameter,
+   snapshot, GO or TAP): choose it and move a control.
+
+For buses and sends, open *Setup → Routing matrix*.
+
+## Command line
+
+`olh` inspects a machine and runs sessions without the interface — handy for
+checking a rig before a show, or for a headless rack computer.
+
+```bash
+cargo run --release -p olh-cli -- plugins
+```
+
+```bash
+cargo run --release -p olh-cli -- devices
+```
+
+```bash
+cargo run --release -p olh-cli -- describe au aufx:dely:appl
+```
+
+```bash
+cargo run --release -p olh-cli -- check examples/line-check.olh
+```
+
+```bash
+cargo run --release -p olh-cli -- run examples/line-check.olh
+```
+
+## Session files
+
+Sessions (`.olh`) are plain JSON: chains, routes, snapshots, cues and MIDI
+assignments, with plugin state embedded as base64. They can be diffed, kept
+in version control and fixed by hand. See
+[`examples/line-check.olh`](examples/line-check.olh).
+
+## How it is built
+
+| Crate | What it is |
+| --- | --- |
+| [`olh-core`](crates/olh-core) | The real-time engine: chains, routing, snapshots, cues, MIDI mappings, sessions, and the plugin abstraction. No platform dependencies. |
+| [`olh-plugins`](crates/olh-plugins) | Plugin formats. Today: Audio Units. |
+| [`olh-audio`](crates/olh-audio) | CoreAudio device I/O, a null driver, MIDI input. |
+| [`olh-app`](crates/olh-app) | The desktop application (`openlivehost`). |
+| [`olh-cli`](crates/olh-cli) | The command line tool (`olh`). |
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the threading model
+and how to add a plugin format.
+
+```bash
+cargo test --workspace
+```
+
+The engine's tests run anywhere. The Audio Unit and CoreAudio tests run on
+macOS against the Audio Units Apple ships with the system, so CI exercises
+real plugins on a real Mac.
+
+## Roadmap
+
+Roughly in order:
+
+- VST3 and CLAP hosting
+- Latency compensation between parallel chains
+- A signed `.app` bundle
+- Separate input and output devices without a manual Aggregate Device
+- Sidechain inputs, per-route send levels in the interface
+- MIDI output and OSC control
+- Undo, session autosave and backups
+- Windows and Linux audio backends (the engine already builds there)
+
+## License
+
+OpenLiveHost is free software under the
+[GNU General Public License, version 3 or later](LICENSE).
+
+Audio Units is a trademark of Apple Inc. LiveProfessor is a product of
+Audioström; OpenLiveHost is an independent project and not affiliated with
+either.

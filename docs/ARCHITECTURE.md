@@ -1,0 +1,135 @@
+# Architecture
+
+OpenLiveHost is a small number of crates with one hard rule between them:
+**nothing the audio thread does may wait on anything else.** Everything
+below follows from that.
+
+```
+            main thread                         audio thread
+  ┌───────────────────────────────┐      ┌────────────────────────┐
+  │ olh-app / olh-cli             │      │ device callback        │
+  │   UI, files, MIDI in          │      │  (CoreAudio IOProc)    │
+  │              │                │      │           │            │
+  │        olh_core::Engine       │      │  olh_core::RtProcessor │
+  │   session model, plugins,     │─────▶│   owns one Graph       │
+  │   snapshots, cues, mappings   │ ring │   processes chains     │
+  │              │                │◀─────│                        │
+  │   PluginInstance (per plugin) │ ring │ PluginProcessor (each) │
+  └───────────────────────────────┘      └────────────────────────┘
+```
+
+## Two halves of the engine
+
+`Engine` lives on the main thread and is not `Send`. It owns the session
+(chains, routes, snapshots, cues, MIDI mappings) and every plugin instance.
+
+`RtProcessor` is created by `Engine::start` and moved into the audio
+callback. It owns exactly one compiled `Graph` at a time and is the only
+thing that touches audio buffers.
+
+They talk through two lock-free ring buffers and a handful of atomics:
+
+- **Structural edits** (add/remove/move a plugin, change a route) never
+  modify the running graph. The engine compiles a new immutable `Graph` and
+  sends it over; the audio thread swaps a pointer at the start of a block and
+  sends the old graph back so it is freed on the main thread.
+- **Continuous values** (fader, mute, bypass) are atomics the audio thread
+  reads once per block and ramps towards.
+- **Parameter changes** go through a small queue per plugin. If a snapshot
+  recall produces more changes than fit, the rest wait on the main thread and
+  are sent on the following ticks; nothing is dropped and nothing blocks.
+
+### Who may touch what
+
+Chains and plugin slots outlive individual graphs, so their real-time state
+(buffers, the plugin's processor, ramp positions) lives in reference-counted
+cells that successive graphs share. Two rules keep that sound without locks:
+
+1. The mutable part of a cell is only touched by the thread processing a
+   graph that contains it — and only one graph is processed at a time.
+2. The main thread only touches it once it holds the *last* reference
+   (`Arc::get_mut`), which proves no graph on the audio thread can reach it.
+
+Rule 2 is what makes removing a plugin safe: the slot leaves the model, a
+graph without it is sent, and the plugin is deactivated and destroyed only
+after the audio thread has returned every graph that referenced it.
+Restarting a plugin (for a latency or channel-count change) is the same dance
+with re-activation at the end; audio keeps flowing around the plugin
+meanwhile.
+
+`crates/olh-core/src/graph.rs` holds the unsafe code this requires, with the
+invariants spelled out at the top of the file. `tests/engine.rs` exercises
+the hand-over under a real second thread.
+
+## The plugin abstraction
+
+Every format is adapted to two traits in `olh_core::plugin`:
+
+- `PluginInstance` — main thread. Parameters, state, editor, activation.
+- `PluginProcessor` — audio thread. `process` one block, in place.
+
+`activate` hands out the processor; `deactivate` takes it back. Parameters
+crossing this boundary are always normalized (0..1). A plugin sits on a
+chain of some width; the `PortBuffers` helper adapts when the plugin's
+channel count differs (mono plugin on a stereo chain, and so on).
+
+### Audio Units
+
+`olh-plugins/src/au` hosts Audio Units through the AudioToolbox C API
+(`AudioComponent` / `AudioUnit`), which reaches v2 units directly and v3
+units through the system's bridge.
+
+- **Scanning** reads the component registry; no plugin code is loaded.
+- **Instantiation** is synchronous where allowed and goes through
+  `AudioComponentInstantiate` (servicing the run loop while waiting) for
+  units that require it.
+- **Rendering** is pull-model: the host calls `AudioUnitRender` and the unit
+  pulls its input through a callback that points it at the host's buffers.
+- **Parameters** use Apple's own linear mapping
+  (`AUParameterValueToLinear`), so a frequency parameter's 0..1 range feels
+  the way it does in the unit's own interface. Host changes are made with
+  `AUParameterSet`, which also updates the unit's open editor; changes made
+  in the editor come back through a parameter listener.
+- **State** is the unit's `ClassInfo` property list, stored in binary form.
+- **Editors**: a v3 view controller, a v2 Cocoa view factory, or
+  `AUGenericView` as a fallback, embedded in a window the app owns.
+
+### Adding a format
+
+1. Implement `PluginInstance` and `PluginProcessor` for it in `olh-plugins`.
+2. Add a variant to `PluginFormat` and dispatch on it in `HostLoader`.
+3. List its plugins from `olh_plugins::scan`.
+
+The engine, sessions, snapshots and the interface need no changes.
+
+## Audio I/O
+
+`olh-audio` opens a device in two steps — `prepare` (configure the device,
+learn the final sample rate, buffer size and channel counts) and `start`
+(begin callbacks) — because the engine has to activate plugins with those
+values in between.
+
+The CoreAudio backend registers a single HAL IOProc on the device. Input and
+output buffers of one I/O cycle arrive in the same call, are de-interleaved
+straight into the engine's buffers and written straight back. The null
+driver runs the same engine on a timer thread so that everything works on a
+machine without an interface.
+
+## The application
+
+`olh-app` is an immediate-mode interface (egui). Each frame it takes a
+read-only snapshot of the engine, the panels draw from it and emit actions,
+and the actions are applied afterwards. Plugin editors are native views and
+get their own native windows. `Engine::idle` is called every frame; it
+drains the queues from the audio thread, finishes pending plugin teardown
+and gives plugins their main-thread time.
+
+## Testing
+
+- `olh-core` is tested everywhere, including the lock-free hand-over under
+  a real audio thread and a probe plugin that checks lifecycle guarantees
+  (never destroyed while the audio thread can still reach it).
+- `olh-plugins` and `olh-audio` have macOS-only suites that run against
+  Apple's built-in Audio Units and whatever device the machine has. CI runs
+  them on a Mac for every pull request.
+- The interface is checked by hand; there are no automated UI tests yet.
