@@ -30,6 +30,12 @@ pub struct Options {
     pub null_audio: bool,
     /// Start with a small example session.
     pub demo: bool,
+    /// Open the editors of the first few plugins once running (used by the
+    /// automated launch check).
+    pub open_editors: bool,
+    /// Quit by itself after this many seconds (used by the automated launch
+    /// check).
+    pub exit_after: Option<f64>,
 }
 
 struct Status {
@@ -50,6 +56,9 @@ pub struct App {
     last_frame: Instant,
     last_slow_poll: Instant,
     shown_title: String,
+    started: Instant,
+    open_editors_pending: bool,
+    exit_after: Option<f64>,
 }
 
 impl App {
@@ -89,6 +98,9 @@ impl App {
             last_frame: Instant::now(),
             last_slow_poll: Instant::now(),
             shown_title: String::new(),
+            started: Instant::now(),
+            open_editors_pending: options.open_editors,
+            exit_after: options.exit_after,
         };
 
         // Audio first, so that a session's plugins are activated as they load.
@@ -552,6 +564,22 @@ impl App {
         }
     }
 
+    /// Open the native editors of the first few Audio Units.
+    fn open_first_editors(&mut self) {
+        let slots: Vec<SlotId> = self
+            .engine
+            .chains()
+            .iter()
+            .flat_map(|c| c.slots())
+            .filter(|s| s.is_loaded() && s.descriptor().format == PluginFormat::AudioUnit)
+            .map(|s| s.id())
+            .take(3)
+            .collect();
+        for slot in slots {
+            self.open_editor(slot);
+        }
+    }
+
     /// Things that only need doing about once a second.
     fn slow_poll(&mut self) {
         self.midi.refresh();
@@ -662,6 +690,16 @@ impl eframe::App for App {
             self.slow_poll();
         }
         self.update_title(ctx);
+        if self.open_editors_pending && self.started.elapsed() >= Duration::from_secs(2) {
+            self.open_editors_pending = false;
+            self.open_first_editors();
+        }
+        if self
+            .exit_after
+            .is_some_and(|seconds| self.started.elapsed().as_secs_f64() >= seconds)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         // Meters and plugin housekeeping need a steady tick even when the
         // user is not touching anything.
         ctx.request_repaint_after(Duration::from_millis(33));

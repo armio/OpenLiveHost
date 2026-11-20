@@ -47,3 +47,21 @@ jobs:
       # they find on the runner, which is the only way to see it.
       - name: Test
         run: cargo test --workspace --no-fail-fast -- --nocapture --test-threads=1
+      # Start the real application with the demo session (which uses Apple's
+      # Audio Units), open plugin editor windows, take a screenshot and let it
+      # quit by itself. A crash or a hang fails the job.
+      - name: Launch the app
+        run: |
+          cargo build -p olh-app
+          ./target/debug/openlivehost --demo --null-audio --open-editors --exit-after 14 &
+          APP=$!
+          sleep 9
+          screencapture -x app.png || echo "screenshot not available"
+          wait $APP
+      - name: Keep the screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-screenshot
+          path: app.png
+          if-no-files-found: ignore

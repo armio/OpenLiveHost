@@ -46,6 +46,15 @@ fn main() -> eframe::Result {
             }
             "--null-audio" => options.null_audio = true,
             "--demo" => options.demo = true,
+            // Undocumented aids for the automated launch check.
+            "--open-editors" => options.open_editors = true,
+            "--exit-after" => match args.next().and_then(|s| s.parse::<f64>().ok()) {
+                Some(seconds) => options.exit_after = Some(seconds),
+                None => {
+                    eprintln!("--exit-after needs a number of seconds");
+                    std::process::exit(2);
+                }
+            },
             "--renderer" => match args.next().as_deref() {
                 Some("glow") => renderer = eframe::Renderer::Glow,
                 Some("wgpu") => renderer = eframe::Renderer::Wgpu,
