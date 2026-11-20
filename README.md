@@ -99,37 +99,57 @@ Notes for macOS:
 
 1. **Chain → Add stereo chain** (or mono). Pick its input and output at the
    top and bottom of the strip.
-2. Click the chain's name to select it, then **double-click a plugin** in the
-   list on the left to add it. Click a plugin's name to open its editor; its
-   dot bypasses it; its `…` menu reorders or removes it.
+2. Press **Add plugin** on the chain and pick one from the list that opens
+   (type to search). The browser on the left does the same for the selected
+   chain: double-click a plugin there. Click a plugin's name to open its
+   editor; its light bypasses it; its `⋯` menu reorders or removes it.
 3. Set things up for a song, type a name under *Snapshots* and press
-   **Store new**. Double-click a snapshot to recall it.
-4. Right-click a snapshot → *Add to cue list*, then step through the show
-   with **GO**.
-5. Most controls have *MIDI learn* in their menu (right-click a parameter,
-   snapshot, GO or TAP): choose it and move a control.
+   **Store**. Double-click a snapshot to recall it; a green light marks the
+   one recalled last.
+4. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
+   with **GO**. The button says which cue it is about to fire.
+5. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
+   snapshot or cue; right-click a parameter, GO or Tap): choose it and move
+   a control.
 
 For buses and sends, open *Setup → Routing matrix*.
+
+The header shows the state of the rig at a glance: the audio device, the
+processor load, dropouts, MIDI inputs and the tempo. Each is a light with a
+word beside it, and each can be clicked: for the audio settings, the CPU
+timeline, to reset the dropout count, for the MIDI assignments.
+
+Removing a chain or a plugin, deleting a snapshot and replacing a session
+with unsaved changes ask first: none of them can be undone.
+
+Everything can be reached with Tab; a fader that has been clicked moves with
+the arrow keys. ⌘+ and ⌘− zoom the whole window, for a screen that is further
+away. [docs/DESIGN.md](docs/DESIGN.md) describes how the interface is put
+together.
 
 ### The CPU timeline
 
 ![The CPU timeline](docs/cpu-timeline.png)
 
-The strip along the bottom is a recording of DSP load. The solid bars are
-the average; the lighter bars above them are the worst single block in that
-stretch of time, which is what causes a dropout. Blue markers are snapshot
-recalls and cues, red ones are dropouts reported by the audio device.
+The strip along the bottom is a recording of DSP load. The bright bars are
+the average; the dimmer bars above them are the worst single block in that
+stretch of time, which is what causes a dropout. They stay plain while there
+is headroom and turn amber, then red, as a block gets close to its limit.
+White markers are snapshot recalls and cues, red ones are dropouts reported
+by the audio device.
 
-- **Drag** the graph to look back in time; double-click or press *live* to
-  return to the present.
-- **Scroll** over it to zoom, or pick a range: 1 m, 5 m, 30 m, 2 h, all.
-- *fit* scales the vertical axis to what is on screen instead of 0–100 %.
+- **Drag** the graph to look back in time; double-click or press *Live* to
+  return to the present. The light beside *Live* is lit while the graph
+  follows the present.
+- **Scroll** over it to zoom, or pick a range: 1 m, 5 m, 30 m, 2 h, All.
+- *Fit* scales the vertical axis to what is on screen instead of 0–100 %.
 - The figures above the graph (average, peak and when it happened) describe
   what is currently in view.
-- *export…* saves the whole recording as a CSV file.
+- *Export…* saves the whole recording as a CSV file.
+- Drag the top edge of the strip to make it taller.
 
-Click the load bar in the top bar to hide or show it. Recording continues
-either way, and survives audio device restarts.
+Click *CPU* in the header to hide or show it. Recording continues either
+way, and survives audio device restarts.
 
 ### Processing time
 
@@ -196,7 +216,8 @@ in version control and fixed by hand. See
 | [`olh-test-vst3`](crates/olh-test-vst3) | A small VST3 plugin the host is tested against. |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the threading model
-and how to add a plugin format.
+and how to add a plugin format; [docs/DESIGN.md](docs/DESIGN.md) the look of
+the interface and the rules it follows.
 
 ```bash
 cargo test --workspace

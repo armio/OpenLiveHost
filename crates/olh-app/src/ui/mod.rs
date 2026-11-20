@@ -4,6 +4,10 @@
 //! types), the panels draw from it and push [`Action`]s, and the app applies
 //! those to the engine once drawing is done. Panels therefore never hold a
 //! mutable borrow of the engine while iterating over its contents.
+//!
+//! How it looks is decided in two places: [`theme`] holds the colours, type
+//! and spacing, and [`kit`] the parts built from them. `docs/DESIGN.md`
+//! explains the rules.
 
 use std::collections::HashMap;
 
@@ -16,7 +20,9 @@ use olh_core::{
 
 pub mod browser;
 pub mod chains;
+pub mod kit;
 pub mod processing;
+pub mod questions;
 pub mod snapshots;
 pub mod theme;
 pub mod timeline;
@@ -124,6 +130,10 @@ pub struct UiState {
     pub selected_snapshot: Option<SnapshotId>,
     pub browser_filter: String,
     pub browser_format: Option<PluginFormat>,
+    /// What is typed into the search field of a strip's "Add plugin" list.
+    pub add_plugin_filter: String,
+    /// The list was just opened: its search field takes the keyboard.
+    pub focus_add_plugin: bool,
     pub new_snapshot_name: String,
     /// Chain being renamed and the text typed so far.
     pub renaming_chain: Option<(ChainId, String)>,
@@ -200,6 +210,8 @@ pub enum Action {
     ToggleTimeline,
     ClearLoadHistory,
     ExportLoadHistory,
+    /// Start counting dropouts from zero again.
+    ResetDropouts,
 }
 
 /// `1`, `1–2`, `5–10`: the hardware channels a chain is patched to.

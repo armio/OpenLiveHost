@@ -5,10 +5,13 @@
 //! absolute cost: what a plugin adds to every buffer, and how far the slowest
 //! buffer is from the time one buffer lasts.
 
-use eframe::egui::{self, Color32, FontId, Rect, RichText, Sense, Stroke, TextStyle, Ui};
+use eframe::egui::{
+    self, text::LayoutJob, Color32, FontId, Rect, RichText, Role, Sense, Stroke, TextFormat, Ui,
+    WidgetInfo,
+};
 use olh_core::EngineStats;
 
-use super::theme;
+use super::{kit, theme};
 
 /// The engine's figures, steadied so that they can be read.
 ///
@@ -104,23 +107,23 @@ pub fn millis(seconds: f32) -> String {
     }
 }
 
-/// Colour for a typical load: calm until half the buffer is used.
+/// Colour for a typical load: plain until half the buffer is used.
 fn typical_color(load: f32) -> Color32 {
     if load >= 0.8 {
-        theme::DANGER
+        theme::ALERT
     } else if load >= 0.5 {
-        theme::WARN
+        theme::CAUTION
     } else {
-        theme::ACCENT
+        theme::INK_SOFT
     }
 }
 
 /// Colour for a single slow buffer: red once it took longer than it lasts.
 fn peak_color(load: f32, calm: Color32) -> Color32 {
     if load >= 1.0 {
-        theme::DANGER
+        theme::ALERT
     } else if load >= 0.75 {
-        theme::WARN
+        theme::CAUTION
     } else {
         calm
     }
@@ -133,48 +136,68 @@ const GAP: f32 = 6.0;
 /// recent buffer and the buffer's own duration. One widget, so that it has
 /// one explanation and one click target.
 pub fn processing_time(ui: &mut Ui, readout: &ProcessingReadout) -> egui::Response {
-    let small = TextStyle::Small.resolve(ui.style());
-    let digits = FontId::monospace(TextStyle::Body.resolve(ui.style()).size);
-    let small_digits = FontId::monospace(small.size);
+    let words = FontId::proportional(theme::SIZE_SMALL);
+    let digits = theme::mono_medium(theme::SIZE_BODY);
+    let small_digits = theme::mono(theme::SIZE_SMALL);
 
     // What to write, left to right. `None` is where the meter goes.
-    let mut runs: Vec<Option<(String, FontId, Color32)>> = vec![
-        Some((
+    let run = |text: String, font: FontId, color: Color32, spacing: f32| {
+        Some(LayoutJob::single_section(
+            text,
+            TextFormat {
+                font_id: font,
+                color,
+                extra_letter_spacing: spacing,
+                ..Default::default()
+            },
+        ))
+    };
+    let mut runs = vec![
+        run(
             "PROCESSING TIME".to_string(),
-            small.clone(),
-            theme::TEXT_DIM,
-        )),
+            theme::semibold(theme::SIZE_CAPTION),
+            theme::INK_FAINT,
+            0.6,
+        ),
         None,
     ];
     if readout.is_running() {
-        runs.push(Some((
+        runs.push(run(
             // Padded so the readout holds still as the digits change. Four
             // characters cover everything below 10 ms, which is where a
             // buffer that is keeping up lives.
             format!("{:>4} ms", millis(readout.time)),
             digits,
-            theme::TEXT,
-        )));
-        runs.push(Some(("peak".to_string(), small.clone(), theme::TEXT_DIM)));
-        runs.push(Some((
+            theme::INK,
+            0.0,
+        ));
+        runs.push(run(
+            "peak".to_string(),
+            words.clone(),
+            theme::INK_FAINT,
+            0.0,
+        ));
+        runs.push(run(
             format!("{:>4}", millis(readout.peak)),
             small_digits.clone(),
-            peak_color(readout.peak_load(), theme::TEXT),
-        )));
-        runs.push(Some(("of".to_string(), small, theme::TEXT_DIM)));
-        runs.push(Some((
+            peak_color(readout.peak_load(), theme::INK_SOFT),
+            0.0,
+        ));
+        runs.push(run("of".to_string(), words, theme::INK_FAINT, 0.0));
+        runs.push(run(
             format!("{} ms", millis(readout.buffer)),
             small_digits,
-            theme::TEXT_DIM,
-        )));
+            theme::INK_FAINT,
+            0.0,
+        ));
     } else {
-        runs.push(Some(("—".to_string(), digits, theme::TEXT_DIM)));
+        runs.push(run("stopped".to_string(), words, theme::INK_FAINT, 0.0));
     }
 
     let painter = ui.painter().clone();
     let pieces: Vec<_> = runs
         .into_iter()
-        .map(|run| run.map(|(text, font, color)| painter.layout_no_wrap(text, font, color)))
+        .map(|run| run.map(|job| painter.layout_job(job)))
         .collect();
     let width: f32 = pieces
         .iter()
@@ -192,14 +215,26 @@ pub fn processing_time(ui: &mut Ui, readout: &ProcessingReadout) -> egui::Respon
         .fold(METER_SIZE.y, f32::max);
 
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let spoken = if readout.is_running() {
+        format!(
+            "Processing time {} milliseconds, slowest lately {}, of {} available",
+            millis(readout.time),
+            millis(readout.peak),
+            millis(readout.buffer)
+        )
+    } else {
+        "Processing time: audio is stopped".to_string()
+    };
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
     if ui.is_rect_visible(rect) {
+        kit::focus_ring(ui, &response, 4.0);
         let mut x = rect.left();
         for piece in pieces {
             match piece {
                 Some(galley) => {
                     let size = galley.size();
                     let y = rect.center().y - size.y / 2.0;
-                    painter.galley(egui::pos2(x, y), galley, theme::TEXT);
+                    painter.galley(egui::pos2(x, y), galley, theme::INK);
                     x += size.x + GAP;
                 }
                 None => {
@@ -220,7 +255,7 @@ pub fn processing_time(ui: &mut Ui, readout: &ProcessingReadout) -> egui::Respon
 /// The box fills from the bottom as the typical buffer takes more of the time
 /// there is; the line across it is the slowest recent buffer.
 fn paint_meter(painter: &egui::Painter, rect: Rect, readout: &ProcessingReadout) {
-    painter.rect_filled(rect, 2.0, theme::BACKGROUND);
+    painter.rect_filled(rect, 3.0, theme::WELL);
     if readout.is_running() {
         let inner = rect.shrink(1.0);
         let load = readout.load();
@@ -235,19 +270,19 @@ fn paint_meter(painter: &egui::Painter, rect: Rect, readout: &ProcessingReadout)
         let y = inner.bottom() - inner.height() * peak.clamp(0.0, 1.0);
         painter.line_segment(
             [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
-            Stroke::new(1.0, peak_color(peak, theme::TEXT)),
+            Stroke::new(1.0, peak_color(peak, theme::INK)),
         );
     }
     painter.rect_stroke(
         rect,
-        2.0,
-        Stroke::new(1.0, theme::BORDER),
+        3.0,
+        Stroke::new(1.0, theme::RING),
         egui::StrokeKind::Inside,
     );
 }
 
 fn explanation(ui: &mut Ui, readout: &ProcessingReadout) {
-    ui.label(RichText::new("Processing time").strong());
+    ui.label(kit::strong("Processing time"));
     ui.label("How long the engine takes to process one buffer of audio.");
     if readout.is_running() {
         ui.add_space(4.0);
@@ -255,7 +290,7 @@ fn explanation(ui: &mut Ui, readout: &ProcessingReadout) {
             .num_columns(3)
             .spacing([12.0, 2.0])
             .show(ui, |ui| {
-                let dim = |text: String| RichText::new(text).color(theme::TEXT_DIM);
+                let dim = |text: String| RichText::new(text).color(theme::INK_FAINT);
                 ui.label("typical");
                 ui.monospace(format!("{:>6} ms", millis(readout.time)));
                 ui.label(dim(format!(
@@ -279,23 +314,13 @@ fn explanation(ui: &mut Ui, readout: &ProcessingReadout) {
                 ui.end_row();
             });
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("A buffer that takes longer than it lasts is a dropout.")
-                .small()
-                .color(theme::TEXT_DIM),
-        );
+        ui.label(kit::hint(
+            "A buffer that takes longer than it lasts is a dropout.",
+        ));
     } else {
-        ui.label(
-            RichText::new("Audio is stopped.")
-                .small()
-                .color(theme::TEXT_DIM),
-        );
+        ui.label(kit::hint("Audio is stopped."));
     }
-    ui.label(
-        RichText::new("Click to show or hide the CPU timeline")
-            .small()
-            .color(theme::TEXT_DIM),
-    );
+    ui.label(kit::hint("Click to show or hide the CPU timeline"));
 }
 
 #[cfg(test)]
@@ -411,12 +436,13 @@ mod tests {
 
     #[test]
     fn colours_warn_before_it_is_too_late() {
-        assert_eq!(typical_color(0.02), theme::ACCENT);
-        assert_eq!(typical_color(0.6), theme::WARN);
-        assert_eq!(typical_color(0.9), theme::DANGER);
-        assert_eq!(peak_color(0.3, theme::TEXT), theme::TEXT);
-        assert_eq!(peak_color(0.8, theme::TEXT), theme::WARN);
+        // Plain while there is headroom: colour is kept for trouble.
+        assert_eq!(typical_color(0.02), theme::INK_SOFT);
+        assert_eq!(typical_color(0.6), theme::CAUTION);
+        assert_eq!(typical_color(0.9), theme::ALERT);
+        assert_eq!(peak_color(0.3, theme::INK), theme::INK);
+        assert_eq!(peak_color(0.8, theme::INK), theme::CAUTION);
         // A buffer that took longer than it lasts was late.
-        assert_eq!(peak_color(1.0, theme::TEXT), theme::DANGER);
+        assert_eq!(peak_color(1.0, theme::INK), theme::ALERT);
     }
 }

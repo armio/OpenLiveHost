@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Frame, Key, KeyboardShortcut, Margin, Modifiers};
+use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
 use olh_audio::midi::MidiInputs;
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
@@ -16,9 +16,12 @@ use olh_plugins::HostLoader;
 use crate::audio::AudioManager;
 use crate::editor_window::EditorWindows;
 use crate::settings::AppSettings;
+use crate::ui::kit::{self, Confirmation};
+use crate::ui::snapshots::ShowInfo;
 use crate::ui::top_bar::TopBarInfo;
 use crate::ui::{
-    self, theme, windows, Action, ChainView, HardwareView, ParamWindow, SlotView, UiState,
+    self, questions, theme, windows, Action, ChainView, HardwareView, ParamWindow, SlotView,
+    UiState,
 };
 
 /// How the app was asked to start.
@@ -59,6 +62,11 @@ pub struct App {
     last_slow_poll: Instant,
     /// Device dropouts already put on the CPU timeline.
     marked_dropouts: u64,
+    /// Dropouts since the count in the header was last reset. Unlike the
+    /// device's own count it carries on across audio restarts.
+    dropouts: u64,
+    /// An action that cannot be undone, waiting for a yes.
+    confirming: Option<(Confirmation, Action)>,
     shown_title: String,
     started: Instant,
     open_editors_pending: bool,
@@ -106,6 +114,8 @@ impl App {
             last_frame: Instant::now(),
             last_slow_poll: Instant::now(),
             marked_dropouts: 0,
+            dropouts: 0,
+            confirming: None,
             shown_title: String::new(),
             started: Instant::now(),
             open_editors_pending: options.open_editors,
@@ -296,7 +306,50 @@ impl App {
 
     // --- actions ------------------------------------------------------------
 
+    /// Carry out an action, asking first if it cannot be undone.
     fn apply(&mut self, action: Action) {
+        match self.question_for(&action) {
+            Some(question) => self.confirming = Some((question, action)),
+            None => self.run(action),
+        }
+    }
+
+    /// What to ask before `action`, if it destroys something.
+    fn question_for(&self, action: &Action) -> Option<Confirmation> {
+        match action {
+            Action::NewSession | Action::OpenSession if self.engine.is_modified() => {
+                Some(questions::discard_changes(self.engine.name()))
+            }
+            Action::RemoveChain(id) => {
+                let chain = self.engine.chain(*id)?;
+                // An empty chain is as quick to make again as to remove.
+                (!chain.slots().is_empty())
+                    .then(|| questions::remove_chain(chain.name(), chain.slots().len()))
+            }
+            Action::RemovePlugin(id) => {
+                let slot = self.engine.slot(*id)?;
+                let chain = self
+                    .engine
+                    .chain_of(*id)
+                    .and_then(|chain| self.engine.chain(chain))
+                    .map_or("its chain", |chain| chain.name());
+                Some(questions::remove_plugin(&slot.descriptor().name, chain))
+            }
+            Action::DeleteSnapshot(id) => {
+                let snapshot = self.engine.snapshots().iter().find(|s| s.id == *id)?;
+                let cues = self
+                    .engine
+                    .cues()
+                    .iter()
+                    .filter(|cue| cue.snapshot == Some(*id))
+                    .count();
+                Some(questions::delete_snapshot(&snapshot.name, cues))
+            }
+            _ => None,
+        }
+    }
+
+    fn run(&mut self, action: Action) {
         match self.perform(action) {
             Ok(Some(message)) => self.info(message),
             Ok(None) => {}
@@ -512,6 +565,10 @@ impl App {
                 Ok(Some("CPU timeline cleared".into()))
             }
             Action::ExportLoadHistory => self.export_load_history(),
+            Action::ResetDropouts => {
+                self.dropouts = 0;
+                Ok(None)
+            }
         }
     }
 
@@ -631,6 +688,7 @@ impl App {
                 format!("{new} dropouts")
             };
             self.engine.mark_load(MarkerKind::Dropout, label);
+            self.dropouts += new;
         }
         // A restarted stream counts from zero again.
         self.marked_dropouts = reported;
@@ -810,71 +868,140 @@ impl eframe::App for App {
         self.state.processing.update(&stats, dt);
         let top = TopBarInfo {
             session_name: self.engine.name(),
+            session_file: self
+                .session_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
             modified: self.engine.is_modified(),
             stream: self.audio.info(),
             stats,
-            xruns: self.audio.xruns(),
+            xruns: self.dropouts,
             tempo: self.engine.tempo(),
-            learning,
+            learning: learning.clone(),
             midi_ports: midi_ports.len(),
         };
 
-        egui::Panel::top("top-bar").show(ui, |ui| {
-            ui::top_bar::top_bar(ui, &top, &mut self.state, &mut actions);
-        });
-        egui::Panel::bottom("status-bar").show(ui, |ui| {
-            ui::top_bar::status_bar(ui, &self.status.text, self.status.is_error, &mut self.state);
-        });
+        // Every panel is ground with cards on it; the cards carry the edges.
+        let gap = theme::GAP as i8;
+        let panel = |id: &'static str, margin: Margin| (id, kit::ground_frame(margin));
+        let (id, frame) = panel(
+            "header",
+            Margin {
+                left: gap,
+                right: gap,
+                top: gap,
+                bottom: 0,
+            },
+        );
+        egui::Panel::top(id)
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui::top_bar::header(ui, &top, &mut self.state, &mut actions);
+                if let Some(target) = &learning {
+                    ui.add_space(theme::GAP - ui.spacing().item_spacing.y);
+                    ui::top_bar::learn_notice(ui, target, &mut actions);
+                }
+            });
+        egui::Panel::bottom("status-bar")
+            .frame(kit::ground_frame(Margin {
+                left: 14,
+                right: 14,
+                top: 5,
+                bottom: 6,
+            }))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui::top_bar::status_bar(
+                    ui,
+                    &self.status.text,
+                    self.status.is_error,
+                    &mut self.state,
+                );
+            });
         if self.state.show_timeline {
             egui::Panel::bottom("cpu-timeline")
+                .frame(kit::ground_frame(Margin {
+                    left: gap,
+                    right: gap,
+                    top: gap,
+                    bottom: 0,
+                }))
+                .show_separator_line(false)
                 .resizable(true)
                 .default_size(150.0)
-                .min_size(90.0)
+                .min_size(104.0)
                 .show(ui, |ui| {
-                    ui::timeline::timeline_panel(
-                        ui,
-                        self.engine.load_history(),
-                        &mut self.state.timeline,
-                        &mut actions,
-                    );
+                    kit::card(ui, |ui| {
+                        ui::timeline::timeline_panel(
+                            ui,
+                            self.engine.load_history(),
+                            &mut self.state.timeline,
+                            &mut actions,
+                        );
+                    });
                 });
         }
         egui::Panel::left("browser")
+            .frame(kit::ground_frame(Margin {
+                left: gap,
+                right: 0,
+                top: gap,
+                bottom: 0,
+            }))
+            .show_separator_line(false)
             .resizable(true)
-            .default_size(230.0)
-            .min_size(180.0)
-            .show(ui, |ui| {
-                ui::browser::browser_panel(
-                    ui,
-                    &self.plugins,
-                    &chains,
-                    &mut self.state,
-                    &mut actions,
-                );
-            });
-        egui::Panel::right("snapshots")
-            .resizable(true)
-            .default_size(250.0)
+            .default_size(228.0)
             .min_size(200.0)
             .show(ui, |ui| {
-                ui::snapshots::snapshots_panel(
+                kit::card(ui, |ui| {
+                    ui::browser::browser_panel(
+                        ui,
+                        &self.plugins,
+                        &chains,
+                        &mut self.state,
+                        &mut actions,
+                    );
+                });
+            });
+        egui::Panel::right("show")
+            .frame(kit::ground_frame(Margin {
+                left: 0,
+                right: gap,
+                top: gap,
+                bottom: 0,
+            }))
+            .show_separator_line(false)
+            .resizable(true)
+            .default_size(260.0)
+            .min_size(232.0)
+            .show(ui, |ui| {
+                let show = ShowInfo {
+                    snapshots: self.engine.snapshots(),
+                    cues: self.engine.cues(),
+                    current_cue: self.engine.current_cue(),
+                    last_recalled: self.engine.last_recalled_snapshot(),
+                    recall_mode: self.engine.recall_mode(),
+                };
+                ui::snapshots::show_panel(ui, &show, &mut self.state, &mut actions);
+            });
+        egui::CentralPanel::default()
+            .frame(kit::ground_frame(Margin {
+                left: gap,
+                right: gap,
+                top: gap,
+                bottom: 0,
+            }))
+            .show(ui, |ui| {
+                ui::chains::chains_panel(
                     ui,
-                    self.engine.snapshots(),
-                    self.engine.cues(),
-                    self.engine.current_cue(),
-                    self.engine.recall_mode(),
+                    &chains,
+                    &self.plugins,
+                    hardware,
                     &mut self.state,
                     &mut actions,
                 );
-            });
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(theme::BACKGROUND)
-                    .inner_margin(Margin::same(8)),
-            )
-            .show(ui, |ui| {
-                ui::chains::chains_panel(ui, &chains, hardware, &mut self.state, &mut actions);
             });
 
         windows::param_windows(&ctx, &mut self.engine, &mut self.state, &mut actions);
@@ -904,6 +1031,18 @@ impl eframe::App for App {
 
         for action in actions {
             self.apply(action);
+        }
+
+        if let Some((question, _)) = &self.confirming {
+            match kit::confirm(&ctx, question) {
+                Some(true) => {
+                    if let Some((_, action)) = self.confirming.take() {
+                        self.run(action);
+                    }
+                }
+                Some(false) => self.confirming = None,
+                None => {}
+            }
         }
     }
 

@@ -54,13 +54,13 @@ jobs:
         run: |
           cargo build -p olh-app
           # First the main window on its own...
-          ./target/debug/openlivehost --demo --null-audio --size 1000x680 --exit-after 10 &
+          ./target/debug/openlivehost --demo --null-audio --size 1024x700 --exit-after 10 &
           APP=$!
           sleep 7
           screencapture -x app-main.png || echo "screenshot not available"
           wait $APP
           # ...then with plugin editor windows open.
-          ./target/debug/openlivehost --demo --null-audio --size 1000x680 --open-editors --exit-after 12 &
+          ./target/debug/openlivehost --demo --null-audio --size 1024x700 --open-editors --exit-after 12 &
           APP=$!
           sleep 8
           screencapture -x app-editors.png || echo "screenshot not available"

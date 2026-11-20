@@ -413,6 +413,8 @@ pub struct Engine {
     snapshots: Vec<Snapshot>,
     cues: Vec<Cue>,
     current_cue: Option<usize>,
+    /// The snapshot recalled last, by any route.
+    last_recalled: Option<SnapshotId>,
     mappings: Vec<MidiMapping>,
     learn: Option<ControlTarget>,
     recall_mode: RecallMode,
@@ -441,6 +443,7 @@ impl Engine {
             snapshots: Vec::new(),
             cues: Vec::new(),
             current_cue: None,
+            last_recalled: None,
             mappings: Vec::new(),
             learn: None,
             recall_mode: RecallMode::default(),
@@ -1568,6 +1571,9 @@ impl Engine {
             .position(|s| s.id == id)
             .ok_or(EngineError::NoSuchSnapshot(id))?;
         self.snapshots.remove(index);
+        if self.last_recalled == Some(id) {
+            self.last_recalled = None;
+        }
         for cue in &mut self.cues {
             if cue.snapshot == Some(id) {
                 cue.snapshot = None;
@@ -1651,9 +1657,16 @@ impl Engine {
             }
         }
         self.modified = true;
+        self.last_recalled = Some(id);
         self.events
             .push(EngineEvent::SnapshotRecalled { snapshot: id });
         Ok(())
+    }
+
+    /// The snapshot that was recalled last, whether from the list, a cue or
+    /// a MIDI control. What is heard may have been changed since.
+    pub fn last_recalled_snapshot(&self) -> Option<SnapshotId> {
+        self.last_recalled
     }
 
     pub fn cues(&self) -> &[Cue] {
@@ -1959,6 +1972,7 @@ impl Engine {
         self.routes.clear();
         self.learn = None;
         self.current_cue = None;
+        self.last_recalled = None;
 
         self.next_id = session.next_id.max(session.max_id() + 1).max(1);
         self.name = session.name;

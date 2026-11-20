@@ -1,0 +1,144 @@
+//! What the app asks before doing something that cannot be undone.
+//!
+//! Each question names the thing, says what is lost, and labels the button
+//! that goes ahead with the action itself.
+
+use super::kit::Confirmation;
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// Before a new or another session replaces one with unsaved changes.
+pub fn discard_changes(session: &str) -> Confirmation {
+    let name = if session.is_empty() {
+        "This session".to_string()
+    } else {
+        format!("“{session}”")
+    };
+    Confirmation {
+        title: "Discard unsaved changes?".to_string(),
+        body: format!("{name} has changes that were not saved. They are lost if you continue."),
+        confirm: "Discard changes".to_string(),
+    }
+}
+
+/// Before a chain that holds plugins is removed.
+pub fn remove_chain(name: &str, plugins: usize) -> Confirmation {
+    Confirmation {
+        title: format!("Remove {name}?"),
+        body: format!(
+            "The chain, its {} and its routing are removed. Plugin settings \
+             are lost, and this cannot be undone.",
+            count(plugins, "plugin", "plugins")
+        ),
+        confirm: "Remove chain".to_string(),
+    }
+}
+
+/// Before a plugin is removed from a chain.
+pub fn remove_plugin(plugin: &str, chain: &str) -> Confirmation {
+    Confirmation {
+        title: format!("Remove {plugin}?"),
+        body: format!(
+            "It is taken out of {chain} and its settings are lost. Snapshots no \
+             longer recall it. This cannot be undone."
+        ),
+        confirm: "Remove plugin".to_string(),
+    }
+}
+
+/// Before a snapshot is deleted. `cues` is how many cues recall it.
+pub fn delete_snapshot(name: &str, cues: usize) -> Confirmation {
+    let consequence = if cues == 0 {
+        "This cannot be undone.".to_string()
+    } else {
+        format!(
+            "{} it; {} stay in the list and recall nothing. This cannot be undone.",
+            if cues == 1 {
+                "1 cue recalls".to_string()
+            } else {
+                format!("{cues} cues recall")
+            },
+            if cues == 1 { "it will" } else { "they will" }
+        )
+    };
+    Confirmation {
+        title: format!("Delete snapshot {name}?"),
+        body: consequence,
+        confirm: "Delete snapshot".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn questions_name_the_thing_and_the_button_names_the_action() {
+        let question = remove_chain("Lead Vox", 2);
+        assert_eq!(question.title, "Remove Lead Vox?");
+        assert!(question.body.contains("2 plugins"), "{}", question.body);
+        assert_eq!(question.confirm, "Remove chain");
+
+        let question = remove_chain("Keys", 1);
+        assert!(
+            question.body.contains("its 1 plugin and"),
+            "{}",
+            question.body
+        );
+
+        let question = remove_plugin("AUNBandEQ", "Lead Vox");
+        assert_eq!(question.title, "Remove AUNBandEQ?");
+        assert!(question.body.contains("Lead Vox"));
+        assert_eq!(question.confirm, "Remove plugin");
+    }
+
+    #[test]
+    fn deleting_a_snapshot_says_what_happens_to_its_cues() {
+        let unused = delete_snapshot("Verse", 0);
+        assert_eq!(unused.title, "Delete snapshot Verse?");
+        assert_eq!(unused.body, "This cannot be undone.");
+
+        let once = delete_snapshot("Verse", 1);
+        assert!(
+            once.body.starts_with("1 cue recalls it; it will stay"),
+            "{}",
+            once.body
+        );
+        let twice = delete_snapshot("Verse", 2);
+        assert!(
+            twice.body.starts_with("2 cues recall it; they will stay"),
+            "{}",
+            twice.body
+        );
+    }
+
+    #[test]
+    fn unsaved_changes_are_named_after_the_session() {
+        assert!(discard_changes("Friday show")
+            .body
+            .starts_with("“Friday show” has"));
+        assert!(discard_changes("").body.starts_with("This session has"));
+        assert_eq!(discard_changes("x").confirm, "Discard changes");
+    }
+
+    #[test]
+    fn no_question_is_a_bare_are_you_sure() {
+        for question in [
+            discard_changes("A"),
+            remove_chain("A", 3),
+            remove_plugin("A", "B"),
+            delete_snapshot("A", 2),
+        ] {
+            assert!(question.title.ends_with('?'));
+            assert!(!question.title.to_lowercase().contains("are you sure"));
+            assert!(!["OK", "Yes", "Confirm"].contains(&question.confirm.as_str()));
+            assert!(question.body.contains("lost") || question.body.contains("undone"));
+        }
+    }
+}

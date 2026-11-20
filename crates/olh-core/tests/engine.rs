@@ -699,13 +699,20 @@ fn cue_list_steps_through_snapshots() {
     engine.add_cue("Note only", None);
 
     assert_eq!(engine.current_cue(), None);
+    assert_eq!(engine.last_recalled_snapshot(), None);
     engine.previous_cue().unwrap();
     assert_eq!(engine.current_cue(), None);
     engine.next_cue().unwrap();
     assert_eq!(engine.current_cue(), Some(0));
     assert_eq!(engine.chain(chain).unwrap().gain_db(), -10.0);
+    // The engine remembers what was recalled last, however it was recalled.
+    assert_eq!(engine.last_recalled_snapshot(), Some(quiet));
     engine.next_cue().unwrap();
     assert_eq!(engine.chain(chain).unwrap().gain_db(), 0.0);
+    assert_eq!(engine.last_recalled_snapshot(), Some(loud));
+    engine.recall_snapshot(quiet).unwrap();
+    assert_eq!(engine.last_recalled_snapshot(), Some(quiet));
+    engine.recall_snapshot(loud).unwrap();
     engine.next_cue().unwrap();
     engine.next_cue().unwrap();
     assert_eq!(engine.current_cue(), Some(2), "stays on the last cue");
@@ -720,8 +727,10 @@ fn cue_list_steps_through_snapshots() {
     assert_eq!(engine.cues().len(), 2);
 
     // Deleting a snapshot leaves its cues in place, without a recall.
+    engine.recall_snapshot(quiet).unwrap();
     engine.delete_snapshot(quiet).unwrap();
     assert_eq!(engine.cues()[0].snapshot, None);
+    assert_eq!(engine.last_recalled_snapshot(), None, "it is gone");
     engine.go_cue(0).unwrap();
     assert!(engine.go_cue(9).is_err());
 }

@@ -167,7 +167,10 @@ machine without an interface.
 
 `olh-app` is an immediate-mode interface (egui). Each frame it takes a
 read-only snapshot of the engine, the panels draw from it and emit actions,
-and the actions are applied afterwards. Plugin editors are native views and
+and the actions are applied afterwards. Actions that cannot be undone are
+held until a confirmation is answered. How it looks is decided in two files,
+`ui/theme.rs` (colours, type, spacing) and `ui/kit.rs` (the parts built from
+them); see [DESIGN.md](DESIGN.md). Plugin editors are native views and
 get their own native windows. `Engine::idle` is called every frame; it
 drains the queues from the audio thread, finishes pending plugin teardown
 and gives plugins their main-thread time.
@@ -180,4 +183,7 @@ and gives plugins their main-thread time.
 - `olh-plugins` and `olh-audio` have macOS-only suites that run against
   Apple's built-in Audio Units and whatever device the machine has. CI runs
   them on a Mac for every pull request.
-- The interface is checked by hand; there are no automated UI tests yet.
+- The interface's rules are tested where they can be stated as numbers or
+  words: contrast of every text colour on every surface, how panels share
+  short windows, what confirmations say. How it looks is checked by eye, on
+  screenshots CI takes of the running application.
