@@ -95,6 +95,55 @@ pub fn fitted_axis(peak: f32) -> f32 {
         .unwrap_or_else(|| wanted.ceil())
 }
 
+/// The visible points folded into pixel columns.
+pub struct Columns {
+    /// Worst block per column.
+    pub peaks: Vec<f32>,
+    /// Sum of the averages per column; divide by `counts` for the mean.
+    pub sums: Vec<f32>,
+    /// Number of points that contributed to each column (0 = no data).
+    pub counts: Vec<u32>,
+    /// Worst block anywhere in view.
+    pub visible_peak: f32,
+}
+
+/// Fold points into `columns` pixel columns covering `span` seconds from
+/// `start`.
+///
+/// Zoomed out, many points share a column: the peak is their maximum, so a
+/// single bad block stays visible at any zoom. Zoomed in, one point covers
+/// several columns: it fills all of them, so the graph has no gaps.
+pub fn fold<'a>(
+    points: impl Iterator<Item = &'a LoadPoint>,
+    start: f64,
+    span: f64,
+    columns: usize,
+) -> Columns {
+    let mut folded = Columns {
+        peaks: vec![0.0; columns],
+        sums: vec![0.0; columns],
+        counts: vec![0; columns],
+        visible_peak: 0.0,
+    };
+    if columns == 0 || span <= 0.0 {
+        return folded;
+    }
+    let scale = columns as f64 / span;
+    let column_of =
+        |time: f64| (((time - start) * scale).floor() as i64).clamp(0, columns as i64 - 1) as usize;
+    for point in points {
+        folded.visible_peak = folded.visible_peak.max(point.peak);
+        let first = column_of(point.time - BUCKET_SECONDS);
+        let last = column_of(point.time);
+        for column in first..=last {
+            folded.peaks[column] = folded.peaks[column].max(point.peak);
+            folded.sums[column] += point.average;
+            folded.counts[column] += 1;
+        }
+    }
+    folded
+}
+
 fn level_color(load: f32) -> Color32 {
     if load >= 1.0 {
         theme::DANGER
@@ -311,26 +360,20 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
     let x_of = |time: f64| plot.left() + ((time - start) / span * width) as f32;
 
     // --- fold the visible points into one value pair per pixel column.
-    let columns = plot.width().ceil() as usize;
-    let column_of = |time: f64| {
-        (((time - start) / span * width).floor() as i64).clamp(0, columns as i64 - 1) as usize
-    };
-    let mut peaks = vec![0.0_f32; columns];
-    let mut sums = vec![0.0_f32; columns];
-    let mut counts = vec![0_u32; columns];
-    let mut visible_peak = 0.0_f32;
     // A point describes the bucket that ends at its time; include points
     // whose bucket only begins inside the view.
-    for point in history.range(start, end + BUCKET_SECONDS) {
-        visible_peak = visible_peak.max(point.peak);
-        let first = column_of(point.time - BUCKET_SECONDS);
-        let last = column_of(point.time);
-        for column in first..=last {
-            peaks[column] = peaks[column].max(point.peak);
-            sums[column] += point.average;
-            counts[column] += 1;
-        }
-    }
+    let columns = plot.width().ceil() as usize;
+    let Columns {
+        peaks,
+        sums,
+        counts,
+        visible_peak,
+    } = fold(
+        history.range(start, end + BUCKET_SECONDS),
+        start,
+        span,
+        columns,
+    );
 
     let top = if state.fit {
         fitted_axis(visible_peak)
@@ -523,6 +566,72 @@ mod tests {
         for peak in [0.001_f32, 0.02, 0.33, 0.8, 1.7, 9.0] {
             assert!(fitted_axis(peak) > peak);
         }
+    }
+
+    fn steady(from: f64, count: usize, average: f32, peak: f32) -> Vec<LoadPoint> {
+        (0..count)
+            .map(|i| LoadPoint {
+                time: from + (i + 1) as f64 * BUCKET_SECONDS,
+                average,
+                peak,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_single_spike_survives_any_zoom_level() {
+        // One hour at 10 % with a single 95 % block in the middle.
+        let mut points = steady(0.0, 36_000, 0.1, 0.12);
+        points[18_000].peak = 0.95;
+        for columns in [50, 400, 1200, 3000] {
+            let folded = fold(points.iter(), 0.0, 3600.0, columns);
+            assert_eq!(folded.visible_peak, 0.95);
+            let spikes = folded.peaks.iter().filter(|p| **p > 0.9).count();
+            assert_eq!(spikes, 1, "{columns} columns");
+            // Everything in view has data and the right average.
+            for column in 0..columns {
+                assert!(folded.counts[column] > 0, "gap at {column}/{columns}");
+                let mean = folded.sums[column] / folded.counts[column] as f32;
+                assert!((mean - 0.1).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn zoomed_in_points_fill_their_whole_bucket() {
+        // Two seconds of data across 1000 columns: each 100 ms point is 50
+        // columns wide, and the graph must not show gaps between them.
+        let points = steady(100.0, 20, 0.3, 0.4);
+        let folded = fold(points.iter(), 100.0, 2.0, 1000);
+        assert!(folded.counts.iter().all(|c| *c > 0));
+        assert!(folded.peaks.iter().all(|p| (*p - 0.4).abs() < 1e-6));
+    }
+
+    #[test]
+    fn stretches_without_audio_stay_empty() {
+        // Audio ran for 10 s, stopped for 40 s, ran for 10 s more.
+        let mut points = steady(0.0, 100, 0.2, 0.3);
+        points.extend(steady(50.0, 100, 0.2, 0.3));
+        let folded = fold(points.iter(), 0.0, 60.0, 600);
+        assert!(folded.counts[..100].iter().all(|c| *c > 0));
+        assert!(folded.counts[101..499].iter().all(|c| *c == 0));
+        assert!(folded.counts[501..].iter().all(|c| *c > 0));
+        // Degenerate views are harmless.
+        assert!(fold(points.iter(), 0.0, 60.0, 0).counts.is_empty());
+        assert_eq!(fold(points.iter(), 0.0, 0.0, 10).visible_peak, 0.0);
+        assert_eq!(fold([].iter(), 0.0, 60.0, 10).visible_peak, 0.0);
+    }
+
+    #[test]
+    fn twelve_hours_fold_fast_enough_to_draw_every_frame() {
+        let points = steady(0.0, 12 * 3600 * 10, 0.2, 0.3);
+        let started = std::time::Instant::now();
+        let folded = fold(points.iter(), 0.0, 12.0 * 3600.0, 1200);
+        let elapsed = started.elapsed();
+        println!("folded {} points in {elapsed:?}", points.len());
+        assert!(folded.counts.iter().all(|c| *c > 0));
+        // Generous: this must hold in an unoptimised test build too.
+        assert!(elapsed.as_millis() < 250, "{elapsed:?}");
     }
 
     #[test]
