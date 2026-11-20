@@ -53,15 +53,22 @@ jobs:
       - name: Launch the app
         run: |
           cargo build -p olh-app
-          ./target/debug/openlivehost --demo --null-audio --open-editors --exit-after 14 &
+          # First the main window on its own...
+          ./target/debug/openlivehost --demo --null-audio --size 1000x680 --exit-after 10 &
           APP=$!
-          sleep 9
-          screencapture -x app.png || echo "screenshot not available"
+          sleep 7
+          screencapture -x app-main.png || echo "screenshot not available"
           wait $APP
-      - name: Keep the screenshot
+          # ...then with plugin editor windows open.
+          ./target/debug/openlivehost --demo --null-audio --size 1000x680 --open-editors --exit-after 12 &
+          APP=$!
+          sleep 8
+          screencapture -x app-editors.png || echo "screenshot not available"
+          wait $APP
+      - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: macos-app-screenshot
-          path: app.png
+          name: macos-app-screenshots
+          path: app-*.png
           if-no-files-found: ignore

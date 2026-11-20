@@ -32,6 +32,7 @@ pub fn browser_panel(
         for (format, label) in [
             (None, "All"),
             (Some(PluginFormat::AudioUnit), "AU"),
+            (Some(PluginFormat::Vst3), "VST3"),
             (Some(PluginFormat::Builtin), "Built-in"),
         ] {
             if ui
@@ -92,7 +93,14 @@ pub fn browser_panel(
         .max_height((ui.available_height() - footer).max(40.0))
         .show(ui, |ui| {
             if groups.is_empty() {
-                ui.label(RichText::new("No plugins match.").color(theme::TEXT_DIM));
+                let text = if state.browser_format == Some(PluginFormat::Vst3) && needle.is_empty()
+                {
+                    "No VST3 plugins known yet. Press Rescan to look for them; the first \
+                     scan loads every plugin once and can take a while."
+                } else {
+                    "No plugins match."
+                };
+                ui.label(RichText::new(text).color(theme::TEXT_DIM));
             }
             for ((_, vendor), mut list) in groups {
                 list.sort_by_key(|p| p.name.to_lowercase());
@@ -149,7 +157,10 @@ pub fn browser_panel(
     ui.separator();
     if ui
         .button("Rescan")
-        .on_hover_text("Look for newly installed plugins")
+        .on_hover_text(
+            "Look for newly installed plugins. New VST3 plugins are loaded once to see what \
+             they contain, so this can take a while.",
+        )
         .clicked()
     {
         actions.push(Action::RescanPlugins);

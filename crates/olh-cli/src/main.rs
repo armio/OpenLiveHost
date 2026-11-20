@@ -26,12 +26,15 @@ enum Command {
     Plugins {
         /// Only show plugins whose name or vendor contains this text
         filter: Option<String>,
+        /// Look through the VST3 folders again (loads new plugins once)
+        #[arg(long)]
+        rescan: bool,
     },
     /// List audio devices
     Devices,
     /// Show a plugin's parameters, e.g. `olh describe au aufx:dely:appl`
     Describe {
-        /// Plugin format: au or builtin
+        /// Plugin format: au, vst3 or builtin
         format: String,
         /// Plugin id as shown by `olh plugins`
         id: String,
@@ -71,7 +74,7 @@ fn main() {
 
 fn dispatch(command: Command) -> Result<()> {
     match command {
-        Command::Plugins { filter } => plugins(filter.as_deref()),
+        Command::Plugins { filter, rescan } => plugins(filter.as_deref(), rescan),
         Command::Devices => devices(),
         Command::Describe { format, id } => describe(&format, &id),
         Command::Check { session } => check(&session),
@@ -107,9 +110,26 @@ fn format_code(format: PluginFormat) -> &'static str {
     }
 }
 
-fn plugins(filter: Option<&str>) -> Result<()> {
+fn plugins(filter: Option<&str>, rescan: bool) -> Result<()> {
     let needle = filter.map(str::to_lowercase);
-    let list: Vec<PluginDescriptor> = olh_plugins::scan()
+    let all = if rescan {
+        let (all, report) = olh_plugins::rescan(&mut |bundle| {
+            eprintln!("scanning {}", bundle.display());
+        });
+        for (bundle, reason) in &report.failed {
+            eprintln!("warning: {}: {reason}", bundle.display());
+        }
+        for bundle in &report.blocked {
+            eprintln!(
+                "warning: {} skipped: it crashed an earlier scan",
+                bundle.display()
+            );
+        }
+        all
+    } else {
+        olh_plugins::scan()
+    };
+    let list: Vec<PluginDescriptor> = all
         .into_iter()
         .filter(|p| {
             needle.as_ref().is_none_or(|n| {
@@ -118,12 +138,12 @@ fn plugins(filter: Option<&str>) -> Result<()> {
         })
         .collect();
     println!(
-        "{:<8} {:<18} {:<20} {:<12} NAME",
+        "{:<8} {:<34} {:<20} {:<14} NAME",
         "FORMAT", "ID", "VENDOR", "CATEGORY"
     );
     for p in &list {
         println!(
-            "{:<8} {:<18} {:<20} {:<12} {}",
+            "{:<8} {:<34} {:<20} {:<14} {}",
             format_code(p.format),
             p.id,
             p.vendor,
@@ -173,8 +193,9 @@ fn devices() -> Result<()> {
 fn describe(format: &str, id: &str) -> Result<()> {
     let format = match format.to_lowercase().as_str() {
         "au" | "audiounit" => PluginFormat::AudioUnit,
+        "vst3" => PluginFormat::Vst3,
         "builtin" | "built-in" => PluginFormat::Builtin,
-        other => bail!("unknown plugin format {other:?} (expected au or builtin)"),
+        other => bail!("unknown plugin format {other:?} (expected au, vst3 or builtin)"),
     };
     let descriptor = olh_plugins::scan()
         .into_iter()

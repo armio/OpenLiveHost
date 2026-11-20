@@ -94,6 +94,27 @@ units through the system's bridge.
 - **Editors**: a v3 view controller, a v2 Cocoa view factory, or
   `AUGenericView` as a fallback, embedded in a window the app owns.
 
+### VST3
+
+`olh-plugins/src/vst3` hosts VST3 through the `vst3` crate's bindings.
+
+- A VST3 plugin is two objects, a *component* (audio) and an *edit
+  controller* (parameters and editor), which may or may not be the same
+  object. The host keeps them in step: controller edits are queued to the
+  component with the next block, and values the component reports are handed
+  back to the controller on the main thread.
+- VST3 is COM-style, so the host supplies objects too: state streams,
+  per-block parameter queues and event lists (pre-allocated; nothing is
+  allocated while processing), the component handler, and the message and
+  attribute objects plugins use to talk between their two halves. They are
+  in `com.rs`.
+- **Channel layout**: the chain's width is requested first, then stereo,
+  then mono; whatever the plugin ends up with, `PortBuffers` adapts.
+- **Scanning** has to load plugin code, so results are cached per bundle
+  (keyed by modification time) and a marker file records which bundle is
+  being loaded. If the host dies there, the next scan blocks that bundle.
+- Modules are never unloaded while the host runs.
+
 ### Adding a format
 
 1. Implement `PluginInstance` and `PluginProcessor` for it in `olh-plugins`.

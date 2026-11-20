@@ -469,8 +469,28 @@ impl App {
                 Ok(None)
             }
             Action::RescanPlugins => {
-                self.plugins = olh_plugins::scan();
-                Ok(Some(format!("{} plugins found", self.plugins.len())))
+                // Loads new and changed VST3 bundles, which can take a while.
+                let (plugins, report) = olh_plugins::rescan(&mut |bundle| {
+                    log::info!("scanning {}", bundle.display());
+                });
+                self.plugins = plugins;
+                for (bundle, reason) in &report.failed {
+                    log::warn!("{}: {reason}", bundle.display());
+                }
+                let mut message = format!("{} plugins found", self.plugins.len());
+                if !report.failed.is_empty() {
+                    message.push_str(&format!(
+                        " · {} VST3 bundle(s) could not be loaded (see the log)",
+                        report.failed.len()
+                    ));
+                }
+                if !report.blocked.is_empty() {
+                    message.push_str(&format!(
+                        " · {} skipped after crashing an earlier scan",
+                        report.blocked.len()
+                    ));
+                }
+                Ok(Some(message))
             }
         }
     }

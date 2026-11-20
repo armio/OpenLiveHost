@@ -9,9 +9,19 @@ rust-version.workspace = true
 
 [dependencies]
 olh-core.workspace = true
+dirs = "6"
 log.workspace = true
+rtrb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+vst3 = "0.3"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libloading = "0.9"
+
+[dev-dependencies]
+# Built alongside the tests so there is a real VST3 plugin to host.
+olh-test-vst3 = { path = "../olh-test-vst3" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

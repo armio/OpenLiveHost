@@ -1,16 +1,19 @@
 # OpenLiveHost
 
 An open-source plugin host for live sound, written in Rust. Run Audio Unit
-plugins as inserts, buses and effect returns on your Mac, recall them with
-snapshots and a cue list, and drive it all from a MIDI controller — in the
-spirit of LiveProfessor, with a codebase anyone can read and extend.
+and VST3 plugins as inserts, buses and effect returns on your Mac, recall
+them with snapshots and a cue list, and drive it all from a MIDI controller —
+in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 
 ![OpenLiveHost](docs/screenshot.png)
 
 > **Status: early.** The engine, Audio Unit hosting and CoreAudio I/O are
-> working and covered by tests that run on macOS in CI. It has not been used
-> on a show yet. Treat it as something to try in rehearsal, not something to
-> put between the band and the PA tonight.
+> working and covered by tests that run on macOS in CI, against the Audio
+> Units Apple ships. VST3 hosting is newer: it is tested against a purpose-built
+> test plugin, not yet against the commercial plugins you own, and its editor
+> windows have not been tried with a real plugin interface. Nothing here has
+> been used on a show. Treat it as something to try in rehearsal, not
+> something to put between the band and the PA tonight.
 
 ## What it does
 
@@ -22,6 +25,10 @@ spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **Audio Units** — every effect, instrument and generator installed on the
   Mac (v2 and v3), with their own editor windows. Plugins that publish no
   editor get the system's generic one.
+- **VST3** — press *Rescan* in the plugin list to find them. Each new plugin
+  is loaded once to see what it contains and the result is cached; a plugin
+  that crashes the scan is skipped from then on instead of taking the host
+  down at every launch.
 - **Snapshots** — store and recall the parameters of every plugin plus
   faders, mutes and bypasses. Recall is by parameter (glitch-free, the
   default) or by full plugin state. Any chain or plugin can be made
@@ -107,6 +114,10 @@ cargo run --release -p olh-cli -- devices
 ```
 
 ```bash
+cargo run --release -p olh-cli -- plugins --rescan
+```
+
+```bash
 cargo run --release -p olh-cli -- describe au aufx:dely:appl
 ```
 
@@ -130,10 +141,11 @@ in version control and fixed by hand. See
 | Crate | What it is |
 | --- | --- |
 | [`olh-core`](crates/olh-core) | The real-time engine: chains, routing, snapshots, cues, MIDI mappings, sessions, and the plugin abstraction. No platform dependencies. |
-| [`olh-plugins`](crates/olh-plugins) | Plugin formats. Today: Audio Units. |
+| [`olh-plugins`](crates/olh-plugins) | Plugin formats: Audio Units and VST3. |
 | [`olh-audio`](crates/olh-audio) | CoreAudio device I/O, a null driver, MIDI input. |
 | [`olh-app`](crates/olh-app) | The desktop application (`openlivehost`). |
 | [`olh-cli`](crates/olh-cli) | The command line tool (`olh`). |
+| [`olh-test-vst3`](crates/olh-test-vst3) | A small VST3 plugin the host is tested against. |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the threading model
 and how to add a plugin format.
@@ -142,15 +154,17 @@ and how to add a plugin format.
 cargo test --workspace
 ```
 
-The engine's tests run anywhere. The Audio Unit and CoreAudio tests run on
-macOS against the Audio Units Apple ships with the system, so CI exercises
-real plugins on a real Mac.
+The engine's tests run anywhere, and so do the VST3 tests, which host the
+bundled test plugin. The Audio Unit and CoreAudio tests run on macOS against
+the Audio Units Apple ships with the system, so CI exercises real plugins on
+a real Mac — and launches the application there, too.
 
 ## Roadmap
 
 Roughly in order:
 
-- VST3 and CLAP hosting
+- VST3 hardening against commercial plugins; scanning in a separate process
+- CLAP hosting
 - Latency compensation between parallel chains
 - A signed `.app` bundle
 - Separate input and output devices without a manual Aggregate Device

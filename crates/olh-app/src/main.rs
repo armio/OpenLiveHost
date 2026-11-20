@@ -33,6 +33,7 @@ fn main() -> eframe::Result {
 
     let mut options = app::Options::default();
     let mut renderer = eframe::Renderer::Wgpu;
+    let mut window_size = [1320.0_f32, 820.0];
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,6 +49,19 @@ fn main() -> eframe::Result {
             "--demo" => options.demo = true,
             // Undocumented aids for the automated launch check.
             "--open-editors" => options.open_editors = true,
+            "--size" => {
+                let parsed = args.next().and_then(|s| {
+                    let (w, h) = s.split_once('x')?;
+                    Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
+                });
+                match parsed {
+                    Some(size) => window_size = size,
+                    None => {
+                        eprintln!("--size needs WIDTHxHEIGHT");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--exit-after" => match args.next().and_then(|s| s.parse::<f64>().ok()) {
                 Some(seconds) => options.exit_after = Some(seconds),
                 None => {
@@ -75,7 +89,7 @@ fn main() -> eframe::Result {
         renderer,
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenLiveHost")
-            .with_inner_size([1320.0, 820.0])
+            .with_inner_size(window_size)
             .with_min_inner_size([940.0, 600.0]),
         ..Default::default()
     };

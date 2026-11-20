@@ -4,6 +4,7 @@
 //! traits of `olh-core`:
 //!
 //! * **Audio Units** (macOS) — [`au`]
+//! * **VST3** — [`vst3`]
 //! * built-in utilities — re-exported from `olh-core`
 //!
 //! [`HostLoader`] instantiates any supported plugin from its descriptor and
@@ -15,11 +16,13 @@ use olh_core::plugin::{PluginDescriptor, PluginError, PluginFormat, PluginInstan
 #[cfg(target_os = "macos")]
 pub mod au;
 pub mod au_id;
+pub mod vst3;
 
 /// Instantiates plugins of every supported format.
 #[derive(Default)]
 pub struct HostLoader {
     builtin: BuiltinLoader,
+    vst3: vst3::Vst3Loader,
 }
 
 impl HostLoader {
@@ -47,17 +50,15 @@ impl PluginLoader for HostLoader {
                     ))
                 }
             }
-            PluginFormat::Vst3 | PluginFormat::Clap => Err(PluginError::Unsupported(format!(
-                "{} hosting is not implemented yet",
-                descriptor.format.label()
-            ))),
+            PluginFormat::Vst3 => self.vst3.instantiate(descriptor),
+            PluginFormat::Clap => Err(PluginError::Unsupported(
+                "CLAP hosting is not implemented yet".into(),
+            )),
         }
     }
 }
 
-/// List every plugin the host can load on this machine: the built-ins and,
-/// on macOS, all installed Audio Units.
-pub fn scan() -> Vec<PluginDescriptor> {
+fn builtins_and_audio_units() -> Vec<PluginDescriptor> {
     #[cfg(target_os = "macos")]
     {
         let mut plugins = builtin::descriptors();
@@ -68,6 +69,27 @@ pub fn scan() -> Vec<PluginDescriptor> {
     {
         builtin::descriptors()
     }
+}
+
+/// List the plugins the host can load on this machine, quickly: the
+/// built-ins, all installed Audio Units (macOS), and the VST3 plugins found
+/// by the last [`rescan`]. No plugin code is loaded.
+pub fn scan() -> Vec<PluginDescriptor> {
+    let mut plugins = builtins_and_audio_units();
+    plugins.extend(vst3::cached());
+    plugins
+}
+
+/// Like [`scan`], but looks through the VST3 folders again. New and changed
+/// VST3 bundles are loaded to find out what they contain, which can take a
+/// while; `progress` is called with each bundle before it is loaded.
+pub fn rescan(
+    progress: &mut dyn FnMut(&std::path::Path),
+) -> (Vec<PluginDescriptor>, vst3::ScanReport) {
+    let mut plugins = builtins_and_audio_units();
+    let report = vst3::scan(progress);
+    plugins.extend(report.plugins.iter().cloned());
+    (plugins, report)
 }
 
 /// Let the platform's main event loop run for up to `seconds`.
