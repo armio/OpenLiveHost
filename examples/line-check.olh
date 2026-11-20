@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "Line check",
+  "tempo_bpm": 120.0,
+  "chains": [
+    {
+      "id": 1,
+      "name": "Pink noise",
+      "channels": 2,
+      "gain_db": -12.0,
+      "mute": true,
+      "slots": [
+        {
+          "id": 2,
+          "plugin": { "format": "builtin", "id": "tone", "name": "Test Tone" }
+        },
+        {
+          "id": 3,
+          "plugin": { "format": "builtin", "id": "gain", "name": "Trim" }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "name": "Through",
+      "channels": 2,
+      "gain_db": 0.0,
+      "mute": true,
+      "slots": [
+        {
+          "id": 5,
+          "plugin": { "format": "builtin", "id": "delay", "name": "Alignment Delay" },
+          "bypass": true
+        }
+      ]
+    }
+  ],
+  "routes": [
+    { "from": { "type": "chain", "chain": 1, "channel": 0 }, "to": { "type": "hardware", "channel": 0 } },
+    { "from": { "type": "chain", "chain": 1, "channel": 1 }, "to": { "type": "hardware", "channel": 1 } },
+    { "from": { "type": "hardware", "channel": 0 }, "to": { "type": "chain", "chain": 4, "channel": 0 } },
+    { "from": { "type": "hardware", "channel": 1 }, "to": { "type": "chain", "chain": 4, "channel": 1 } },
+    { "from": { "type": "chain", "chain": 4, "channel": 0 }, "to": { "type": "hardware", "channel": 0 } },
+    { "from": { "type": "chain", "chain": 4, "channel": 1 }, "to": { "type": "hardware", "channel": 1 } }
+  ],
+  "next_id": 6
+}

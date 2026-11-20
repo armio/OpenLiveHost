@@ -1,0 +1,1079 @@
+//! End-to-end tests of the engine: a control thread and an audio "thread"
+//! (driven by hand here) exchanging graphs, parameters and events.
+
+use std::any::Any;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use olh_core::builtin::{self, gain, BuiltinLoader};
+use olh_core::engine::{Engine, EngineError, EngineEvent, HardwarePatch};
+use olh_core::midi::{ControlTarget, MidiTrigger};
+use olh_core::plugin::{
+    ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent, PluginFormat,
+    PluginInstance, PluginLoader, PluginProcessor, ProcessContext,
+};
+use olh_core::session::{Dest, RecallMode, Route, Session, Source};
+use olh_core::util::db_to_gain;
+use olh_core::{AudioConfig, ChainId, RtProcessor};
+
+const BLOCK: usize = 64;
+
+fn config(inputs: usize, outputs: usize) -> AudioConfig {
+    AudioConfig {
+        sample_rate: 48_000.0,
+        max_block: BLOCK,
+        inputs,
+        outputs,
+    }
+}
+
+/// Shared observation points of the probe plugin.
+#[derive(Default)]
+struct Probe {
+    activations: AtomicUsize,
+    deactivations: AtomicUsize,
+    dropped: AtomicUsize,
+    processed_blocks: AtomicUsize,
+    last_channels: AtomicUsize,
+    emit_nan: AtomicBool,
+    request_restart: AtomicBool,
+    fail_activation: AtomicBool,
+    /// Last value received for parameter 0, in 1/1000.
+    last_param: AtomicUsize,
+}
+
+struct ProbeInstance {
+    descriptor: PluginDescriptor,
+    probe: Arc<Probe>,
+    value: f64,
+}
+
+struct ProbeProcessor {
+    probe: Arc<Probe>,
+}
+
+impl PluginInstance for ProbeInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn activate(
+        &mut self,
+        config: &ActivateConfig,
+    ) -> Result<Box<dyn PluginProcessor>, PluginError> {
+        if self.probe.fail_activation.load(Ordering::SeqCst) {
+            return Err(PluginError::failed("probe refuses to activate"));
+        }
+        self.probe.activations.fetch_add(1, Ordering::SeqCst);
+        self.probe
+            .last_channels
+            .store(config.channels, Ordering::SeqCst);
+        Ok(Box::new(ProbeProcessor {
+            probe: self.probe.clone(),
+        }))
+    }
+
+    fn deactivate(&mut self, processor: Box<dyn PluginProcessor>) {
+        // Adapters rely on getting their own processor type back.
+        let any: Box<dyn Any + Send> = processor.into_any();
+        assert!(any.downcast::<ProbeProcessor>().is_ok());
+        self.probe.deactivations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn latency_samples(&mut self) -> u32 {
+        32
+    }
+
+    fn params(&mut self) -> Vec<ParamInfo> {
+        vec![ParamInfo::new(0, "Value")]
+    }
+
+    fn param_value(&mut self, id: u32) -> Option<f64> {
+        (id == 0).then_some(self.value)
+    }
+
+    fn param_text(&mut self, _id: u32, value: f64) -> String {
+        format!("{value:.3}")
+    }
+
+    fn param_changed_by_host(&mut self, id: u32, value: f64) {
+        if id == 0 {
+            self.value = value;
+        }
+    }
+
+    fn save_state(&mut self) -> Result<Vec<u8>, PluginError> {
+        Ok(self.value.to_le_bytes().to_vec())
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), PluginError> {
+        let bytes: [u8; 8] = data
+            .try_into()
+            .map_err(|_| PluginError::State("bad length".into()))?;
+        self.value = f64::from_le_bytes(bytes);
+        Ok(())
+    }
+
+    fn idle(&mut self, events: &mut Vec<PluginEvent>) {
+        if self.probe.request_restart.swap(false, Ordering::SeqCst) {
+            events.push(PluginEvent::RestartRequested);
+        }
+    }
+}
+
+impl Drop for ProbeInstance {
+    fn drop(&mut self) {
+        self.probe.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl PluginProcessor for ProbeProcessor {
+    fn process(&mut self, ctx: &mut ProcessContext<'_>) {
+        self.probe.processed_blocks.fetch_add(1, Ordering::SeqCst);
+        for event in ctx.events_in {
+            if let EventKind::Param { id: 0, value } = event.kind {
+                self.probe
+                    .last_param
+                    .store((value * 1000.0).round() as usize, Ordering::SeqCst);
+            }
+        }
+        if self.probe.emit_nan.load(Ordering::SeqCst) {
+            for ch in ctx.audio.iter_mut() {
+                ch.fill(f32::NAN);
+            }
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+fn probe_descriptor() -> PluginDescriptor {
+    PluginDescriptor {
+        format: PluginFormat::Clap,
+        id: "test.probe".into(),
+        name: "Probe".into(),
+        vendor: String::new(),
+        version: String::new(),
+        category: String::new(),
+        path: Default::default(),
+        is_instrument: false,
+    }
+}
+
+/// Built-ins plus the probe.
+struct TestLoader {
+    probe: Arc<Probe>,
+    builtin: BuiltinLoader,
+}
+
+impl PluginLoader for TestLoader {
+    fn instantiate(
+        &mut self,
+        descriptor: &PluginDescriptor,
+    ) -> Result<Box<dyn PluginInstance>, PluginError> {
+        if descriptor.id == "test.probe" {
+            return Ok(Box::new(ProbeInstance {
+                descriptor: descriptor.clone(),
+                probe: self.probe.clone(),
+                value: 0.0,
+            }));
+        }
+        self.builtin.instantiate(descriptor)
+    }
+}
+
+fn engine_with_probe() -> (Engine, Arc<Probe>) {
+    let probe = Arc::new(Probe::default());
+    let engine = Engine::new(Box::new(TestLoader {
+        probe: probe.clone(),
+        builtin: BuiltinLoader,
+    }));
+    (engine, probe)
+}
+
+fn engine() -> Engine {
+    engine_with_probe().0
+}
+
+/// Run `blocks` blocks of a constant input and return the last output block.
+fn run(rt: &mut RtProcessor, input: f32, blocks: usize) -> Vec<Vec<f32>> {
+    let (inputs, outputs) = (rt.config().inputs, rt.config().outputs);
+    let mut last = vec![vec![0.0; BLOCK]; outputs];
+    for _ in 0..blocks {
+        let hw_in = rt.begin_block(BLOCK);
+        for ch in 0..inputs {
+            hw_in.channel_mut(ch).fill(input);
+        }
+        rt.process_block();
+        for (ch, out) in last.iter_mut().enumerate() {
+            out.copy_from_slice(rt.output().channel(ch));
+        }
+    }
+    last
+}
+
+fn assert_level(block: &[f32], expected: f32) {
+    for (i, s) in block.iter().enumerate() {
+        assert!(
+            (s - expected).abs() < 1e-4,
+            "sample {i} is {s}, expected {expected}"
+        );
+    }
+}
+
+/// A stereo chain patched from inputs 1-2 to outputs 1-2.
+fn stereo_chain(engine: &mut Engine, name: &str) -> ChainId {
+    let chain = engine.add_chain(name, 2);
+    engine.set_chain_input(chain, Some(0)).unwrap();
+    engine.set_chain_output(chain, Some(0)).unwrap();
+    chain
+}
+
+#[test]
+fn audio_passes_through_a_patched_chain() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    let out = run(&mut rt, 0.5, 1);
+    assert_level(&out[0], 0.5);
+    assert_level(&out[1], 0.5);
+
+    assert_eq!(engine.chain_input(chain), HardwarePatch::Consecutive(0));
+    assert_eq!(engine.chain_output(chain), HardwarePatch::Consecutive(0));
+
+    let meters = engine.take_meters(chain).unwrap();
+    assert!((meters.input[0] - 0.5).abs() < 1e-6);
+    assert!((meters.output[1] - 0.5).abs() < 1e-6);
+    // Reading resets the peak hold.
+    assert_eq!(engine.take_meters(chain).unwrap().output[0], 0.0);
+
+    drop(rt);
+    engine.stop().unwrap();
+}
+
+#[test]
+fn unpatched_outputs_are_silent() {
+    let mut engine = engine();
+    let chain = engine.add_chain("Unpatched", 2);
+    engine.set_chain_input(chain, Some(0)).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    let out = run(&mut rt, 1.0, 2);
+    assert_level(&out[0], 0.0);
+    assert_eq!(engine.chain_output(chain), HardwarePatch::None);
+}
+
+#[test]
+fn fader_and_mute_ramp_without_steps() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    run(&mut rt, 1.0, 1);
+
+    engine.set_chain_gain_db(chain, -6.0).unwrap();
+    let out = run(&mut rt, 1.0, 1);
+    // The change is spread across the block: no jump at the start...
+    assert!(out[0][0] > 0.98);
+    // ...monotonic...
+    assert!(out[0].windows(2).all(|w| w[1] <= w[0]));
+    // ...and at the target by the end.
+    assert!((out[0][BLOCK - 1] - db_to_gain(-6.0)).abs() < 1e-4);
+    let out = run(&mut rt, 1.0, 1);
+    assert_level(&out[0], db_to_gain(-6.0));
+
+    engine.set_chain_mute(chain, true).unwrap();
+    let out = run(&mut rt, 1.0, 2);
+    assert_level(&out[0], 0.0);
+    engine.set_chain_mute(chain, false).unwrap();
+    let out = run(&mut rt, 1.0, 2);
+    assert_level(&out[1], db_to_gain(-6.0));
+}
+
+#[test]
+fn plugins_process_in_series_and_follow_parameter_changes() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let trim = builtin::descriptor("gain").unwrap();
+    let a = engine.add_plugin(chain, None, &trim).unwrap();
+    let b = engine.add_plugin(chain, None, &trim).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    engine
+        .set_param(a, gain::GAIN, gain::db_to_normalized(-6.0))
+        .unwrap();
+    engine
+        .set_param(b, gain::GAIN, gain::db_to_normalized(-6.0))
+        .unwrap();
+    let out = run(&mut rt, 1.0, 60);
+    assert_level(&out[0], db_to_gain(-12.0));
+
+    assert_eq!(
+        engine.param_text(a, gain::GAIN, gain::db_to_normalized(-6.0)),
+        "-6.0"
+    );
+    assert!(
+        (engine.param_value(a, gain::GAIN).unwrap() - gain::db_to_normalized(-6.0)).abs() < 1e-9
+    );
+}
+
+#[test]
+fn plugins_can_be_added_removed_and_moved_while_running() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    run(&mut rt, 1.0, 1);
+
+    let trim = engine
+        .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    engine
+        .set_param(trim, gain::GAIN, gain::db_to_normalized(-12.0))
+        .unwrap();
+    let slot = engine
+        .add_plugin(chain, Some(0), &probe_descriptor())
+        .unwrap();
+    assert_eq!(engine.chain(chain).unwrap().slots()[0].id(), slot);
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 1);
+
+    let out = run(&mut rt, 1.0, 60);
+    assert_level(&out[0], db_to_gain(-12.0));
+    assert!(probe.processed_blocks.load(Ordering::SeqCst) > 0);
+    assert_eq!(engine.chain(chain).unwrap().latency(), 32);
+
+    // Reordering keeps both plugins alive and active.
+    engine.move_plugin(slot, chain, 1).unwrap();
+    assert_eq!(engine.chain(chain).unwrap().slots()[1].id(), slot);
+    run(&mut rt, 1.0, 2);
+    engine.idle();
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.deactivations.load(Ordering::SeqCst), 0);
+
+    // Removal: the plugin is only torn down after the audio thread has
+    // switched to a graph without it.
+    engine.remove_plugin(slot).unwrap();
+    engine.idle();
+    assert_eq!(probe.deactivations.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.dropped.load(Ordering::SeqCst), 0);
+    let blocks_before = probe.processed_blocks.load(Ordering::SeqCst);
+    run(&mut rt, 1.0, 1);
+    engine.idle();
+    assert_eq!(probe.deactivations.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.processed_blocks.load(Ordering::SeqCst), blocks_before);
+
+    // The remaining plugin never noticed.
+    let out = run(&mut rt, 1.0, 1);
+    assert_level(&out[0], db_to_gain(-12.0));
+    assert!(matches!(
+        engine.remove_plugin(slot),
+        Err(EngineError::NoSuchSlot(_))
+    ));
+}
+
+#[test]
+fn stop_requires_the_processor_to_be_gone_and_deactivates_everything() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    assert!(matches!(
+        engine.start(config(2, 2)),
+        Err(EngineError::AlreadyRunning)
+    ));
+    run(&mut rt, 0.0, 1);
+    assert!(engine.stats().running);
+
+    assert!(matches!(engine.stop(), Err(EngineError::StillRunning)));
+    drop(rt);
+    engine.stop().unwrap();
+    assert!(!engine.is_running());
+    assert_eq!(probe.deactivations.load(Ordering::SeqCst), 1);
+    assert!(!engine.chain(chain).unwrap().slots()[0].is_active());
+
+    // And it can be started again with a different configuration.
+    let mut rt = engine
+        .start(AudioConfig {
+            sample_rate: 96_000.0,
+            max_block: 128,
+            inputs: 4,
+            outputs: 4,
+        })
+        .unwrap();
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 2);
+    rt.begin_block(128);
+    rt.process_block();
+    drop(rt);
+    drop(engine);
+    assert_eq!(probe.deactivations.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn chains_can_feed_other_chains_in_any_display_order() {
+    let mut engine = engine();
+    // The bus is created first, so it comes first in display order but must
+    // be processed after the chains that feed it.
+    let bus = engine.add_chain("Bus", 1);
+    let a = engine.add_chain("A", 1);
+    let b = engine.add_chain("B", 1);
+    engine.set_chain_input(a, Some(0)).unwrap();
+    engine.set_chain_input(b, Some(1)).unwrap();
+    engine.set_chain_output(bus, Some(0)).unwrap();
+    for source in [a, b] {
+        engine
+            .add_route(Route::new(
+                Source::Chain {
+                    chain: source,
+                    channel: 0,
+                },
+                Dest::Chain {
+                    chain: bus,
+                    channel: 0,
+                },
+            ))
+            .unwrap();
+    }
+    engine.set_chain_gain_db(a, -6.0).unwrap();
+
+    let mut rt = engine.start(config(2, 1)).unwrap();
+    let out = run(&mut rt, 0.25, 2);
+    assert_level(&out[0], 0.25 * db_to_gain(-6.0) + 0.25);
+
+    // A send level on the route itself.
+    engine
+        .add_route(Route {
+            from: Source::Chain {
+                chain: b,
+                channel: 0,
+            },
+            to: Dest::Chain {
+                chain: bus,
+                channel: 0,
+            },
+            gain_db: -20.0,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.routes().len(),
+        5,
+        "existing route is updated, not duplicated"
+    );
+    let out = run(&mut rt, 0.25, 2);
+    assert_level(&out[0], 0.25 * db_to_gain(-6.0) + 0.25 * db_to_gain(-20.0));
+
+    // Removing a source chain removes its routes.
+    engine.remove_chain(a).unwrap();
+    let out = run(&mut rt, 0.25, 2);
+    assert_level(&out[0], 0.25 * db_to_gain(-20.0));
+}
+
+#[test]
+fn feedback_loops_and_bad_routes_are_rejected() {
+    let mut engine = engine();
+    let a = engine.add_chain("A", 2);
+    let b = engine.add_chain("B", 2);
+    let c = engine.add_chain("C", 2);
+    let link = |from: ChainId, to: ChainId| {
+        Route::new(
+            Source::Chain {
+                chain: from,
+                channel: 0,
+            },
+            Dest::Chain {
+                chain: to,
+                channel: 0,
+            },
+        )
+    };
+    engine.add_route(link(a, b)).unwrap();
+    engine.add_route(link(b, c)).unwrap();
+    assert!(matches!(
+        engine.add_route(link(c, a)),
+        Err(EngineError::InvalidRoute(_))
+    ));
+    assert!(matches!(
+        engine.add_route(link(a, a)),
+        Err(EngineError::InvalidRoute(_))
+    ));
+    // Channel out of range.
+    assert!(engine
+        .add_route(Route::new(
+            Source::Hardware { channel: 0 },
+            Dest::Chain {
+                chain: a,
+                channel: 2
+            },
+        ))
+        .is_err());
+    // Unknown chain.
+    assert!(engine
+        .add_route(Route::new(
+            Source::Hardware { channel: 0 },
+            Dest::Chain {
+                chain: ChainId(999),
+                channel: 0
+            },
+        ))
+        .is_err());
+    assert_eq!(engine.routes().len(), 2);
+}
+
+#[test]
+fn hardware_channels_beyond_the_device_are_ignored_not_fatal() {
+    let mut engine = engine();
+    let chain = engine.add_chain("Wide", 2);
+    // Patched to inputs/outputs 7-8 of a device that only has 2.
+    engine.set_chain_input(chain, Some(6)).unwrap();
+    engine.set_chain_output(chain, Some(6)).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    let out = run(&mut rt, 1.0, 2);
+    assert_level(&out[0], 0.0);
+    // The patch is kept for when the bigger interface is back.
+    assert_eq!(engine.chain_input(chain), HardwarePatch::Consecutive(6));
+}
+
+#[test]
+fn bypass_crossfades_and_keeps_delivering_parameters() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let trim = engine
+        .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    engine.set_param(trim, gain::MUTE, 1.0).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    let out = run(&mut rt, 1.0, 60);
+    assert_level(&out[0], 0.0);
+
+    engine.set_bypass(trim, true).unwrap();
+    let out = run(&mut rt, 1.0, 1);
+    // 10 ms fade at 48 kHz is 480 samples: one 64-sample block is part-way.
+    assert!(out[0][0] > 0.0 && out[0][0] < 0.01);
+    assert!(out[0].windows(2).all(|w| w[1] >= w[0]));
+    assert!(out[0][BLOCK - 1] < 0.2);
+    let out = run(&mut rt, 1.0, 10);
+    assert_level(&out[0], 1.0);
+
+    // A fully bypassed plugin is not processed...
+    engine.set_bypass(slot, true).unwrap();
+    run(&mut rt, 1.0, 10);
+    let blocks = probe.processed_blocks.load(Ordering::SeqCst);
+    run(&mut rt, 1.0, 5);
+    assert_eq!(probe.processed_blocks.load(Ordering::SeqCst), blocks);
+    // ...but parameter changes (e.g. a snapshot recall) still reach it.
+    engine.set_param(slot, 0, 0.75).unwrap();
+    run(&mut rt, 1.0, 1);
+    assert_eq!(probe.last_param.load(Ordering::SeqCst), 750);
+
+    engine.set_bypass(trim, false).unwrap();
+    let out = run(&mut rt, 1.0, 20);
+    assert_level(&out[0], 0.0);
+}
+
+#[test]
+fn invalid_plugin_output_is_silenced_and_counted() {
+    let (mut engine, probe) = engine_with_probe();
+    let bad = stereo_chain(&mut engine, "Bad");
+    let good = engine.add_chain("Good", 1);
+    engine.set_chain_input(good, Some(0)).unwrap();
+    engine.set_chain_output(good, Some(2)).unwrap();
+    engine.add_plugin(bad, None, &probe_descriptor()).unwrap();
+    let mut rt = engine.start(config(2, 3)).unwrap();
+
+    probe.emit_nan.store(true, Ordering::SeqCst);
+    let out = run(&mut rt, 0.5, 3);
+    assert_level(&out[0], 0.0);
+    assert_level(&out[1], 0.0);
+    // Other chains are unaffected.
+    assert_level(&out[2], 0.5);
+    assert_eq!(engine.take_meters(bad).unwrap().faults, 3);
+
+    probe.emit_nan.store(false, Ordering::SeqCst);
+    let out = run(&mut rt, 0.5, 1);
+    assert_level(&out[0], 0.5);
+}
+
+#[test]
+fn snapshots_recall_parameters_bypass_and_faders() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let safe_chain = engine.add_chain("Safe", 2);
+    let trim = engine
+        .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    let safe_trim = engine
+        .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    engine
+        .set_param(trim, gain::GAIN, gain::db_to_normalized(-6.0))
+        .unwrap();
+    let verse = engine.capture_snapshot("Verse");
+
+    engine
+        .set_param(trim, gain::GAIN, gain::db_to_normalized(6.0))
+        .unwrap();
+    engine.set_bypass(trim, true).unwrap();
+    engine.set_chain_gain_db(chain, -20.0).unwrap();
+    engine.set_chain_mute(chain, true).unwrap();
+    let chorus = engine.capture_snapshot("Chorus");
+    assert_eq!(engine.snapshots().len(), 2);
+
+    engine.recall_snapshot(verse).unwrap();
+    let out = run(&mut rt, 1.0, 60);
+    assert_level(&out[0], db_to_gain(-6.0));
+    assert!(!engine.slot(trim).unwrap().bypass());
+    assert!(!engine.chain(chain).unwrap().mute());
+    assert_eq!(engine.chain(chain).unwrap().gain_db(), 0.0);
+
+    // Safe chains and plugins ignore recalls.
+    engine.set_chain_snapshot_safe(safe_chain, true).unwrap();
+    engine.set_chain_gain_db(safe_chain, -3.0).unwrap();
+    engine.set_slot_snapshot_safe(safe_trim, true).unwrap();
+    engine
+        .set_param(safe_trim, gain::GAIN, gain::db_to_normalized(-3.0))
+        .unwrap();
+
+    engine.recall_snapshot(chorus).unwrap();
+    assert!(engine.slot(trim).unwrap().bypass());
+    assert!(engine.chain(chain).unwrap().mute());
+    assert_eq!(engine.chain(chain).unwrap().gain_db(), -20.0);
+    assert_eq!(engine.chain(safe_chain).unwrap().gain_db(), -3.0);
+    assert!(
+        (engine.param_value(safe_trim, gain::GAIN).unwrap() - gain::db_to_normalized(-3.0)).abs()
+            < 1e-9
+    );
+    let events = engine.idle();
+    assert!(events.contains(&EngineEvent::SnapshotRecalled { snapshot: chorus }));
+
+    // Updating overwrites; deleting removes.
+    engine.set_chain_mute(chain, false).unwrap();
+    engine.update_snapshot(chorus).unwrap();
+    engine.set_chain_mute(chain, true).unwrap();
+    engine.recall_snapshot(chorus).unwrap();
+    assert!(!engine.chain(chain).unwrap().mute());
+    engine.delete_snapshot(verse).unwrap();
+    assert!(matches!(
+        engine.recall_snapshot(verse),
+        Err(EngineError::NoSuchSnapshot(_))
+    ));
+    drop(rt);
+}
+
+#[test]
+fn full_state_recall_restores_plugin_state() {
+    let (mut engine, _probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    engine.set_param(slot, 0, 0.25).unwrap();
+    let snap = engine.capture_snapshot("A");
+    engine.set_param(slot, 0, 0.9).unwrap();
+    engine.set_recall_mode(RecallMode::FullState);
+    engine.recall_snapshot(snap).unwrap();
+    assert_eq!(engine.param_value(slot, 0), Some(0.25));
+}
+
+#[test]
+fn cue_list_steps_through_snapshots() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    engine.set_chain_gain_db(chain, -10.0).unwrap();
+    let quiet = engine.capture_snapshot("Quiet");
+    engine.set_chain_gain_db(chain, 0.0).unwrap();
+    let loud = engine.capture_snapshot("Loud");
+    engine.add_cue("Intro", Some(quiet));
+    let second = engine.add_cue("Song", Some(loud));
+    engine.add_cue("Note only", None);
+
+    assert_eq!(engine.current_cue(), None);
+    engine.previous_cue().unwrap();
+    assert_eq!(engine.current_cue(), None);
+    engine.next_cue().unwrap();
+    assert_eq!(engine.current_cue(), Some(0));
+    assert_eq!(engine.chain(chain).unwrap().gain_db(), -10.0);
+    engine.next_cue().unwrap();
+    assert_eq!(engine.chain(chain).unwrap().gain_db(), 0.0);
+    engine.next_cue().unwrap();
+    engine.next_cue().unwrap();
+    assert_eq!(engine.current_cue(), Some(2), "stays on the last cue");
+    engine.previous_cue().unwrap();
+    assert_eq!(engine.current_cue(), Some(1));
+
+    // Reordering keeps track of the current cue.
+    engine.move_cue(second, 0).unwrap();
+    assert_eq!(engine.current_cue(), Some(0));
+    engine.remove_cue(second).unwrap();
+    assert_eq!(engine.current_cue(), None);
+    assert_eq!(engine.cues().len(), 2);
+
+    // Deleting a snapshot leaves its cues in place, without a recall.
+    engine.delete_snapshot(quiet).unwrap();
+    assert_eq!(engine.cues()[0].snapshot, None);
+    engine.go_cue(0).unwrap();
+    assert!(engine.go_cue(9).is_err());
+}
+
+#[test]
+fn midi_learn_and_mappings_drive_the_session() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let trim = engine
+        .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+
+    // Learn: the next CC becomes the fader.
+    engine.start_midi_learn(ControlTarget::ChainGain { chain });
+    engine.handle_midi(&[0x80, 60, 0]); // note-off cannot be learned
+    assert!(engine.midi_learn_target().is_some());
+    engine.handle_midi(&[0xB0, 7, 100]);
+    assert_eq!(engine.midi_learn_target(), None);
+    assert_eq!(
+        engine.mapping_for(ControlTarget::ChainGain { chain }),
+        Some(MidiTrigger::Cc {
+            channel: 0,
+            controller: 7
+        })
+    );
+    assert!(engine
+        .idle()
+        .iter()
+        .any(|e| matches!(e, EngineEvent::MidiLearned { .. })));
+    // The learning message itself does not move the target.
+    assert_eq!(engine.chain(chain).unwrap().gain_db(), 0.0);
+
+    engine.handle_midi(&[0xB0, 7, 0]);
+    assert_eq!(
+        engine.chain(chain).unwrap().gain_db(),
+        olh_core::util::MIN_DB
+    );
+    engine.handle_midi(&[0xB0, 7, 127]);
+    assert_eq!(
+        engine.chain(chain).unwrap().gain_db(),
+        olh_core::util::MAX_FADER_DB
+    );
+
+    // A note toggles mute on press only.
+    engine.set_mapping(
+        MidiTrigger::Note {
+            channel: 0,
+            note: 36,
+        },
+        ControlTarget::ChainMute { chain },
+    );
+    engine.handle_midi(&[0x90, 36, 100]);
+    assert!(engine.chain(chain).unwrap().mute());
+    engine.handle_midi(&[0x80, 36, 0]);
+    assert!(engine.chain(chain).unwrap().mute());
+    engine.handle_midi(&[0x90, 36, 100]);
+    assert!(!engine.chain(chain).unwrap().mute());
+
+    // A CC drives a plugin parameter; a program change recalls a snapshot.
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 1,
+            controller: 20,
+        },
+        ControlTarget::Param {
+            slot: trim,
+            param: gain::GAIN,
+        },
+    );
+    let snap = engine.capture_snapshot("Zero");
+    engine.set_mapping(
+        MidiTrigger::Program {
+            channel: 0,
+            program: 4,
+        },
+        ControlTarget::RecallSnapshot { snapshot: snap },
+    );
+    engine.handle_midi(&[0xB1, 20, 127]);
+    assert_eq!(engine.param_value(trim, gain::GAIN), Some(1.0));
+    engine.handle_midi(&[0xC0, 4]);
+    assert_eq!(engine.param_value(trim, gain::GAIN), Some(0.5));
+
+    // Removing things removes the mappings that pointed at them.
+    assert_eq!(engine.mappings().len(), 4);
+    engine.remove_plugin(trim).unwrap();
+    engine.delete_snapshot(snap).unwrap();
+    assert_eq!(engine.mappings().len(), 2);
+    engine.remove_chain(chain).unwrap();
+    assert!(engine.mappings().is_empty());
+    // Messages for vanished targets are harmless.
+    engine.handle_midi(&[0xB0, 7, 64]);
+}
+
+#[test]
+fn sessions_round_trip_and_keep_missing_plugins() {
+    let (mut engine, _probe) = engine_with_probe();
+    engine.set_name("Friday night");
+    engine.set_tempo(96.0);
+    let chain = stereo_chain(&mut engine, "Vox");
+    let trim = engine
+        .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    let probe_slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    engine
+        .set_param(trim, gain::GAIN, gain::db_to_normalized(-6.0))
+        .unwrap();
+    engine.set_param(probe_slot, 0, 0.3).unwrap();
+    engine.set_bypass(probe_slot, true).unwrap();
+    engine.set_chain_gain_db(chain, -3.0).unwrap();
+    let snap = engine.capture_snapshot("Scene");
+    engine.add_cue("Cue", Some(snap));
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 1,
+        },
+        ControlTarget::ChainGain { chain },
+    );
+    assert!(engine.is_modified());
+
+    let session = engine.to_session();
+    let json = session.to_json().unwrap();
+    let session = Session::from_json(&json).unwrap();
+
+    // Load into an engine that does not know the probe plugin.
+    let mut other = Engine::new(Box::new(BuiltinLoader));
+    let mut rt = other.start(config(2, 2)).unwrap();
+    let warnings = other.load_session(session.clone());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Probe"));
+    assert!(!other.is_modified());
+    assert_eq!(other.name(), "Friday night");
+    assert_eq!(other.tempo(), 96.0);
+
+    let loaded = other.chain(chain).unwrap();
+    assert_eq!(loaded.slots().len(), 2);
+    assert!(loaded.slots()[0].is_loaded() && loaded.slots()[0].is_active());
+    assert!(!loaded.slots()[1].is_loaded());
+    assert!(loaded.slots()[1].error().is_some());
+    assert!(loaded.slots()[1].bypass());
+
+    // The session plays: fader -3 dB and trim -6 dB.
+    let out = run(&mut rt, 1.0, 60);
+    assert_level(&out[0], db_to_gain(-9.0));
+
+    // Saving again must not lose the missing plugin's settings.
+    let resaved = other.to_session();
+    assert_eq!(resaved.chains, session.chains);
+    assert_eq!(resaved.routes, session.routes);
+    assert_eq!(resaved.snapshots, session.snapshots);
+    assert_eq!(resaved.cues, session.cues);
+    assert_eq!(resaved.midi_mappings, session.midi_mappings);
+
+    // New ids never collide with loaded ones.
+    let new_chain = other.add_chain("New", 2);
+    assert!(new_chain.0 > session.max_id());
+
+    // Back in an engine that has the plugin, its state is restored.
+    let (mut third, _probe) = engine_with_probe();
+    assert!(third.load_session(resaved).is_empty());
+    assert_eq!(third.param_value(probe_slot, 0), Some(0.3));
+
+    // Loading replaces everything, also while running.
+    let warnings = other.load_session(Session::default());
+    assert!(warnings.is_empty());
+    assert!(other.chains().is_empty());
+    let out = run(&mut rt, 1.0, 2);
+    assert_level(&out[0], 0.0);
+}
+
+#[test]
+fn changing_chain_width_restarts_its_plugins() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    run(&mut rt, 1.0, 1);
+    assert_eq!(probe.last_channels.load(Ordering::SeqCst), 2);
+
+    engine.set_chain_channels(chain, 1).unwrap();
+    assert!(engine.slot(slot).unwrap().is_restarting());
+    // Routes to the channel that no longer exists are gone.
+    assert_eq!(engine.routes().len(), 2);
+    // Audio keeps flowing around the restarting plugin.
+    let out = run(&mut rt, 0.5, 1);
+    assert_level(&out[0], 0.5);
+    assert_level(&out[1], 0.0);
+
+    let events = engine.idle();
+    assert!(events.contains(&EngineEvent::PluginRestarted { slot }));
+    assert_eq!(probe.deactivations.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.last_channels.load(Ordering::SeqCst), 1);
+    assert!(engine.slot(slot).unwrap().is_active());
+
+    let before = probe.processed_blocks.load(Ordering::SeqCst);
+    run(&mut rt, 0.5, 2);
+    assert!(probe.processed_blocks.load(Ordering::SeqCst) > before);
+}
+
+#[test]
+fn a_plugin_can_request_its_own_restart() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    run(&mut rt, 1.0, 1);
+
+    probe.request_restart.store(true, Ordering::SeqCst);
+    engine.idle();
+    assert!(engine.slot(slot).unwrap().is_restarting());
+    run(&mut rt, 1.0, 1);
+    engine.idle();
+    assert!(engine.slot(slot).unwrap().is_active());
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 2);
+
+    // Removing a plugin in the middle of a restart still tears it down once.
+    engine.restart_plugin(slot).unwrap();
+    engine.remove_plugin(slot).unwrap();
+    run(&mut rt, 1.0, 1);
+    engine.idle();
+    assert_eq!(probe.deactivations.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_plugin_that_fails_to_activate_stays_in_the_session() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    probe.fail_activation.store(true, Ordering::SeqCst);
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    assert!(!engine.slot(slot).unwrap().is_active());
+    assert!(engine.slot(slot).unwrap().error().is_some());
+    let out = run(&mut rt, 1.0, 1);
+    assert_level(&out[0], 1.0);
+
+    probe.fail_activation.store(false, Ordering::SeqCst);
+    engine.restart_plugin(slot).unwrap();
+    assert!(engine.slot(slot).unwrap().is_active());
+    assert!(engine.slot(slot).unwrap().error().is_none());
+    run(&mut rt, 1.0, 2);
+    assert!(probe.processed_blocks.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn parameter_floods_are_queued_not_lost() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    // Far more changes than the queue holds, with no audio running between.
+    for i in 0..20_000 {
+        engine
+            .set_param(slot, 0, (i % 1000) as f64 / 1000.0)
+            .unwrap();
+    }
+    engine.set_param(slot, 0, 0.123).unwrap();
+    for _ in 0..40 {
+        run(&mut rt, 0.0, 1);
+        engine.idle();
+    }
+    assert_eq!(probe.last_param.load(Ordering::SeqCst), 123);
+}
+
+#[test]
+fn interleaved_processing_handles_any_callback_size_and_width() {
+    let mut engine = engine();
+    stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    // 150 frames (not a multiple of the 64-frame engine block), from a
+    // 3-channel input device to a 4-channel output device.
+    let frames = 150;
+    let input: Vec<f32> = (0..frames)
+        .flat_map(|i| [i as f32, -(i as f32), 99.0])
+        .collect();
+    let mut output = vec![7.0_f32; frames * 4];
+    rt.process_interleaved(&input, 3, &mut output, 4);
+    for i in 0..frames {
+        assert_eq!(output[i * 4], i as f32);
+        assert_eq!(output[i * 4 + 1], -(i as f32));
+        assert_eq!(output[i * 4 + 2], 0.0);
+        assert_eq!(output[i * 4 + 3], 0.0);
+    }
+
+    // No input device at all.
+    let mut output = vec![7.0_f32; 32 * 2];
+    rt.process_interleaved(&[], 0, &mut output, 2);
+    assert!(output.iter().all(|s| *s == 0.0));
+
+    // Planar convenience.
+    let left = vec![0.25_f32; 100];
+    let right = vec![0.5_f32; 100];
+    let mut out_l = vec![0.0_f32; 100];
+    let mut out_r = vec![0.0_f32; 100];
+    rt.process_planar(&[&left, &right], &mut [&mut out_l, &mut out_r]);
+    assert_eq!(out_l, left);
+    assert_eq!(out_r, right);
+}
+
+#[test]
+fn graph_updates_survive_a_stalled_audio_thread() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    // Many structural edits while the audio thread is not running at all.
+    for i in 0..200 {
+        let id = engine.add_chain(format!("Chain {i}"), 1);
+        engine.set_chain_input(id, Some(0)).unwrap();
+        engine.remove_chain(id).unwrap();
+    }
+    engine.set_chain_gain_db(chain, -6.0).unwrap();
+    engine.idle();
+    let out = run(&mut rt, 1.0, 3);
+    engine.idle();
+    assert_level(&out[0], db_to_gain(-6.0));
+    assert_eq!(engine.chains().len(), 1);
+}
+
+#[test]
+fn the_audio_side_runs_on_another_thread() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let rt = engine.start(config(2, 2)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_audio = stop.clone();
+    let audio = std::thread::spawn(move || {
+        let mut rt = rt;
+        let mut blocks = 0_usize;
+        while !stop_audio.load(Ordering::Relaxed) {
+            let hw_in = rt.begin_block(BLOCK);
+            hw_in.channel_mut(0).fill(1.0);
+            hw_in.channel_mut(1).fill(1.0);
+            rt.process_block();
+            assert!(rt.output().channel(0).iter().all(|s| s.is_finite()));
+            blocks += 1;
+        }
+        blocks
+    });
+
+    let trim = builtin::descriptor("gain").unwrap();
+    for round in 0..200 {
+        let slot = engine.add_plugin(chain, None, &trim).unwrap();
+        engine.set_param(slot, gain::GAIN, 0.25).unwrap();
+        engine
+            .set_chain_gain_db(chain, -(round as f32 % 12.0))
+            .unwrap();
+        engine.idle();
+        if round % 2 == 0 {
+            engine.remove_plugin(slot).unwrap();
+        }
+        if round % 50 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    engine.idle();
+    stop.store(true, Ordering::Relaxed);
+    let blocks = audio.join().unwrap();
+    assert!(blocks > 0);
+    engine.stop().unwrap();
+    assert_eq!(engine.chain(chain).unwrap().slots().len(), 100);
+}

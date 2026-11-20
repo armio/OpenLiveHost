@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push to the same branch supersedes a run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  linux:
+    name: Linux · lint and engine tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libegl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libfontconfig1-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  macos:
+    name: macOS · Audio Unit hosting
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # Single-threaded with output shown: the Audio Unit tests print what
+      # they find on the runner, which is the only way to see it.
+      - name: Test
+        run: cargo test --workspace --no-fail-fast -- --nocapture --test-threads=1
+      # Start the real application with the demo session (which uses Apple's
+      # Audio Units), open plugin editor windows, take a screenshot and let it
+      # quit by itself. A crash or a hang fails the job.
+      - name: Launch the app
+        run: |
+          cargo build -p olh-app
+          # First the main window on its own...
+          ./target/debug/openlivehost --demo --null-audio --size 1000x680 --exit-after 10 &
+          APP=$!
+          sleep 7
+          screencapture -x app-main.png || echo "screenshot not available"
+          wait $APP
+          # ...then with plugin editor windows open.
+          ./target/debug/openlivehost --demo --null-audio --size 1000x680 --open-editors --exit-after 12 &
+          APP=$!
+          sleep 8
+          screencapture -x app-editors.png || echo "screenshot not available"
+          wait $APP
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-screenshots
+          path: app-*.png
+          if-no-files-found: ignore

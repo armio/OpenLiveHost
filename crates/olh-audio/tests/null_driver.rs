@@ -1,0 +1,84 @@
+//! The null driver runs a real engine on its own thread.
+
+use std::time::{Duration, Instant};
+
+use olh_audio::{devices, prepare, StreamRequest, NULL_DEVICE_ID};
+use olh_core::builtin::{self, tone, BuiltinLoader};
+use olh_core::Engine;
+
+#[test]
+fn the_null_driver_is_always_listed_last() {
+    let list = devices();
+    let null = list.last().expect("at least the null driver");
+    assert_eq!(null.id, NULL_DEVICE_ID);
+    assert!(null.outputs >= 2);
+    assert!(null.sample_rates.contains(&48_000.0));
+}
+
+#[test]
+fn engine_runs_on_the_null_driver() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let chain = engine.add_chain("Tone", 2);
+    engine.set_chain_output(chain, Some(0)).unwrap();
+    let slot = engine
+        .add_plugin(chain, None, &builtin::descriptor("tone").unwrap())
+        .unwrap();
+    engine.set_param(slot, tone::ENABLED, 1.0).unwrap();
+
+    let prepared = prepare(&StreamRequest {
+        device: Some(NULL_DEVICE_ID.into()),
+        sample_rate: Some(44_100.0),
+        buffer_size: Some(64),
+    })
+    .unwrap();
+    let info = prepared.info().clone();
+    assert_eq!(info.sample_rate, 44_100.0);
+    assert_eq!(info.buffer_size, 64);
+    assert!(info.round_trip_ms() > 0.0);
+    let config = info.engine_config();
+    assert!(config.max_block >= 64);
+
+    let processor = engine.start(config).unwrap();
+    let stream = prepared.start(processor).unwrap();
+    assert_eq!(stream.info(), &info);
+    assert_eq!(stream.failure(), None);
+
+    // The audio thread is really running: meters move.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut peak = 0.0_f32;
+    while peak < 0.05 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        engine.idle();
+        peak = peak.max(engine.take_meters(chain).unwrap().output[0]);
+    }
+    assert!(peak > 0.05, "tone should reach the meters, got {peak}");
+    assert!(engine.stats().running);
+
+    // Stopping is synchronous: once the stream is dropped the engine can stop.
+    drop(stream);
+    engine.stop().unwrap();
+    assert!(!engine.stats().running);
+}
+
+#[test]
+fn unknown_devices_are_an_error() {
+    let err = prepare(&StreamRequest {
+        device: Some("no-such-device".into()),
+        ..StreamRequest::default()
+    })
+    .err()
+    .expect("must fail");
+    assert!(err.to_string().contains("no-such-device"), "{err}");
+}
+
+#[test]
+fn odd_requests_are_clamped() {
+    let prepared = prepare(&StreamRequest {
+        device: Some(NULL_DEVICE_ID.into()),
+        sample_rate: Some(f64::NAN),
+        buffer_size: Some(1),
+    })
+    .unwrap();
+    assert_eq!(prepared.info().sample_rate, 48_000.0);
+    assert!(prepared.info().buffer_size >= 32);
+}

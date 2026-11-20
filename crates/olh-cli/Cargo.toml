@@ -1,0 +1,21 @@
+[package]
+name = "olh-cli"
+description = "OpenLiveHost command line: inspect plugins and devices, run sessions headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "olh"
+path = "src/main.rs"
+
+[dependencies]
+olh-core.workspace = true
+olh-plugins.workspace = true
+olh-audio.workspace = true
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+env_logger = "0.11"
+log.workspace = true

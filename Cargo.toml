@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+# `cargo run --release` starts the application.
+default-members = ["crates/olh-app"]
+
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/armio/OpenLiveHost"
+rust-version = "1.85"
+
+[workspace.dependencies]
+olh-core = { path = "crates/olh-core" }
+olh-plugins = { path = "crates/olh-plugins" }
+olh-audio = { path = "crates/olh-audio" }
+
+anyhow = "1"
+base64 = "0.22"
+log = "0.4"
+rtrb = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# Optimise dependencies (DSP, GUI rendering) even in debug builds so that
+# `cargo run` is usable for real audio work while iterating.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = "line-tables-only"

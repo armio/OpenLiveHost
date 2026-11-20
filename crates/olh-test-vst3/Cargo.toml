@@ -1,0 +1,17 @@
+[package]
+name = "olh-test-vst3"
+description = "A minimal VST3 plugin used to test OpenLiveHost's VST3 host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# The cdylib is the plugin binary; the rlib lets the host's tests depend on
+# this crate so that cargo builds it for them.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vst3 = "0.3"

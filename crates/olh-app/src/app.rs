@@ -1,0 +1,838 @@
+//! The application: owns the engine, the audio stream, MIDI and the UI
+//! state, and wires them together once per frame.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Frame, Key, KeyboardShortcut, Margin, Modifiers};
+use olh_audio::midi::MidiInputs;
+use olh_audio::{StreamRequest, NULL_DEVICE_ID};
+use olh_core::builtin::{self, tone};
+use olh_core::session::{Route, Session, SESSION_EXTENSION};
+use olh_core::{ChainId, Engine, EngineEvent, PluginDescriptor, PluginFormat, SlotId};
+use olh_plugins::HostLoader;
+
+use crate::audio::AudioManager;
+use crate::editor_window::EditorWindows;
+use crate::settings::AppSettings;
+use crate::ui::top_bar::TopBarInfo;
+use crate::ui::{
+    self, theme, windows, Action, ChainView, HardwareView, ParamWindow, SlotView, UiState,
+};
+
+/// How the app was asked to start.
+#[derive(Default)]
+pub struct Options {
+    /// Session to open instead of the last one.
+    pub session: Option<PathBuf>,
+    /// Do not open an audio device; run on the clock.
+    pub null_audio: bool,
+    /// Start with a small example session.
+    pub demo: bool,
+    /// Start empty instead of reopening the last session.
+    pub new_session: bool,
+    /// Open the editors of the first few plugins once running (used by the
+    /// automated launch check).
+    pub open_editors: bool,
+    /// Quit by itself after this many seconds (used by the automated launch
+    /// check).
+    pub exit_after: Option<f64>,
+}
+
+struct Status {
+    text: String,
+    is_error: bool,
+}
+
+pub struct App {
+    engine: Engine,
+    audio: AudioManager,
+    midi: MidiInputs,
+    settings: AppSettings,
+    plugins: Vec<PluginDescriptor>,
+    editors: EditorWindows,
+    state: UiState,
+    session_path: Option<PathBuf>,
+    status: Status,
+    last_frame: Instant,
+    last_slow_poll: Instant,
+    shown_title: String,
+    started: Instant,
+    open_editors_pending: bool,
+    exit_after: Option<f64>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
+        theme::apply(&cc.egui_ctx);
+
+        let settings = AppSettings::load();
+        let request = if options.null_audio {
+            StreamRequest {
+                device: Some(NULL_DEVICE_ID.to_string()),
+                ..StreamRequest::default()
+            }
+        } else {
+            StreamRequest {
+                device: settings.device.clone(),
+                sample_rate: settings.sample_rate,
+                buffer_size: settings.buffer_size,
+            }
+        };
+
+        let repaint = cc.egui_ctx.clone();
+        let midi = MidiInputs::open(Some(Arc::new(move || repaint.request_repaint())));
+
+        let mut app = Self {
+            engine: Engine::new(Box::new(HostLoader::new())),
+            audio: AudioManager::new(request.clone()),
+            midi,
+            settings,
+            plugins: olh_plugins::scan(),
+            editors: EditorWindows::default(),
+            state: UiState::default(),
+            session_path: None,
+            status: Status {
+                text: "Ready".into(),
+                is_error: false,
+            },
+            last_frame: Instant::now(),
+            last_slow_poll: Instant::now(),
+            shown_title: String::new(),
+            started: Instant::now(),
+            open_editors_pending: options.open_editors,
+            exit_after: options.exit_after,
+        };
+
+        // Audio first, so that a session's plugins are activated as they load.
+        if let Err(err) = app.audio.start(&mut app.engine, request) {
+            app.error(format!("Audio device: {err} — running without a device"));
+        }
+
+        if options.demo {
+            app.build_demo();
+        } else if options.new_session {
+            // Nothing to load; the way out if the last session misbehaves.
+        } else if let Some(path) = options.session.or(app.settings.last_session.clone()) {
+            if path.exists() {
+                app.load_session(&path);
+            }
+        }
+        app
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.status = Status {
+            text: text.into(),
+            is_error: false,
+        };
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        log::warn!("{text}");
+        self.status = Status {
+            text,
+            is_error: true,
+        };
+    }
+
+    fn hardware(&self) -> HardwareView {
+        match self.audio.info() {
+            Some(info) => HardwareView {
+                inputs: info.inputs,
+                outputs: info.outputs,
+                sample_rate: info.sample_rate,
+            },
+            None => HardwareView::default(),
+        }
+    }
+
+    // --- sessions -----------------------------------------------------------
+
+    fn load_session(&mut self, path: &Path) {
+        let session = match Session::load(path) {
+            Ok(session) => session,
+            Err(err) => {
+                self.error(format!("{}: {err}", path.display()));
+                return;
+            }
+        };
+        self.editors.close_all(&mut self.engine);
+        self.state.param_windows.clear();
+        let warnings = self.engine.load_session(session);
+        if self.engine.name().is_empty() {
+            self.engine.set_name(file_stem(path));
+            self.engine.clear_modified();
+        }
+        self.session_path = Some(path.to_path_buf());
+        self.state.selected_chain = self.engine.chains().first().map(|c| c.id());
+        self.settings.last_session = Some(path.to_path_buf());
+        self.settings.save();
+        if warnings.is_empty() {
+            self.info(format!("Opened {}", path.display()));
+        } else {
+            self.error(format!(
+                "Opened with {} problem(s): {}",
+                warnings.len(),
+                warnings.join(" · ")
+            ));
+        }
+    }
+
+    fn save_session(&mut self, path: &Path) {
+        if self.engine.name().is_empty() {
+            self.engine.set_name(file_stem(path));
+        }
+        let session = self.engine.to_session();
+        match session.save(path) {
+            Ok(()) => {
+                self.engine.clear_modified();
+                self.session_path = Some(path.to_path_buf());
+                self.settings.last_session = Some(path.to_path_buf());
+                self.settings.save();
+                self.info(format!("Saved {}", path.display()));
+            }
+            Err(err) => self.error(format!("Could not save: {err}")),
+        }
+    }
+
+    fn session_dialog() -> rfd::FileDialog {
+        rfd::FileDialog::new().add_filter("OpenLiveHost session", &[SESSION_EXTENSION])
+    }
+
+    /// A small session that shows the moving parts; used by `--demo`.
+    fn build_demo(&mut self) {
+        let has = |plugins: &[PluginDescriptor], id: &str| {
+            plugins
+                .iter()
+                .find(|p| p.format == PluginFormat::AudioUnit && p.id == id)
+                .cloned()
+        };
+        let trim = builtin::descriptor("gain").expect("built-in");
+        let delay = builtin::descriptor("delay").expect("built-in");
+        let tone_generator = builtin::descriptor("tone").expect("built-in");
+        let eq = has(&self.plugins, "aufx:nbeq:appl");
+        let dynamics = has(&self.plugins, "aufx:dcmp:appl");
+        let reverb = has(&self.plugins, "aufx:mrev:appl");
+        let limiter = has(&self.plugins, "aufx:lmtr:appl");
+
+        self.engine.set_name("Demo");
+        let engine = &mut self.engine;
+
+        let vox = engine.add_chain("Lead Vox", 1);
+        let _ = engine.add_plugin(vox, None, &trim);
+        for plugin in [&eq, &dynamics].into_iter().flatten() {
+            let _ = engine.add_plugin(vox, None, plugin);
+        }
+
+        let keys = engine.add_chain("Keys", 2);
+        let _ = engine.add_plugin(keys, None, &trim);
+        if let Ok(slot) = engine.add_plugin(keys, None, &tone_generator) {
+            let _ = engine.set_param(slot, tone::ENABLED, 1.0);
+            let _ = engine.set_param(slot, tone::LEVEL, tone::db_to_normalized(-18.0));
+            let _ = engine.set_param(slot, tone::KIND, 1.0);
+        }
+
+        let verb = engine.add_chain("Vox Reverb", 2);
+        if let Some(reverb) = &reverb {
+            let _ = engine.add_plugin(verb, None, reverb);
+        }
+        let _ = engine.add_plugin(verb, None, &delay);
+
+        let main = engine.add_chain("Main", 2);
+        if let Some(limiter) = &limiter {
+            let _ = engine.add_plugin(main, None, limiter);
+        }
+        let _ = engine.add_plugin(main, None, &trim);
+
+        // Vox and keys feed the main bus; vox also feeds the reverb, which
+        // returns to the main bus. Only the main bus reaches the outputs,
+        // and it starts muted so the demo never makes noise unasked.
+        use olh_core::session::{Dest, Source};
+        let link = |from: ChainId, from_ch: u32, to: ChainId, to_ch: u32| {
+            Route::new(
+                Source::Chain {
+                    chain: from,
+                    channel: from_ch,
+                },
+                Dest::Chain {
+                    chain: to,
+                    channel: to_ch,
+                },
+            )
+        };
+        for ch in 0..2 {
+            let _ = engine.add_route(link(vox, 0, main, ch));
+            let _ = engine.add_route(link(vox, 0, verb, ch));
+            let _ = engine.add_route(link(keys, ch, main, ch));
+            let _ = engine.add_route(link(verb, ch, main, ch));
+        }
+        let _ = engine.set_chain_output(main, Some(0));
+        let _ = engine.set_chain_mute(main, true);
+        let _ = engine.set_chain_gain_db(keys, -6.0);
+        let _ = engine.set_chain_gain_db(verb, -12.0);
+
+        let verse = engine.capture_snapshot("Verse");
+        let _ = engine.set_chain_gain_db(verb, -4.0);
+        let chorus = engine.capture_snapshot("Chorus");
+        let _ = engine.recall_snapshot(verse);
+        engine.add_cue("Song 1 · verse", Some(verse));
+        engine.add_cue("Song 1 · chorus", Some(chorus));
+        engine.add_cue("Song 2 · verse", Some(verse));
+        engine.clear_modified();
+
+        self.state.selected_chain = Some(vox);
+        self.info("Demo session — the Main bus starts muted");
+    }
+
+    // --- actions ------------------------------------------------------------
+
+    fn apply(&mut self, action: Action) {
+        match self.perform(action) {
+            Ok(Some(message)) => self.info(message),
+            Ok(None) => {}
+            Err(message) => self.error(message),
+        }
+    }
+
+    /// Carry out one action. `Ok(Some(text))` is a confirmation for the
+    /// status line, `Err(text)` a failure to show there.
+    fn perform(&mut self, action: Action) -> Result<Option<String>, String> {
+        fn done(result: Result<(), olh_core::EngineError>) -> Result<Option<String>, String> {
+            result.map(|()| None).map_err(|e| e.to_string())
+        }
+        match action {
+            Action::NewSession => {
+                self.editors.close_all(&mut self.engine);
+                self.state.param_windows.clear();
+                self.engine.new_session();
+                self.session_path = None;
+                self.state.selected_chain = None;
+                Ok(Some("New session".into()))
+            }
+            Action::OpenSession => {
+                if let Some(path) = Self::session_dialog().pick_file() {
+                    self.load_session(&path);
+                }
+                Ok(None)
+            }
+            Action::SaveSession => {
+                match self.session_path.clone() {
+                    Some(path) => self.save_session(&path),
+                    None => return self.save_as(),
+                }
+                Ok(None)
+            }
+            Action::SaveSessionAs => self.save_as(),
+
+            Action::AddChain { channels } => {
+                let name = format!("Chain {}", self.engine.chains().len() + 1);
+                let id = self.engine.add_chain(name, channels);
+                // Patched to the first outputs but deliberately to no
+                // input: an open microphone must be a conscious choice.
+                let _ = self.engine.set_chain_output(id, Some(0));
+                self.state.selected_chain = Some(id);
+                Ok(None)
+            }
+            Action::RemoveChain(id) => {
+                if self.state.selected_chain == Some(id) {
+                    self.state.selected_chain = None;
+                }
+                self.state.meters.remove(&id);
+                done(self.engine.remove_chain(id))
+            }
+            Action::RenameChain(id, name) => done(self.engine.rename_chain(id, name)),
+            Action::SetChainChannels(id, channels) => {
+                done(self.engine.set_chain_channels(id, channels))
+            }
+            Action::MoveChain(id, delta) => {
+                let index = self.engine.chains().iter().position(|c| c.id() == id);
+                match index {
+                    Some(index) => done(
+                        self.engine
+                            .move_chain(id, index.saturating_add_signed(delta)),
+                    ),
+                    None => Ok(None),
+                }
+            }
+            Action::SetGain(id, db) => done(self.engine.set_chain_gain_db(id, db)),
+            Action::SetMute(id, mute) => done(self.engine.set_chain_mute(id, mute)),
+            Action::SetChainSafe(id, safe) => done(self.engine.set_chain_snapshot_safe(id, safe)),
+            Action::SetChainInput(id, first) => done(self.engine.set_chain_input(id, first)),
+            Action::SetChainOutput(id, first) => done(self.engine.set_chain_output(id, first)),
+
+            Action::AddPlugin(chain, descriptor) => self
+                .engine
+                .add_plugin(chain, None, &descriptor)
+                .map(|_| Some(format!("Added {}", descriptor.name)))
+                .map_err(|e| format!("{}: {e}", descriptor.name)),
+            Action::RemovePlugin(slot) => {
+                self.editors.close(&mut self.engine, slot);
+                done(self.engine.remove_plugin(slot))
+            }
+            Action::MovePlugin(slot, chain, index) => {
+                done(self.engine.move_plugin(slot, chain, index))
+            }
+            Action::SetBypass(slot, bypass) => done(self.engine.set_bypass(slot, bypass)),
+            Action::SetSlotSafe(slot, safe) => done(self.engine.set_slot_snapshot_safe(slot, safe)),
+            Action::RestartPlugin(slot) => done(self.engine.restart_plugin(slot)),
+            Action::OpenEditor(slot) => {
+                self.open_editor(slot);
+                Ok(None)
+            }
+            Action::OpenParams(slot) => {
+                self.open_params(slot);
+                Ok(None)
+            }
+
+            Action::CaptureSnapshot(name) => {
+                let id = self.engine.capture_snapshot(name.clone());
+                self.state.selected_snapshot = Some(id);
+                Ok(Some(format!("Stored snapshot “{name}”")))
+            }
+            Action::UpdateSnapshot(id) => self
+                .engine
+                .update_snapshot(id)
+                .map(|()| Some("Snapshot updated".into()))
+                .map_err(|e| e.to_string()),
+            Action::RecallSnapshot(id) => {
+                let name = self
+                    .engine
+                    .snapshots()
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                self.engine
+                    .recall_snapshot(id)
+                    .map(|()| Some(format!("Recalled “{name}”")))
+                    .map_err(|e| e.to_string())
+            }
+            Action::RenameSnapshot(id, name) => done(self.engine.rename_snapshot(id, name)),
+            Action::DeleteSnapshot(id) => done(self.engine.delete_snapshot(id)),
+            Action::SetRecallMode(mode) => {
+                self.engine.set_recall_mode(mode);
+                Ok(None)
+            }
+
+            Action::AddCue(name, snapshot) => {
+                self.engine.add_cue(name, snapshot);
+                Ok(None)
+            }
+            Action::RemoveCue(id) => done(self.engine.remove_cue(id)),
+            Action::MoveCue(id, index) => done(self.engine.move_cue(id, index)),
+            Action::GoCue(index) => done(self.engine.go_cue(index)),
+            Action::NextCue => done(self.engine.next_cue()),
+            Action::PreviousCue => done(self.engine.previous_cue()),
+
+            Action::SetTempo(bpm) => {
+                self.engine.set_tempo(bpm);
+                Ok(None)
+            }
+            Action::TapTempo => {
+                self.engine.tap_tempo();
+                Ok(None)
+            }
+
+            Action::Learn(target) => {
+                self.engine.start_midi_learn(target);
+                Ok(None)
+            }
+            Action::CancelLearn => {
+                self.engine.cancel_midi_learn();
+                Ok(None)
+            }
+            Action::RemoveMapping(target) => {
+                self.engine.remove_mapping(target);
+                Ok(None)
+            }
+
+            Action::ToggleRoute(from, to) => {
+                if self.engine.has_route(from, to) {
+                    self.engine.remove_route(from, to);
+                    Ok(None)
+                } else {
+                    done(self.engine.add_route(Route::new(from, to)))
+                }
+            }
+            Action::ApplyAudioSettings(request) => {
+                self.settings.device = request.device.clone();
+                self.settings.sample_rate = request.sample_rate;
+                self.settings.buffer_size = request.buffer_size;
+                self.settings.save();
+                self.state.audio_draft = Default::default();
+                self.audio
+                    .start(&mut self.engine, request)
+                    .map(|()| Some("Audio restarted".into()))
+                    .map_err(|e| format!("Audio device: {e} — running without a device"))
+            }
+            Action::RefreshDevices => {
+                self.audio.refresh_devices();
+                Ok(None)
+            }
+            Action::RescanPlugins => {
+                // Loads new and changed VST3 bundles, which can take a while.
+                let (plugins, report) = olh_plugins::rescan(&mut |bundle| {
+                    log::info!("scanning {}", bundle.display());
+                });
+                self.plugins = plugins;
+                for (bundle, reason) in &report.failed {
+                    log::warn!("{}: {reason}", bundle.display());
+                }
+                let mut message = format!("{} plugins found", self.plugins.len());
+                if !report.failed.is_empty() {
+                    message.push_str(&format!(
+                        " · {} VST3 bundle(s) could not be loaded (see the log)",
+                        report.failed.len()
+                    ));
+                }
+                if !report.blocked.is_empty() {
+                    message.push_str(&format!(
+                        " · {} skipped after crashing an earlier scan",
+                        report.blocked.len()
+                    ));
+                }
+                Ok(Some(message))
+            }
+        }
+    }
+
+    fn save_as(&mut self) -> Result<Option<String>, String> {
+        let suggested = if self.engine.name().is_empty() {
+            "Untitled".to_string()
+        } else {
+            self.engine.name().to_string()
+        };
+        let picked = Self::session_dialog()
+            .set_file_name(format!("{suggested}.{SESSION_EXTENSION}"))
+            .save_file();
+        if let Some(mut path) = picked {
+            if path.extension().is_none() {
+                path.set_extension(SESSION_EXTENSION);
+            }
+            self.save_session(&path);
+        }
+        Ok(None)
+    }
+
+    fn slot_title(&self, slot: SlotId) -> Option<String> {
+        let chain = self.engine.chain(self.engine.chain_of(slot)?)?;
+        let plugin = self.engine.slot(slot)?;
+        Some(format!("{} — {}", plugin.descriptor().name, chain.name()))
+    }
+
+    /// Open the plugin's own editor, or the generic parameter window if it
+    /// has none (or this platform cannot host it).
+    fn open_editor(&mut self, slot: SlotId) {
+        let Some(title) = self.slot_title(slot) else {
+            return;
+        };
+        let has_editor = self
+            .engine
+            .slot_mut(slot)
+            .and_then(|s| s.instance_mut())
+            .is_some_and(|i| i.has_editor());
+        if has_editor && EditorWindows::supported() {
+            match self.editors.open(&mut self.engine, slot, &title) {
+                Ok(()) => return,
+                Err(err) => self.error(format!("{title}: {err}")),
+            }
+        }
+        self.open_params(slot);
+    }
+
+    fn open_params(&mut self, slot: SlotId) {
+        if self.state.param_windows.iter().any(|w| w.slot == slot) {
+            return;
+        }
+        let Some(title) = self.slot_title(slot) else {
+            return;
+        };
+        match self.engine.params(slot) {
+            Ok(params) => self.state.param_windows.push(ParamWindow {
+                slot,
+                title,
+                params,
+                filter: String::new(),
+                open: true,
+            }),
+            Err(err) => self.error(format!("{title}: {err}")),
+        }
+    }
+
+    // --- per-frame work -----------------------------------------------------
+
+    fn handle_engine_events(&mut self) {
+        for event in self.engine.idle() {
+            self.editors.handle_event(&mut self.engine, &event);
+            match event {
+                EngineEvent::Error(message) => self.error(message),
+                EngineEvent::MidiLearned { mapping } => {
+                    let target = windows::target_label(mapping.target, &self.engine);
+                    self.info(format!("{} now controls {target}", mapping.trigger.label()));
+                }
+                EngineEvent::ParamsChanged { slot } | EngineEvent::PluginRestarted { slot } => {
+                    // Parameter lists can change with a preset or a restart.
+                    if let Some(index) =
+                        self.state.param_windows.iter().position(|w| w.slot == slot)
+                    {
+                        if let Ok(params) = self.engine.params(slot) {
+                            self.state.param_windows[index].params = params;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Open the native editors of the first few Audio Units.
+    fn open_first_editors(&mut self) {
+        let slots: Vec<SlotId> = self
+            .engine
+            .chains()
+            .iter()
+            .flat_map(|c| c.slots())
+            .filter(|s| s.is_loaded() && s.descriptor().format == PluginFormat::AudioUnit)
+            .map(|s| s.id())
+            .take(3)
+            .collect();
+        for slot in slots {
+            self.open_editor(slot);
+        }
+    }
+
+    /// Things that only need doing about once a second.
+    fn slow_poll(&mut self) {
+        self.midi.refresh();
+        if let Some(reason) = self.audio.failure() {
+            // Reopen with the same request: if the device is really gone the
+            // engine carries on without one instead of going silent.
+            let request = self.audio.request().clone();
+            self.audio.refresh_devices();
+            match self.audio.start(&mut self.engine, request) {
+                Ok(()) => self.error(format!("{reason}; audio restarted")),
+                Err(err) => self.error(format!("{reason}; {err} — running without a device")),
+            }
+        }
+    }
+
+    fn build_views(&mut self, dt: f32) -> Vec<ChainView> {
+        let mut views = Vec::with_capacity(self.engine.chains().len());
+        for chain in self.engine.chains() {
+            let id = chain.id();
+            if let Some(meters) = self.engine.take_meters(id) {
+                self.state.meters.entry(id).or_default().update(&meters, dt);
+            }
+            views.push(ChainView {
+                id,
+                name: chain.name().to_string(),
+                channels: chain.channels(),
+                gain_db: chain.gain_db(),
+                mute: chain.mute(),
+                snapshot_safe: chain.snapshot_safe(),
+                input: self.engine.chain_input(id),
+                output: self.engine.chain_output(id),
+                latency: chain.latency(),
+                slots: chain
+                    .slots()
+                    .iter()
+                    .map(|slot| SlotView {
+                        id: slot.id(),
+                        name: slot.descriptor().name.clone(),
+                        vendor: slot.descriptor().vendor.clone(),
+                        format: slot.descriptor().format,
+                        bypass: slot.bypass(),
+                        snapshot_safe: slot.snapshot_safe(),
+                        loaded: slot.is_loaded(),
+                        active: slot.is_active(),
+                        restarting: slot.is_restarting(),
+                        error: slot.error().map(str::to_string),
+                        latency: slot.latency(),
+                        editor_open: self.editors.is_open(slot.id())
+                            || self.state.param_windows.iter().any(|w| w.slot == slot.id()),
+                    })
+                    .collect(),
+            });
+        }
+        views
+    }
+
+    fn shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let pressed = |key: Key| {
+            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key)))
+        };
+        if pressed(Key::S) {
+            actions.push(Action::SaveSession);
+        }
+        if pressed(Key::O) {
+            actions.push(Action::OpenSession);
+        }
+        if pressed(Key::N) {
+            actions.push(Action::NewSession);
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = if self.engine.name().is_empty() {
+            "Untitled"
+        } else {
+            self.engine.name()
+        };
+        let title = format!(
+            "{name}{} — OpenLiveHost",
+            if self.engine.is_modified() {
+                " •"
+            } else {
+                ""
+            }
+        );
+        if title != self.shown_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.shown_title = title;
+        }
+    }
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Some(message) = self.midi.try_recv() {
+            self.engine.handle_midi(&message.data);
+        }
+        self.handle_engine_events();
+        self.editors.update(&mut self.engine);
+        if self.last_slow_poll.elapsed() >= Duration::from_secs(1) {
+            self.last_slow_poll = Instant::now();
+            self.slow_poll();
+        }
+        self.update_title(ctx);
+        if self.open_editors_pending && self.started.elapsed() >= Duration::from_secs(2) {
+            self.open_editors_pending = false;
+            self.open_first_editors();
+        }
+        if self
+            .exit_after
+            .is_some_and(|seconds| self.started.elapsed().as_secs_f64() >= seconds)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Meters and plugin housekeeping need a steady tick even when the
+        // user is not touching anything.
+        ctx.request_repaint_after(Duration::from_millis(33));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.25);
+        self.last_frame = now;
+
+        let mut actions = Vec::new();
+        self.shortcuts(&ctx, &mut actions);
+        let chains = self.build_views(dt);
+        let hardware = self.hardware();
+
+        let learning = self
+            .engine
+            .midi_learn_target()
+            .map(|target| windows::target_label(target, &self.engine));
+        let midi_ports = self.midi.port_names();
+        let top = TopBarInfo {
+            session_name: self.engine.name(),
+            modified: self.engine.is_modified(),
+            stream: self.audio.info(),
+            stats: self.engine.stats(),
+            xruns: self.audio.xruns(),
+            tempo: self.engine.tempo(),
+            learning,
+            midi_ports: midi_ports.len(),
+        };
+
+        egui::Panel::top("top-bar").show(ui, |ui| {
+            ui::top_bar::top_bar(ui, &top, &mut self.state, &mut actions);
+        });
+        egui::Panel::bottom("status-bar").show(ui, |ui| {
+            ui::top_bar::status_bar(ui, &self.status.text, self.status.is_error);
+        });
+        egui::Panel::left("browser")
+            .resizable(true)
+            .default_size(230.0)
+            .min_size(180.0)
+            .show(ui, |ui| {
+                ui::browser::browser_panel(
+                    ui,
+                    &self.plugins,
+                    &chains,
+                    &mut self.state,
+                    &mut actions,
+                );
+            });
+        egui::Panel::right("snapshots")
+            .resizable(true)
+            .default_size(250.0)
+            .min_size(200.0)
+            .show(ui, |ui| {
+                ui::snapshots::snapshots_panel(
+                    ui,
+                    self.engine.snapshots(),
+                    self.engine.cues(),
+                    self.engine.current_cue(),
+                    self.engine.recall_mode(),
+                    &mut self.state,
+                    &mut actions,
+                );
+            });
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                ui::chains::chains_panel(ui, &chains, hardware, &mut self.state, &mut actions);
+            });
+
+        windows::param_windows(&ctx, &mut self.engine, &mut self.state, &mut actions);
+        windows::audio_settings_window(
+            &ctx,
+            self.audio.devices(),
+            self.audio.request(),
+            self.audio.info(),
+            &mut self.state,
+            &mut actions,
+        );
+        windows::routing_window(
+            &ctx,
+            &chains,
+            self.engine.routes(),
+            hardware,
+            &mut self.state,
+            &mut actions,
+        );
+        let mappings: Vec<_> = self
+            .engine
+            .mappings()
+            .iter()
+            .map(|m| (*m, windows::target_label(m.target, &self.engine)))
+            .collect();
+        windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+
+        for action in actions {
+            self.apply(action);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.editors.close_all(&mut self.engine);
+        self.audio.stop(&mut self.engine);
+        self.settings.save();
+    }
+}
