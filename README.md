@@ -58,7 +58,8 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   mid-session are picked up automatically.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
-  and buffer size give you. Each plugin shows the latency it adds, and each
+  and buffer size give you. That holds with two devices too: they are
+  combined into one for the callback. Each plugin shows the latency it adds, and each
   chain the total and how late it is after the inputs.
 - **Interface latency, reported** — the header shows the audio interface's
   round trip as its driver reports it. *Setup → Audio device* breaks it down
@@ -118,10 +119,12 @@ Notes for macOS:
   has approved. When started from a terminal, the prompt names your terminal
   app; approve it, or inputs will be silent. A proper `.app` bundle is on the
   roadmap.
-- **One device for input and output.** Pick your interface under
-  *Setup → Audio device*. To combine two devices (say, the built-in
-  microphone and speakers), create an Aggregate Device in *Audio MIDI Setup*
-  and select that.
+- **An input device and an output device.** Pick them under *Setup → Audio
+  device*: the same interface for both, two different devices (say, the
+  built-in microphone and speakers), or *None* for one of them. Two devices
+  are combined for as long as audio runs, clocked by the output, with the
+  input kept in step; no Aggregate Device to set up. One interface for both
+  is still best for a show.
 - New chains are patched to outputs 1–2 but to **no input**; opening a
   microphone is always a deliberate choice.
 
@@ -283,7 +286,6 @@ Roughly in order:
 - MIDI routed to instrument plugins (today MIDI only drives controls)
 - Spreading chains across CPU cores
 - A signed `.app` bundle
-- Separate input and output devices without a manual Aggregate Device
 - Per-route send levels in the interface
 - MIDI output and OSC control
 - Undo, session autosave and backups

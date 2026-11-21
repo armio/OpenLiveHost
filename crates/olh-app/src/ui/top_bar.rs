@@ -545,6 +545,8 @@ mod tests {
         StreamInfo {
             device_id: id.to_string(),
             device_name: name.to_string(),
+            input_device: None,
+            output_device: None,
             sample_rate: 48_000.0,
             buffer_size: 512,
             inputs: 2,

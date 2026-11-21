@@ -82,9 +82,9 @@ impl AudioManager {
             Ok(()) => Ok(()),
             Err(err) => {
                 let fallback = StreamRequest {
-                    device: Some(NULL_DEVICE_ID.to_string()),
                     sample_rate: request.sample_rate,
                     buffer_size: request.buffer_size,
+                    ..StreamRequest::device(NULL_DEVICE_ID)
                 };
                 if let Err(fallback_err) = self.try_start(engine, &fallback) {
                     log::error!("even the null driver failed: {fallback_err}");

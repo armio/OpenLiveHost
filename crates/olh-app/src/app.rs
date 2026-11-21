@@ -82,13 +82,11 @@ impl App {
 
         let settings = AppSettings::load();
         let request = if options.null_audio {
-            StreamRequest {
-                device: Some(NULL_DEVICE_ID.to_string()),
-                ..StreamRequest::default()
-            }
+            StreamRequest::device(NULL_DEVICE_ID)
         } else {
             StreamRequest {
-                device: settings.device.clone(),
+                input: settings.input_device.clone(),
+                output: settings.output_device.clone(),
                 sample_rate: settings.sample_rate,
                 buffer_size: settings.buffer_size,
             }
@@ -553,7 +551,8 @@ impl App {
                 }
             }
             Action::ApplyAudioSettings(request) => {
-                self.settings.device = request.device.clone();
+                self.settings.input_device = request.input.clone();
+                self.settings.output_device = request.output.clone();
                 self.settings.sample_rate = request.sample_rate;
                 self.settings.buffer_size = request.buffer_size;
                 self.settings.save();

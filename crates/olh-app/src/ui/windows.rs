@@ -197,6 +197,40 @@ pub fn buffer_label(size: u32, sample_rate: f64) -> String {
     )
 }
 
+/// The sample rates every one of `devices` can run at, in order.
+pub fn shared_rates(devices: &[&DeviceInfo]) -> Vec<f64> {
+    let Some((first, rest)) = devices.split_first() else {
+        return Vec::new();
+    };
+    first
+        .sample_rates
+        .iter()
+        .copied()
+        .filter(|rate| {
+            rest.iter()
+                .all(|d| d.sample_rates.iter().any(|r| (r - rate).abs() < 0.5))
+        })
+        .collect()
+}
+
+/// The buffer sizes every one of `devices` accepts, as a range.
+pub fn shared_buffer_range(devices: &[&DeviceInfo]) -> (u32, u32) {
+    if devices.is_empty() {
+        return (16, 4096);
+    }
+    let low = devices
+        .iter()
+        .map(|d| d.buffer_size_range.0)
+        .max()
+        .unwrap_or(16);
+    let high = devices
+        .iter()
+        .map(|d| d.buffer_size_range.1)
+        .min()
+        .unwrap_or(4096);
+    (low, high.max(low))
+}
+
 pub fn audio_settings_window(
     ctx: &egui::Context,
     devices: &[DeviceInfo],
@@ -218,19 +252,36 @@ pub fn audio_settings_window(
         .show(ctx, |ui| {
             ui.set_width(420.0);
             let draft = &mut state.audio_draft;
-            // The draft starts out as what is currently requested.
-            if draft.device.is_none() && draft.sample_rate.is_none() && draft.buffer_size.is_none()
-            {
-                draft.device = request
-                    .device
+            // The draft starts out as what is running: the device each way,
+            // or none.
+            if draft.input.is_none() && draft.output.is_none() {
+                let running = |device: Option<&olh_audio::DeviceRef>| {
+                    Some(device.map_or(NULL_DEVICE_ID.to_string(), |d| d.id.clone()))
+                };
+                draft.input = request
+                    .input
                     .clone()
-                    .or_else(|| stream.map(|s| s.device_id.clone()));
+                    .or_else(|| running(stream.and_then(|s| s.input_device.as_ref())));
+                draft.output = request
+                    .output
+                    .clone()
+                    .or_else(|| running(stream.and_then(|s| s.output_device.as_ref())));
                 draft.sample_rate = request.sample_rate.or(stream.map(|s| s.sample_rate));
                 draft.buffer_size = request.buffer_size.or(stream.map(|s| s.buffer_size));
             }
-            let selected = devices
-                .iter()
-                .find(|d| Some(&d.id) == draft.device.as_ref());
+            let find = |id: &Option<String>| {
+                devices
+                    .iter()
+                    .find(|d| Some(&d.id) == id.as_ref() && d.id != NULL_DEVICE_ID)
+            };
+            let (input_device, output_device) = (find(&draft.input), find(&draft.output));
+            let null_device = devices.iter().find(|d| d.id == NULL_DEVICE_ID);
+            let chosen: Vec<&DeviceInfo> = match (input_device, output_device) {
+                (None, None) => null_device.into_iter().collect(),
+                (a, b) => a.into_iter().chain(b).collect(),
+            };
+            let rates = shared_rates(&chosen);
+            let buffer_range = shared_buffer_range(&chosen);
 
             match stream {
                 Some(stream) if stream.device_id == NULL_DEVICE_ID => {
@@ -283,35 +334,85 @@ pub fn audio_settings_window(
                     .num_columns(2)
                     .spacing([16.0, 10.0])
                     .show(ui, |ui| {
-                        ui.label("Device");
-                        ComboBox::from_id_salt("device")
-                            .width(270.0)
-                            .selected_text(selected.map_or("Choose a device", |d| d.name.as_str()))
-                            .show_ui(ui, |ui| {
-                                for device in devices {
-                                    let label = format!(
-                                        "{}   ·   {} in / {} out",
-                                        device.name, device.inputs, device.outputs
-                                    );
+                        for (label, salt, inputs) in
+                            [("Input", "input", true), ("Output", "output", false)]
+                        {
+                            ui.label(label);
+                            let current = if inputs { &draft.input } else { &draft.output };
+                            let shown = match find(current) {
+                                Some(device) => device.name.clone(),
+                                None => "None".to_string(),
+                            };
+                            let mut picked: Option<String> = None;
+                            ComboBox::from_id_salt(salt)
+                                .width(270.0)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    let none = current.as_deref() == Some(NULL_DEVICE_ID)
+                                        || find(current).is_none();
                                     if ui
-                                        .selectable_label(
-                                            draft.device.as_ref() == Some(&device.id),
-                                            label,
-                                        )
+                                        .selectable_label(none, "None")
+                                        .on_hover_text(if inputs {
+                                            "No inputs: chains are fed by generators only"
+                                        } else {
+                                            "No outputs: nothing is heard"
+                                        })
                                         .clicked()
                                     {
-                                        draft.device = Some(device.id.clone());
-                                        // Keep the settings if the new device
-                                        // supports them, else take its own.
-                                        if !draft.sample_rate.is_some_and(|r| {
-                                            device.sample_rates.iter().any(|s| (s - r).abs() < 0.5)
-                                        }) {
-                                            draft.sample_rate = Some(device.sample_rate);
+                                        picked = Some(NULL_DEVICE_ID.to_string());
+                                    }
+                                    for device in devices.iter().filter(|d| {
+                                        d.id != NULL_DEVICE_ID
+                                            && if inputs { d.inputs > 0 } else { d.outputs > 0 }
+                                    }) {
+                                        let channels = if inputs {
+                                            device.inputs
+                                        } else {
+                                            device.outputs
+                                        };
+                                        let label = format!(
+                                            "{}   ·   {channels} {}",
+                                            device.name,
+                                            if inputs { "in" } else { "out" }
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                current.as_ref() == Some(&device.id),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            picked = Some(device.id.clone());
                                         }
                                     }
+                                });
+                            if let Some(id) = picked {
+                                if inputs {
+                                    draft.input = Some(id);
+                                } else {
+                                    draft.output = Some(id);
                                 }
-                            });
-                        ui.end_row();
+                                // Keep the rate if the devices now chosen can
+                                // all run at it, else take one they can.
+                                let chosen: Vec<&DeviceInfo> =
+                                    [find(&draft.input), find(&draft.output)]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect();
+                                let rates = shared_rates(&chosen);
+                                if !draft
+                                    .sample_rate
+                                    .is_some_and(|r| rates.iter().any(|s| (s - r).abs() < 0.5))
+                                {
+                                    let clock = find(&draft.output).or(find(&draft.input));
+                                    draft.sample_rate = clock
+                                        .map(|d| d.sample_rate)
+                                        .filter(|r| rates.iter().any(|s| (s - r).abs() < 0.5))
+                                        .or_else(|| rates.first().copied());
+                                }
+                            }
+                            ui.end_row();
+                        }
 
                         ui.label("Sample rate");
                         ComboBox::from_id_salt("sample-rate")
@@ -322,9 +423,7 @@ pub fn audio_settings_window(
                                     .map_or("Choose a rate".to_string(), |r| format!("{r:.0} Hz")),
                             )
                             .show_ui(ui, |ui| {
-                                for rate in
-                                    selected.map(|d| d.sample_rates.as_slice()).unwrap_or(&[])
-                                {
+                                for rate in &rates {
                                     if ui
                                         .selectable_label(
                                             draft
@@ -337,12 +436,15 @@ pub fn audio_settings_window(
                                         draft.sample_rate = Some(*rate);
                                     }
                                 }
+                                if rates.is_empty() {
+                                    ui.label(kit::hint("These two devices share no sample rate"));
+                                }
                             });
                         ui.end_row();
 
                         ui.label("Buffer size");
                         ui.vertical(|ui| {
-                            let range = selected.map_or((16, 4096), |d| d.buffer_size_range);
+                            let range = buffer_range;
                             let rate = draft.sample_rate.unwrap_or(48_000.0).max(1.0);
                             ComboBox::from_id_salt("buffer-size")
                                 .width(270.0)
@@ -375,29 +477,35 @@ pub fn audio_settings_window(
                     });
             });
 
-            if let Some(device) = selected {
-                let rate = draft.sample_rate.unwrap_or(device.sample_rate);
-                let buffer = draft.buffer_size.unwrap_or(device.buffer_size);
+            if input_device.is_some() || output_device.is_some() {
+                let rate = draft
+                    .sample_rate
+                    .or(output_device.or(input_device).map(|d| d.sample_rate))
+                    .unwrap_or(48_000.0);
+                let buffer = draft
+                    .buffer_size
+                    .or(output_device.or(input_device).map(|d| d.buffer_size))
+                    .unwrap_or(512);
                 // What is running is what the driver reported when it
                 // started; anything else is worked out from what it reports
-                // now, with the buffer chosen above.
+                // now, with the buffer chosen above. Each direction is its
+                // own device's.
+                let id_of = |d: Option<&olh_audio::DeviceRef>| {
+                    d.map_or(NULL_DEVICE_ID.to_string(), |d| d.id.clone())
+                };
                 let running = stream.filter(|s| {
-                    s.device_id == device.id
+                    Some(id_of(s.input_device.as_ref())) == draft.input
+                        && Some(id_of(s.output_device.as_ref())) == draft.output
                         && s.buffer_size == buffer
                         && (s.sample_rate - rate).abs() < 0.5
                 });
                 let (input, output) = match running {
                     Some(s) => (s.input_latency, s.output_latency),
                     None => (
-                        device.input_latency.with_buffer(if device.inputs > 0 {
-                            buffer
-                        } else {
-                            0
-                        }),
-                        device.output_latency.with_buffer(if device.outputs > 0 {
-                            buffer
-                        } else {
-                            0
+                        input_device
+                            .map_or_else(Default::default, |d| d.input_latency.with_buffer(buffer)),
+                        output_device.map_or_else(Default::default, |d| {
+                            d.output_latency.with_buffer(buffer)
                         }),
                     ),
                 };
@@ -430,11 +538,19 @@ pub fn audio_settings_window(
                 });
             }
 
+            let two_devices = matches!(
+                (input_device, output_device),
+                (Some(a), Some(b)) if a.id != b.id
+            );
             ui.add(
-                Label::new(kit::hint(
-                    "Input and output use the same device. To combine two devices, create \
-                     an Aggregate Device in Audio MIDI Setup and choose it here.",
-                ))
+                Label::new(kit::hint(if two_devices {
+                    "Two devices: they run together, clocked by the output, with the input \
+                     kept in step with it. Keeping in step can add a little latency the \
+                     figures above do not show; one interface for both is best for a show."
+                } else {
+                    "Input and output can be different devices: they are combined while \
+                     audio runs, clocked by the output."
+                }))
                 .wrap(),
             );
             ui.add_space(10.0);
@@ -442,13 +558,13 @@ pub fn audio_settings_window(
                 if Pill::new("Apply")
                     .kind(Kind::Signal)
                     .min_width(88.0)
-                    .enabled(draft.device.is_some())
                     .show(ui)
                     .on_hover_text("Restart audio with these settings. Sound stops for a moment.")
                     .clicked()
                 {
                     actions.push(Action::ApplyAudioSettings(StreamRequest {
-                        device: draft.device.clone(),
+                        input: draft.input.clone(),
+                        output: draft.output.clone(),
                         sample_rate: draft.sample_rate,
                         buffer_size: draft.buffer_size,
                     }));
@@ -910,6 +1026,40 @@ pub fn mappings_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(id: &str, rates: &[f64], buffers: (u32, u32)) -> DeviceInfo {
+        DeviceInfo {
+            id: id.into(),
+            name: id.into(),
+            inputs: 2,
+            outputs: 2,
+            sample_rates: rates.to_vec(),
+            buffer_size_range: buffers,
+            sample_rate: rates[0],
+            buffer_size: buffers.0,
+            is_default_input: false,
+            is_default_output: false,
+            input_latency: Default::default(),
+            output_latency: Default::default(),
+        }
+    }
+
+    #[test]
+    fn two_devices_are_offered_what_both_can_do() {
+        let mic = device("mic", &[44_100.0, 48_000.0], (16, 512));
+        let speakers = device("speakers", &[48_000.0, 96_000.0], (64, 4096));
+        assert_eq!(shared_rates(&[&mic, &speakers]), [48_000.0]);
+        assert_eq!(shared_buffer_range(&[&mic, &speakers]), (64, 512));
+        // One device offers all it has.
+        assert_eq!(shared_rates(&[&speakers]), [48_000.0, 96_000.0]);
+        assert_eq!(shared_buffer_range(&[&mic]), (16, 512));
+        // Nothing in common is nothing, not a crash.
+        let odd = device("odd", &[22_050.0], (8192, 8192));
+        assert!(shared_rates(&[&mic, &odd]).is_empty());
+        let (low, high) = shared_buffer_range(&[&mic, &odd]);
+        assert!(low <= high);
+        assert!(shared_rates(&[]).is_empty());
+    }
 
     #[test]
     fn buffer_sizes_come_with_the_time_they_last() {

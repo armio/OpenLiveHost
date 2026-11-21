@@ -242,7 +242,18 @@ values in between.
 
 The CoreAudio backend registers a single HAL IOProc on the device. Input and
 output buffers of one I/O cycle arrive in the same call, are de-interleaved
-straight into the engine's buffers and written straight back. The null
+straight into the engine's buffers and written straight back.
+
+A stream has a device for its inputs and one for its outputs (or none for
+either). When they are two devices, the backend creates a private aggregate
+device of the two for as long as the stream runs: the input device first,
+the output device as its clock, drift correction on the input. The IOProc
+runs on the aggregate, which lists both devices' channels each way; a
+`ChannelMap` says which of them are the engine's, so the input device's
+inputs reach the engine and only the output device's outputs are written.
+The aggregate is destroyed after the IOProc when the stream is dropped, and
+its sub-devices are watched as well, so unplugging either ends the stream.
+Each direction's latency is reported from its own device. The null
 driver runs the same engine on a timer thread so that everything works on a
 machine without an interface.
 

@@ -198,7 +198,10 @@ pub struct ParamWindow {
 /// Pending edits in the audio settings window.
 #[derive(Default)]
 pub struct AudioSettingsDraft {
-    pub device: Option<String>,
+    /// The device chosen for the inputs and for the outputs: an id, or the
+    /// null id for none. `None` until the dialog has read the current setup.
+    pub input: Option<String>,
+    pub output: Option<String>,
     pub sample_rate: Option<f64>,
     pub buffer_size: Option<u32>,
 }
