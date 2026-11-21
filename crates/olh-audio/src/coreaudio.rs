@@ -42,6 +42,8 @@ use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioTimeStamp, Audio
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use olh_core::RtProcessor;
 
+use crate::cores::{self, Workgroup};
+
 use crate::{
     AudioError, AudioStream, DeviceInfo, DeviceRef, Latency, StreamInfo, StreamRequest,
     NULL_DEVICE_ID,
@@ -462,6 +464,9 @@ pub struct Prepared {
     channels: ChannelMap,
     /// The devices whose loss ends the stream.
     watched: Vec<(AudioObjectID, String)>,
+    /// The threads working towards the device's deadlines, for the helpers
+    /// to join.
+    workgroup: Option<Arc<Workgroup>>,
 }
 
 /// Where the engine's channels are among the device's: an aggregate has
@@ -664,6 +669,15 @@ pub fn prepare(request: &StreamRequest) -> Result<(StreamInfo, Prepared), AudioE
                 Some(d) => latency(d, kAudioObjectPropertyScopeOutput, buffer_size),
                 None => Latency::default(),
             },
+            threads: 1,
+        };
+        let workgroup = io_workgroup(device);
+        let info = StreamInfo {
+            threads: cores::threads_for(
+                request.threads,
+                workgroup.as_ref().and_then(|w| w.max_parallel_threads()),
+            ),
+            ..info
         };
         let mut watched = vec![(device, info.device_name.clone())];
         for (d, r) in [(input, &input_ref), (output, &output_ref)] {
@@ -680,8 +694,25 @@ pub fn prepare(request: &StreamRequest) -> Result<(StreamInfo, Prepared), AudioE
                 aggregate,
                 channels,
                 watched,
+                workgroup: workgroup.map(Arc::new),
             },
         ))
+    }
+}
+
+/// The workgroup of the device's I/O thread: the threads working towards
+/// its deadlines (macOS 11 and later).
+fn io_workgroup(device: AudioObjectID) -> Option<Workgroup> {
+    const IO_THREAD_OS_WORKGROUP: AudioObjectPropertySelector = u32::from_be_bytes(*b"oswg");
+    // SAFETY: the property is a retained os_workgroup_t, which `Workgroup`
+    // takes over; a null pointer is a valid zeroed value.
+    unsafe {
+        let raw: *mut c_void = get(
+            device,
+            IO_THREAD_OS_WORKGROUP,
+            kAudioObjectPropertyScopeGlobal,
+        )?;
+        Workgroup::from_retained(raw)
     }
 }
 
@@ -800,14 +831,23 @@ impl Prepared {
     pub fn start(
         self,
         info: StreamInfo,
-        processor: RtProcessor,
+        mut processor: RtProcessor,
     ) -> Result<CoreAudioStream, AudioError> {
         let Prepared {
             device,
             aggregate,
             channels,
             watched,
+            workgroup,
         } = self;
+        // Helpers work like the device's own I/O thread: real time with its
+        // cycle, in its workgroup.
+        let period = Duration::from_secs_f64(info.buffer_size as f64 / info.sample_rate);
+        processor.set_core_probe(cores::core_probe());
+        processor.start_helpers(
+            info.threads.saturating_sub(1),
+            Some(cores::helper_setup(workgroup, period)),
+        );
         let xruns = Arc::new(AtomicU64::new(0));
         let state = Box::into_raw(Box::new(CallbackState {
             processor,

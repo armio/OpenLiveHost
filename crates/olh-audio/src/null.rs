@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use olh_core::RtProcessor;
 
-use crate::{AudioStream, DeviceInfo, Latency, StreamInfo, StreamRequest, NULL_DEVICE_ID};
+use crate::{cores, AudioStream, DeviceInfo, Latency, StreamInfo, StreamRequest, NULL_DEVICE_ID};
 
 const NAME: &str = "No audio device";
 const CHANNELS: usize = 2;
@@ -64,12 +64,15 @@ pub fn prepare(request: &StreamRequest) -> (StreamInfo, Prepared) {
         outputs: CHANNELS,
         input_latency: buffer_only(buffer_size),
         output_latency: buffer_only(buffer_size),
+        threads: cores::threads_for(request.threads, None),
     };
     (info, Prepared)
 }
 
 impl Prepared {
-    pub fn start(self, info: StreamInfo, processor: RtProcessor) -> NullStream {
+    pub fn start(self, info: StreamInfo, mut processor: RtProcessor) -> NullStream {
+        processor.set_core_probe(cores::core_probe());
+        processor.start_helpers(info.threads.saturating_sub(1), None);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let frames = info.buffer_size as usize;

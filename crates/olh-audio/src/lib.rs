@@ -32,6 +32,7 @@ use olh_core::{AudioConfig, RtProcessor};
 
 #[cfg(target_os = "macos")]
 mod coreaudio;
+pub mod cores;
 pub mod midi;
 mod null;
 
@@ -121,6 +122,10 @@ pub struct StreamRequest {
     pub sample_rate: Option<f64>,
     /// `None` keeps the device's current buffer size.
     pub buffer_size: Option<u32>,
+    /// Threads to process audio on, the device's own included: chains that
+    /// do not feed each other run on separate cores. `None` for automatic
+    /// (see [`cores::automatic_threads`]).
+    pub threads: Option<usize>,
 }
 
 impl StreamRequest {
@@ -175,6 +180,8 @@ pub struct StreamInfo {
     /// Zero frames in a direction the stream does not use.
     pub input_latency: Latency,
     pub output_latency: Latency,
+    /// Threads processing audio: the device's own and its helpers.
+    pub threads: usize,
 }
 
 impl StreamInfo {
@@ -337,6 +344,7 @@ mod tests {
                 buffer: 128,
                 ..Latency::default()
             },
+            threads: 1,
         };
         assert_eq!(info.round_trip(), 368);
         assert!((info.round_trip_ms() - 368.0 / 48.0).abs() < 1e-9);

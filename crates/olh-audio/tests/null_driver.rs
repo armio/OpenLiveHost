@@ -109,3 +109,45 @@ fn odd_requests_are_clamped() {
     assert_eq!(prepared.info().sample_rate, 48_000.0);
     assert!(prepared.info().buffer_size >= 32);
 }
+
+#[test]
+fn chains_are_spread_over_the_threads_asked_for() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let mut chains = Vec::new();
+    for name in ["Tone A", "Tone B", "Tone C"] {
+        let chain = engine.add_chain(name, 2);
+        engine.set_chain_output(chain, Some(0)).unwrap();
+        let slot = engine
+            .add_plugin(chain, None, &builtin::descriptor("tone").unwrap())
+            .unwrap();
+        engine.set_param(slot, tone::ENABLED, 1.0).unwrap();
+        chains.push(chain);
+    }
+    let prepared = prepare(&StreamRequest {
+        buffer_size: Some(64),
+        threads: Some(3),
+        ..StreamRequest::device(NULL_DEVICE_ID)
+    })
+    .unwrap();
+    assert_eq!(prepared.info().threads, 3);
+    let processor = engine.start(prepared.info().engine_config()).unwrap();
+    let stream = prepared.start(processor).unwrap();
+    assert_eq!(engine.stats().threads, 3);
+
+    // Every chain is processed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut peaks = [0.0_f32; 3];
+    while peaks.iter().any(|p| *p < 0.05) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        engine.idle();
+        for (peak, chain) in peaks.iter_mut().zip(&chains) {
+            *peak = peak.max(engine.take_meters(*chain).unwrap().output[0]);
+        }
+    }
+    assert!(peaks.iter().all(|p| *p >= 0.05), "{peaks:?}");
+
+    // Automatic is at least one thread.
+    assert!(olh_audio::cores::automatic_threads() >= 1);
+    drop(stream);
+    engine.stop().unwrap();
+}

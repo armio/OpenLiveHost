@@ -146,12 +146,16 @@ fn the_default_device_runs_the_engine() {
             output: info.output_device.as_ref().map(|d| d.id.clone()),
             sample_rate: Some(info.sample_rate),
             buffer_size: Some(256),
+            threads: Some(2),
         })
         .expect("reopen");
+        assert_eq!(again.info().threads, 2);
         println!("reopened with buffer {}", again.info().buffer_size);
         let processor = engine.start(again.info().engine_config()).unwrap();
         let stream = again.start(processor).expect("restart");
         std::thread::sleep(Duration::from_millis(100));
+        // The device's thread and one helper, which joined its workgroup.
+        assert_eq!(engine.stats().threads, 2);
         drop(stream);
         engine.stop().unwrap();
     }
