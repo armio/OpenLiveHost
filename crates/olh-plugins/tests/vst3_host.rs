@@ -11,7 +11,7 @@ use olh_core::plugin::{
     PluginLoader, PluginProcessor, ProcessContext, Transport,
 };
 use olh_core::session::Session;
-use olh_core::{AudioBuffer, AudioConfig, Engine};
+use olh_core::{AudioBuffer, AudioConfig, Engine, SidechainPatch, SidechainSource};
 use olh_plugins::{vst3, HostLoader};
 use olh_test_vst3::{
     LATENCY_SAMPLES, PARAM_GAIN, PARAM_LEVEL, PARAM_MUTE, PLUGIN_NAME, PROCESSOR_ID,
@@ -220,6 +220,7 @@ fn config(channels: usize) -> ActivateConfig {
         sample_rate: 48_000.0,
         max_block: BLOCK,
         channels,
+        sidechain_channels: 0,
     }
 }
 
@@ -239,6 +240,7 @@ fn block(
     let transport = Transport::default();
     processor.process(&mut ProcessContext {
         audio: &mut audio,
+        sidechain: None,
         events_in: events,
         events_out: &mut out_events,
         transport: &transport,
@@ -445,11 +447,156 @@ fn chain_widths_are_negotiated_or_adapted() {
             sample_rate: 96_000.0,
             max_block: 512,
             channels: 2,
+            sidechain_channels: 0,
         })
         .unwrap();
     let out = block(processor.as_mut(), 2, 0.5, &[]);
     assert!(close(out[0], 0.25) && close(out[1], 0.25), "{out:?}");
     instance.deactivate(processor);
+}
+
+/// Run one block of `level` on every channel with `key` on every channel of
+/// a sidechain `key_channels` wide, and return the first output sample.
+fn keyed_block(processor: &mut dyn PluginProcessor, level: f32, key: Option<(usize, f32)>) -> f32 {
+    let mut audio = AudioBuffer::new(2, BLOCK);
+    for ch in 0..2 {
+        audio.channel_mut(ch).fill(level);
+    }
+    let key = key.map(|(channels, value)| {
+        let mut buffer = AudioBuffer::new(channels, BLOCK);
+        for ch in 0..channels {
+            buffer.channel_mut(ch).fill(value);
+        }
+        buffer
+    });
+    let mut out_events = EventQueue::with_capacity(16);
+    let transport = Transport::default();
+    processor.process(&mut ProcessContext {
+        audio: &mut audio,
+        sidechain: key.as_ref(),
+        events_in: &[],
+        events_out: &mut out_events,
+        transport: &transport,
+    });
+    audio.channel(0)[0]
+}
+
+#[test]
+fn a_sidechain_reaches_the_plugin_only_while_it_is_switched_on() {
+    let fixture = Fixture::new("sidechain");
+    let mut instance = fixture.instantiate();
+    // The plugin's sidechain is mono.
+    assert_eq!(instance.sidechain_channels(2), 1);
+
+    // Off: the bus stays switched off, and a key the host has anyway is not
+    // handed over.
+    let mut processor = instance.activate(&config(2)).unwrap();
+    assert!(close(keyed_block(processor.as_mut(), 0.5, None), 0.5));
+    assert!(close(
+        keyed_block(processor.as_mut(), 0.5, Some((1, 0.25))),
+        0.5
+    ));
+    instance.deactivate(processor);
+
+    // On, mono: the test plugin adds its key to its output.
+    let keyed = ActivateConfig {
+        sidechain_channels: 1,
+        ..config(2)
+    };
+    let mut processor = instance.activate(&keyed).unwrap();
+    assert!(close(
+        keyed_block(processor.as_mut(), 0.5, Some((1, 0.25))),
+        0.75
+    ));
+    // On, but nothing arrived this block: silence, not stale samples.
+    assert!(close(keyed_block(processor.as_mut(), 0.5, None), 0.5));
+    instance.deactivate(processor);
+
+    // On, stereo: the plugin takes a stereo sidechain when asked.
+    let keyed = ActivateConfig {
+        sidechain_channels: 2,
+        ..config(2)
+    };
+    let mut processor = instance.activate(&keyed).unwrap();
+    assert!(close(
+        keyed_block(processor.as_mut(), 0.5, Some((2, 0.125))),
+        0.625
+    ));
+    instance.deactivate(processor);
+
+    // And off again.
+    let mut processor = instance.activate(&config(2)).unwrap();
+    assert!(close(
+        keyed_block(processor.as_mut(), 0.5, Some((1, 0.25))),
+        0.5
+    ));
+    instance.deactivate(processor);
+}
+
+#[test]
+fn the_engine_feeds_a_vst3_sidechain_from_another_chain() {
+    let fixture = Fixture::new("engine-sidechain");
+    let descriptor = fixture.descriptor();
+
+    let mut engine = Engine::new(Box::new(HostLoader::new()));
+    let key = engine.add_chain("Key", 1);
+    engine.set_chain_input(key, Some(1)).unwrap();
+    let program = engine.add_chain("Program", 1);
+    engine.set_chain_input(program, Some(0)).unwrap();
+    engine.set_chain_output(program, Some(0)).unwrap();
+    let slot = engine.add_plugin(program, None, &descriptor).unwrap();
+    assert_eq!(engine.slot(slot).unwrap().sidechain_inputs(), 1);
+
+    let mut rt = engine
+        .start(AudioConfig {
+            sample_rate: 48_000.0,
+            max_block: BLOCK,
+            inputs: 2,
+            outputs: 1,
+        })
+        .unwrap();
+    let run = |rt: &mut olh_core::RtProcessor| -> f32 {
+        let program = vec![0.5_f32; BLOCK * 4];
+        let key = vec![0.25_f32; BLOCK * 4];
+        let mut out = vec![0.0_f32; BLOCK * 4];
+        rt.process_planar(&[&program, &key], &mut [&mut out]);
+        *out.last().unwrap()
+    };
+
+    // Switching a sidechain bus on or off restarts the plugin: the audio
+    // thread lets go of it, the engine re-activates it, and the audio thread
+    // picks up the new graph.
+    let settle = |engine: &mut Engine, rt: &mut olh_core::RtProcessor| {
+        for _ in 0..3 {
+            run(rt);
+            engine.idle();
+        }
+    };
+
+    assert!(close(run(&mut rt), 0.5));
+    engine
+        .set_sidechain(slot, Some(SidechainSource::Chain(key)))
+        .unwrap();
+    assert_eq!(
+        engine.sidechain(slot),
+        SidechainPatch::From(SidechainSource::Chain(key))
+    );
+    settle(&mut engine, &mut rt);
+    assert!(close(run(&mut rt), 0.75));
+
+    // Straight from a hardware input: the bus stays on, nothing restarts.
+    engine
+        .set_sidechain(slot, Some(SidechainSource::Hardware(1)))
+        .unwrap();
+    assert!(close(run(&mut rt), 0.75));
+
+    engine.set_sidechain(slot, None).unwrap();
+    assert_eq!(engine.sidechain(slot), SidechainPatch::None);
+    settle(&mut engine, &mut rt);
+    assert!(close(run(&mut rt), 0.5));
+
+    drop(rt);
+    engine.stop().unwrap();
 }
 
 #[test]

@@ -25,8 +25,8 @@ pub mod util;
 
 pub use buffer::AudioBuffer;
 pub use engine::{
-    Chain, ChainMeters, Engine, EngineError, EngineEvent, EngineStats, HardwarePatch, Slot,
-    MAX_CHAIN_CHANNELS,
+    Chain, ChainMeters, Engine, EngineError, EngineEvent, EngineStats, HardwarePatch, PluginMeters,
+    SidechainPatch, SidechainSource, Slot, MAX_CHAIN_CHANNELS,
 };
 pub use graph::{AudioConfig, RtProcessor};
 pub use load::{LoadHistory, LoadMarker, LoadPoint, LoadSummary, MarkerKind};

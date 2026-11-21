@@ -2,12 +2,14 @@
 //! and MIDI control assignments.
 
 use eframe::egui::{
-    self, Button, ComboBox, Grid, Id, Label, RichText, ScrollArea, Slider, TextEdit, Ui, Window,
+    self, Align, ComboBox, Grid, Id, Label, Layout, RichText, Role, ScrollArea, Sense, Slider,
+    Stroke, StrokeKind, Ui, WidgetInfo, Window,
 };
-use olh_audio::{DeviceInfo, StreamInfo, StreamRequest};
+use olh_audio::{DeviceInfo, StreamInfo, StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::{Dest, Source};
 use olh_core::{ControlTarget, Engine, MidiMapping, Route, SlotId};
 
+use super::kit::{self, Kind, Led, Pill, Tone};
 use super::{theme, Action, ChainView, HardwareView, UiState};
 
 /// Generic parameter editors. These talk to the engine directly: every
@@ -24,27 +26,24 @@ pub fn param_windows(
     for (index, window) in state.param_windows.iter_mut().enumerate() {
         let slot = window.slot;
         // Cascade new windows so they neither stack exactly nor cover the
-        // top bar.
+        // header.
         let offset = (index % 8) as f32 * 26.0;
         Window::new(&window.title)
             .id(Id::unique(("params", slot)))
             .open(&mut window.open)
-            .default_pos([270.0 + offset, 90.0 + offset])
-            .default_size([430.0, 420.0])
+            .collapsible(false)
+            .default_pos([280.0 + offset, 110.0 + offset])
+            .default_size([580.0, 480.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut window.filter)
-                            .hint_text("Filter parameters…")
-                            .desired_width(220.0),
-                    );
-                    ui.label(
-                        RichText::new(format!("{} parameters", window.params.len()))
-                            .small()
-                            .color(theme::TEXT_DIM),
-                    );
+                    ui.allocate_ui(egui::vec2(240.0, theme::CONTROL_HEIGHT), |ui| {
+                        kit::search_field(ui, &mut window.filter, "Filter parameters");
+                    });
+                    ui.label(kit::hint(match window.params.len() {
+                        1 => "1 parameter".to_string(),
+                        n => format!("{n} parameters"),
+                    }));
                 });
-                ui.separator();
                 let needle = window.filter.trim().to_lowercase();
                 let visible: Vec<_> = window
                     .params
@@ -53,9 +52,17 @@ pub fn param_windows(
                     .filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle))
                     .collect();
                 if visible.is_empty() {
-                    ui.label(RichText::new("No parameters.").color(theme::TEXT_DIM));
+                    if needle.is_empty() {
+                        kit::empty_state(
+                            ui,
+                            "No parameters",
+                            "This plugin does not publish any parameters to the host.",
+                        );
+                    } else {
+                        kit::empty_state(ui, "No parameters match", "Try fewer letters.");
+                    }
                 }
-                let row_height = 24.0;
+                let row_height = theme::ROW_HEIGHT;
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show_rows(ui, row_height, visible.len(), |ui, range| {
@@ -84,10 +91,10 @@ fn param_row(
     ui.horizontal(|ui| {
         let name = ui
             .allocate_ui_with_layout(
-                egui::vec2(150.0, 20.0),
-                egui::Layout::left_to_right(egui::Align::Center),
+                egui::vec2(160.0, theme::ROW_HEIGHT),
+                Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.set_min_width(150.0);
+                    ui.set_min_width(160.0);
                     ui.add(Label::new(&param.name).truncate().selectable(false))
                 },
             )
@@ -99,7 +106,7 @@ fn param_row(
         ui.add_enabled_ui(!param.read_only, |ui| {
             if param.steps == 1 {
                 let mut on = value >= 0.5;
-                if ui.checkbox(&mut on, "").changed() {
+                if kit::check(ui, &mut on, "").changed() {
                     value = if on { 1.0 } else { 0.0 };
                     changed = true;
                 }
@@ -108,7 +115,18 @@ fn param_row(
                 if param.steps > 1 {
                     slider = slider.step_by(1.0 / param.steps as f64);
                 }
-                ui.spacing_mut().slider_width = 150.0;
+                ui.spacing_mut().slider_width = 180.0;
+                // A round, solid thumb a finger can find, on a thin rail.
+                ui.spacing_mut().interact_size.y = 34.0;
+                let visuals = ui.visuals_mut();
+                visuals.handle_shape = egui::style::HandleShape::Circle;
+                visuals.widgets.inactive.bg_fill = theme::INK_SOFT;
+                visuals.widgets.hovered.bg_fill = theme::INK;
+                visuals.widgets.active.bg_fill = theme::INK;
+                visuals.widgets.inactive.fg_stroke = Stroke::NONE;
+                visuals.widgets.hovered.fg_stroke = Stroke::NONE;
+                visuals.widgets.active.fg_stroke = Stroke::NONE;
+                visuals.selection.bg_fill = theme::RING_LOUD;
                 let response = ui.add(slider);
                 changed = response.changed();
                 if response.double_clicked() {
@@ -129,10 +147,18 @@ fn param_row(
         } else {
             format!(" {}", param.unit)
         };
-        ui.label(RichText::new(format!("{text}{unit}")).monospace());
-        if engine.mapping_for(target).is_some() {
-            ui.label(RichText::new("MIDI").small().color(theme::ACCENT));
+        ui.label(kit::figure(format!("{text}{unit}")));
+        if let Some(trigger) = engine.mapping_for(target) {
+            ui.label(kit::caption("MIDI").color(theme::INK_SOFT))
+                .on_hover_text(format!("Controlled by {}", trigger.label()));
         }
+        // What a right-click offers, where a finger can reach it.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let more = kit::icon_button(ui, kit::Icon::More, "Parameter actions");
+            kit::menu(&more, |ui| {
+                param_menu(ui, engine, slot, param, target, actions)
+            });
+        });
     });
 }
 
@@ -163,6 +189,14 @@ fn param_menu(
     }
 }
 
+/// `512 samples · 10.7 ms`: a buffer size with the time it lasts.
+pub fn buffer_label(size: u32, sample_rate: f64) -> String {
+    format!(
+        "{size} samples · {:.1} ms",
+        f64::from(size) / sample_rate.max(1.0) * 1000.0
+    )
+}
+
 pub fn audio_settings_window(
     ctx: &egui::Context,
     devices: &[DeviceInfo],
@@ -177,10 +211,12 @@ pub fn audio_settings_window(
     let mut open = true;
     Window::new("Audio device")
         .open(&mut open)
+        .collapsible(false)
         .resizable(false)
-        .default_pos([300.0, 90.0])
-        .default_width(380.0)
+        .default_pos([300.0, 100.0])
+        .default_width(420.0)
         .show(ctx, |ui| {
+            ui.set_width(420.0);
             let draft = &mut state.audio_draft;
             // The draft starts out as what is currently requested.
             if draft.device.is_none() && draft.sample_rate.is_none() && draft.buffer_size.is_none()
@@ -196,122 +232,164 @@ pub fn audio_settings_window(
                 .iter()
                 .find(|d| Some(&d.id) == draft.device.as_ref());
 
-            Grid::new("audio-settings")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Device");
-                    ComboBox::from_id_salt("device")
-                        .width(250.0)
-                        .selected_text(selected.map_or("—", |d| d.name.as_str()))
-                        .show_ui(ui, |ui| {
-                            for device in devices {
-                                let label = format!(
-                                    "{}   ({} in / {} out)",
-                                    device.name, device.inputs, device.outputs
-                                );
-                                if ui
-                                    .selectable_label(
-                                        draft.device.as_ref() == Some(&device.id),
-                                        label,
-                                    )
-                                    .clicked()
-                                {
-                                    draft.device = Some(device.id.clone());
-                                    // Keep the settings if the new device
-                                    // supports them, else take its own.
-                                    if !draft.sample_rate.is_some_and(|r| {
-                                        device.sample_rates.iter().any(|s| (s - r).abs() < 0.5)
-                                    }) {
-                                        draft.sample_rate = Some(device.sample_rate);
+            match stream {
+                Some(stream) if stream.device_id == NULL_DEVICE_ID => {
+                    kit::notice(ui, Tone::Caution, |ui| {
+                        kit::text_row(ui, |ui| {
+                            kit::led(ui, Led::Caution);
+                            ui.label(kit::strong("No audio device is open"));
+                        });
+                        ui.label(
+                            RichText::new(
+                                "The session runs, but nothing is heard. Choose a device \
+                                 below and press Apply.",
+                            )
+                            .color(theme::INK_SOFT),
+                        );
+                    });
+                }
+                Some(stream) => {
+                    kit::notice(ui, Tone::Neutral, |ui| {
+                        kit::text_row(ui, |ui| {
+                            kit::led(ui, Led::On);
+                            ui.label(kit::strong(&stream.device_name));
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{} Hz · {} · {} in / {} out · round trip {:.1} ms",
+                                stream.sample_rate,
+                                buffer_label(stream.buffer_size, stream.sample_rate),
+                                stream.inputs,
+                                stream.outputs,
+                                stream.round_trip_ms()
+                            ))
+                            .color(theme::INK_SOFT),
+                        );
+                    });
+                }
+                None => {
+                    kit::notice(ui, Tone::Alert, |ui| {
+                        kit::text_row(ui, |ui| {
+                            kit::led(ui, Led::Alert);
+                            ui.label(kit::strong("Audio is stopped"));
+                        });
+                    });
+                }
+            }
+            ui.add_space(8.0);
+
+            kit::section(ui, "Settings", |ui| {
+                Grid::new("audio-settings")
+                    .num_columns(2)
+                    .spacing([16.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.label("Device");
+                        ComboBox::from_id_salt("device")
+                            .width(270.0)
+                            .selected_text(selected.map_or("Choose a device", |d| d.name.as_str()))
+                            .show_ui(ui, |ui| {
+                                for device in devices {
+                                    let label = format!(
+                                        "{}   ·   {} in / {} out",
+                                        device.name, device.inputs, device.outputs
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            draft.device.as_ref() == Some(&device.id),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        draft.device = Some(device.id.clone());
+                                        // Keep the settings if the new device
+                                        // supports them, else take its own.
+                                        if !draft.sample_rate.is_some_and(|r| {
+                                            device.sample_rates.iter().any(|s| (s - r).abs() < 0.5)
+                                        }) {
+                                            draft.sample_rate = Some(device.sample_rate);
+                                        }
                                     }
                                 }
-                            }
-                        });
-                    ui.end_row();
+                            });
+                        ui.end_row();
 
-                    ui.label("Sample rate");
-                    ComboBox::from_id_salt("sample-rate")
-                        .width(250.0)
-                        .selected_text(
-                            draft
-                                .sample_rate
-                                .map_or("—".to_string(), |r| format!("{r:.0} Hz")),
-                        )
-                        .show_ui(ui, |ui| {
-                            for rate in selected.map(|d| d.sample_rates.as_slice()).unwrap_or(&[]) {
-                                if ui
-                                    .selectable_label(
-                                        draft.sample_rate.is_some_and(|r| (r - rate).abs() < 0.5),
-                                        format!("{rate:.0} Hz"),
-                                    )
-                                    .clicked()
+                        ui.label("Sample rate");
+                        ComboBox::from_id_salt("sample-rate")
+                            .width(270.0)
+                            .selected_text(
+                                draft
+                                    .sample_rate
+                                    .map_or("Choose a rate".to_string(), |r| format!("{r:.0} Hz")),
+                            )
+                            .show_ui(ui, |ui| {
+                                for rate in
+                                    selected.map(|d| d.sample_rates.as_slice()).unwrap_or(&[])
                                 {
-                                    draft.sample_rate = Some(*rate);
+                                    if ui
+                                        .selectable_label(
+                                            draft
+                                                .sample_rate
+                                                .is_some_and(|r| (r - rate).abs() < 0.5),
+                                            format!("{rate:.0} Hz"),
+                                        )
+                                        .clicked()
+                                    {
+                                        draft.sample_rate = Some(*rate);
+                                    }
                                 }
-                            }
-                        });
-                    ui.end_row();
+                            });
+                        ui.end_row();
 
-                    ui.label("Buffer size");
-                    let range = selected.map_or((16, 4096), |d| d.buffer_size_range);
-                    let rate = draft.sample_rate.unwrap_or(48_000.0).max(1.0);
-                    ComboBox::from_id_salt("buffer-size")
-                        .width(250.0)
-                        .selected_text(draft.buffer_size.map_or("—".to_string(), |b| {
-                            format!("{b} samples  ({:.1} ms)", b as f64 / rate * 1000.0)
-                        }))
-                        .show_ui(ui, |ui| {
-                            for size in [16_u32, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
-                                if size < range.0 || size > range.1 {
-                                    continue;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        draft.buffer_size == Some(size),
-                                        format!(
-                                            "{size} samples  ({:.1} ms)",
-                                            size as f64 / rate * 1000.0
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    draft.buffer_size = Some(size);
-                                }
-                            }
+                        ui.label("Buffer size");
+                        ui.vertical(|ui| {
+                            let range = selected.map_or((16, 4096), |d| d.buffer_size_range);
+                            let rate = draft.sample_rate.unwrap_or(48_000.0).max(1.0);
+                            ComboBox::from_id_salt("buffer-size")
+                                .width(270.0)
+                                .selected_text(
+                                    draft.buffer_size.map_or("Choose a size".to_string(), |b| {
+                                        buffer_label(b, rate)
+                                    }),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for size in [16_u32, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+                                        if size < range.0 || size > range.1 {
+                                            continue;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                draft.buffer_size == Some(size),
+                                                buffer_label(size, rate),
+                                            )
+                                            .clicked()
+                                        {
+                                            draft.buffer_size = Some(size);
+                                        }
+                                    }
+                                });
+                            ui.label(kit::hint(
+                                "Smaller is less latency and less time to process each buffer.",
+                            ));
                         });
-                    ui.end_row();
-                });
+                        ui.end_row();
+                    });
+            });
 
-            ui.add_space(6.0);
-            if let Some(stream) = stream {
-                ui.label(
-                    RichText::new(format!(
-                        "Running: {} · {:.0} Hz · {} samples · {} in / {} out · round trip {:.1} ms",
-                        stream.device_name,
-                        stream.sample_rate,
-                        stream.buffer_size,
-                        stream.inputs,
-                        stream.outputs,
-                        stream.round_trip_ms()
-                    ))
-                    .small()
-                    .color(theme::TEXT_DIM),
-                );
-            }
-            ui.label(
-                RichText::new(
-                    "Input and output use the same device. To combine two devices, create an \
-                     Aggregate Device in Audio MIDI Setup and select it here.",
-                )
-                .small()
-                .color(theme::TEXT_DIM),
+            ui.add(
+                Label::new(kit::hint(
+                    "Input and output use the same device. To combine two devices, create \
+                     an Aggregate Device in Audio MIDI Setup and choose it here.",
+                ))
+                .wrap(),
             );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(Button::new(RichText::new("Apply").strong()).fill(theme::ACCENT.gamma_multiply(0.6)))
-                    .on_hover_text("Restarts audio with these settings")
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if Pill::new("Apply")
+                    .kind(Kind::Signal)
+                    .min_width(88.0)
+                    .enabled(draft.device.is_some())
+                    .show(ui)
+                    .on_hover_text("Restart audio with these settings. Sound stops for a moment.")
                     .clicked()
                 {
                     actions.push(Action::ApplyAudioSettings(StreamRequest {
@@ -320,7 +398,11 @@ pub fn audio_settings_window(
                         buffer_size: draft.buffer_size,
                     }));
                 }
-                if ui.button("Refresh devices").clicked() {
+                if Pill::new("Refresh devices")
+                    .show(ui)
+                    .on_hover_text("Look again for devices that were plugged in or removed")
+                    .clicked()
+                {
                     actions.push(Action::RefreshDevices);
                 }
             });
@@ -374,63 +456,183 @@ pub fn routing_window(
             });
         }
     }
+    // A plugin's sidechain is a destination like any other.
+    for chain in chains {
+        for slot in &chain.slots {
+            for ch in 0..slot.sidechain_inputs {
+                let suffix = channel_suffix(ch, slot.sidechain_inputs);
+                destinations.push(Port {
+                    label: format!("{} key{suffix}", slot.name),
+                    endpoint: Dest::Sidechain {
+                        slot: slot.id,
+                        channel: ch as u32,
+                    },
+                });
+            }
+        }
+    }
     destinations.extend((0..hardware.outputs).map(|ch| Port {
         label: format!("Out {}", ch + 1),
         endpoint: Dest::Hardware { channel: ch as u32 },
     }));
+    // The chain a destination belongs to: a chain cannot feed itself, nor
+    // key one of its own plugins.
+    let owner = |dest: Dest| match dest {
+        Dest::Chain { chain, .. } => Some(chain),
+        Dest::Sidechain { slot, .. } => chains
+            .iter()
+            .find(|c| c.slots.iter().any(|s| s.id == slot))
+            .map(|c| c.id),
+        Dest::Hardware { .. } => None,
+    };
 
     let mut open = state.show_routing;
     Window::new("Routing matrix")
         .open(&mut open)
-        .default_pos([260.0, 70.0])
-        .default_size([640.0, 420.0])
+        .collapsible(false)
+        .default_pos([200.0, 80.0])
+        .default_size([820.0, 520.0])
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(
+            ui.add(
+                Label::new(kit::hint(
                     "Rows are sources, columns are destinations. Several sources into one \
-                     destination are summed. Chain outputs are taken after the fader.",
-                )
-                .small()
-                .color(theme::TEXT_DIM),
+                     destination are summed. Chain outputs are taken after the output \
+                     gain. A key is a plugin's sidechain.",
+                ))
+                .wrap(),
             );
-            ui.separator();
+            if sources.is_empty() || destinations.is_empty() {
+                kit::empty_state(
+                    ui,
+                    "Nothing to route yet",
+                    "Add a chain, or open an audio device with inputs and outputs.",
+                );
+                return;
+            }
             ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     Grid::new("routing-matrix")
-                    .striped(true)
-                    .spacing([4.0, 2.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("from \\ to").small().color(theme::TEXT_DIM));
-                        for destination in &destinations {
-                            ui.label(RichText::new(&destination.label).small());
-                        }
-                        ui.end_row();
-                        for source in &sources {
-                            ui.label(RichText::new(&source.label).small());
+                        .spacing([4.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(kit::caption("From ↓  To →"));
+                            // Column names stand on end, so every column
+                            // is exactly as wide as the cell to press.
+                            let longest = destinations
+                                .iter()
+                                .map(|d| d.label.chars().count())
+                                .max()
+                                .unwrap_or(0);
+                            let height = column_heading_height(longest);
                             for destination in &destinations {
-                                let (from, to) = (source.endpoint, destination.endpoint);
-                                let same_chain = matches!(
-                                    (from, to),
-                                    (Source::Chain { chain: a, .. }, Dest::Chain { chain: b, .. })
-                                        if a == b
-                                );
-                                if same_chain {
-                                    ui.label(RichText::new("·").color(theme::TEXT_DIM));
-                                    continue;
-                                }
-                                let mut connected =
-                                    routes.iter().any(|r| r.from == from && r.to == to);
-                                if ui.checkbox(&mut connected, "").changed() {
-                                    actions.push(Action::ToggleRoute(from, to));
-                                }
+                                column_heading(ui, &destination.label, height);
                             }
                             ui.end_row();
-                        }
-                    });
+                            for source in &sources {
+                                ui.label(
+                                    RichText::new(&source.label)
+                                        .size(theme::SIZE_SMALL)
+                                        .color(theme::INK_SOFT),
+                                );
+                                for destination in &destinations {
+                                    let (from, to) = (source.endpoint, destination.endpoint);
+                                    let same_chain = matches!(
+                                        from,
+                                        Source::Chain { chain, .. } if owner(to) == Some(chain)
+                                    );
+                                    if same_chain {
+                                        ui.allocate_exact_size(
+                                            egui::Vec2::splat(theme::TOUCH),
+                                            Sense::hover(),
+                                        );
+                                        continue;
+                                    }
+                                    let connected =
+                                        routes.iter().any(|r| r.from == from && r.to == to);
+                                    if route_cell(ui, connected, &source.label, &destination.label)
+                                    {
+                                        actions.push(Action::ToggleRoute(from, to));
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
                 });
         });
     state.show_routing = open;
+}
+
+/// How tall the column headings of the matrix are when the longest name has
+/// `longest` characters: room for it standing on end, within reason.
+fn column_heading_height(longest: usize) -> f32 {
+    (longest as f32 * 6.5 + 10.0).clamp(48.0, 124.0)
+}
+
+/// The name of a matrix column, written upwards over its cells.
+fn column_heading(ui: &mut Ui, label: &str, height: f32) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(theme::TOUCH, height), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let galley = kit::truncated(
+            painter,
+            label,
+            egui::FontId::proportional(theme::SIZE_SMALL),
+            theme::INK_SOFT,
+            height - 6.0,
+        );
+        // Turned a quarter: it starts at the bottom of the cell and reads up.
+        let start = egui::pos2(rect.center().x - galley.size().y / 2.0, rect.bottom() - 2.0);
+        painter.add(
+            egui::epaint::TextShape::new(start, galley, theme::INK_SOFT)
+                .with_angle(-std::f32::consts::FRAC_PI_2),
+        );
+    }
+    response.on_hover_text(label);
+}
+
+/// One crossing in the matrix: lit when the route exists. Returns true when
+/// it was clicked.
+fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(theme::TOUCH), Sense::click());
+    let name = format!("{from} to {to}");
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, connected, &name));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cell = rect;
+        let hovered = response.hovered();
+        painter.rect_filled(
+            cell,
+            8.0,
+            if response.is_pointer_button_down_on() {
+                theme::RING
+            } else if hovered {
+                theme::ROW_HOVER
+            } else {
+                theme::ROW_QUIET
+            },
+        );
+        if response.has_focus() {
+            painter.rect_stroke(
+                cell,
+                8.0,
+                Stroke::new(1.5, theme::SIGNAL),
+                StrokeKind::Inside,
+            );
+        }
+        if connected {
+            kit::paint_led(ui, rect.center(), Led::On);
+        } else if hovered {
+            ui.painter()
+                .circle_stroke(rect.center(), 3.5, Stroke::new(1.5, theme::INK_QUIET));
+        }
+    }
+    response
+        .on_hover_text(if connected {
+            format!("{from} → {to} · press to disconnect")
+        } else {
+            format!("Connect {from} → {to}")
+        })
+        .clicked()
 }
 
 fn channel_suffix(channel: usize, channels: usize) -> String {
@@ -455,8 +657,12 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
         })
     };
     match target {
-        ControlTarget::ChainGain { chain } => format!("{} fader", chain_name(chain)),
+        ControlTarget::ChainInputGain { chain } => format!("{} input gain", chain_name(chain)),
+        ControlTarget::ChainOutputGain { chain } => {
+            format!("{} output gain", chain_name(chain))
+        }
         ControlTarget::ChainMute { chain } => format!("{} mute", chain_name(chain)),
+        ControlTarget::ChainBypass { chain } => format!("{} bypass", chain_name(chain)),
         ControlTarget::SlotBypass { slot } => format!("{} bypass", slot_name(slot)),
         ControlTarget::Param { slot, param } => {
             format!("{} parameter {param}", slot_name(slot))
@@ -496,60 +702,130 @@ pub fn mappings_window(
     let mut open = state.show_mappings;
     Window::new("MIDI control")
         .open(&mut open)
-        .default_pos([320.0, 110.0])
-        .default_size([460.0, 360.0])
+        .collapsible(false)
+        .default_pos([320.0, 120.0])
+        .default_size([480.0, 400.0])
         .show(ctx, |ui| {
             if midi_ports.is_empty() {
-                ui.label(RichText::new("No MIDI inputs connected.").color(theme::WARN));
+                kit::notice(ui, Tone::Neutral, |ui| {
+                    kit::text_row(ui, |ui| {
+                        kit::led(ui, Led::Off);
+                        ui.label(kit::strong("No MIDI inputs are connected"));
+                    });
+                    ui.label(
+                        RichText::new("A controller is picked up as soon as it is plugged in.")
+                            .color(theme::INK_SOFT),
+                    );
+                });
             } else {
-                ui.label(
-                    RichText::new(format!("Listening on: {}", midi_ports.join(", ")))
-                        .small()
-                        .color(theme::TEXT_DIM),
-                );
+                kit::notice(ui, Tone::Neutral, |ui| {
+                    kit::text_row(ui, |ui| {
+                        kit::led(ui, Led::On);
+                        ui.label(kit::strong(match midi_ports.len() {
+                            1 => "Listening to 1 input".to_string(),
+                            n => format!("Listening to {n} inputs"),
+                        }));
+                    });
+                    ui.add(
+                        Label::new(RichText::new(midi_ports.join(" · ")).color(theme::INK_SOFT))
+                            .wrap(),
+                    );
+                });
             }
-            ui.label(
-                RichText::new(
-                    "To assign a control, choose “MIDI learn” from the menu of a fader, plugin, \
-                     parameter, snapshot or cue, then move the control.",
-                )
-                .small()
-                .color(theme::TEXT_DIM),
-            );
-            ui.horizontal(|ui| {
-                ui.label("Learn:");
-                for (label, target) in [
-                    ("Next cue", ControlTarget::NextCue),
-                    ("Previous cue", ControlTarget::PreviousCue),
-                    ("Tap tempo", ControlTarget::TapTempo),
-                ] {
-                    if ui.button(label).clicked() {
-                        actions.push(Action::Learn(target));
+            ui.add_space(8.0);
+
+            kit::section(ui, "Assign a control", |ui| {
+                ui.add(
+                    Label::new(RichText::new(
+                        "Choose MIDI learn in the menu of a chain, gain, plugin, parameter, \
+                         snapshot or cue, then move the control. These three have no \
+                         menu of their own:",
+                    ))
+                    .wrap(),
+                );
+                ui.horizontal(|ui| {
+                    for (label, target) in [
+                        ("Next cue", ControlTarget::NextCue),
+                        ("Previous cue", ControlTarget::PreviousCue),
+                        ("Tap tempo", ControlTarget::TapTempo),
+                    ] {
+                        if Pill::new(label).show(ui).clicked() {
+                            actions.push(Action::Learn(target));
+                        }
                     }
-                }
+                });
             });
-            ui.separator();
+
+            ui.label(kit::caption(match mappings.len() {
+                0 => "Assigned controls".to_string(),
+                n => format!("Assigned controls · {n}"),
+            }));
+            ui.add_space(2.0);
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if mappings.is_empty() {
-                        ui.label(RichText::new("No controls assigned yet.").color(theme::TEXT_DIM));
+                        kit::empty_state(
+                            ui,
+                            "No controls assigned yet",
+                            "Assigned controls are saved with the session.",
+                        );
                     }
-                    Grid::new("mappings")
-                        .num_columns(3)
-                        .striped(true)
-                        .spacing([16.0, 6.0])
-                        .show(ui, |ui| {
-                            for (mapping, label) in mappings {
-                                ui.label(RichText::new(mapping.trigger.label()).monospace());
-                                ui.label(label);
-                                if ui.small_button("Remove").clicked() {
-                                    actions.push(Action::RemoveMapping(mapping.target));
-                                }
-                                ui.end_row();
-                            }
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (mapping, label) in mappings {
+                        kit::row_frame(false, false).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_height(theme::ROW_HEIGHT);
+                                ui.add_sized(
+                                    [120.0, 18.0],
+                                    Label::new(kit::figure(mapping.trigger.label())),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if Pill::new("Remove")
+                                        .kind(Kind::Ghost)
+                                        .show(ui)
+                                        .on_hover_text("Stop this control from driving it")
+                                        .clicked()
+                                    {
+                                        actions.push(Action::RemoveMapping(mapping.target));
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(Label::new(label).truncate());
+                                    });
+                                });
+                            });
                         });
+                    }
                 });
         });
     state.show_mappings = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_sizes_come_with_the_time_they_last() {
+        assert_eq!(buffer_label(512, 48_000.0), "512 samples · 10.7 ms");
+        assert_eq!(buffer_label(64, 44_100.0), "64 samples · 1.5 ms");
+        // A rate of zero must not divide by zero.
+        assert!(buffer_label(64, 0.0).starts_with("64 samples"));
+    }
+
+    #[test]
+    fn matrix_headings_make_room_for_the_longest_name() {
+        assert_eq!(column_heading_height(0), 48.0);
+        assert!(column_heading_height(12) > column_heading_height(5));
+        // A very long name is cut short rather than pushing the grid down.
+        assert_eq!(column_heading_height(80), 124.0);
+    }
+
+    #[test]
+    fn stereo_channels_are_called_left_and_right() {
+        assert_eq!(channel_suffix(0, 1), "");
+        assert_eq!(channel_suffix(0, 2), " L");
+        assert_eq!(channel_suffix(1, 2), " R");
+        assert_eq!(channel_suffix(3, 6), " 4");
+    }
 }

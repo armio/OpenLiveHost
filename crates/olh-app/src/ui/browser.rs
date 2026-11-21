@@ -1,10 +1,12 @@
 //! The plugin browser.
 
-use std::collections::BTreeMap;
-
-use eframe::egui::{CollapsingHeader, Label, RichText, ScrollArea, Sense, TextEdit, Ui};
+use eframe::egui::{
+    self, Align, CollapsingHeader, CornerRadius, Layout, Role, ScrollArea, Sense, Ui, WidgetInfo,
+};
 use olh_core::{PluginDescriptor, PluginFormat};
 
+use super::chains::grouped;
+use super::kit::{self, Icon, Kind, Pill};
 use super::{theme, Action, ChainView, UiState};
 
 pub fn browser_panel(
@@ -14,155 +16,209 @@ pub fn browser_panel(
     state: &mut UiState,
     actions: &mut Vec<Action>,
 ) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.heading("Plugins");
-        ui.label(
-            RichText::new(format!("{}", plugins.len()))
-                .small()
-                .color(theme::TEXT_DIM),
-        );
-    });
-    ui.add(
-        TextEdit::singleline(&mut state.browser_filter)
-            .hint_text("Search…")
-            .desired_width(f32::INFINITY),
-    );
-    ui.horizontal(|ui| {
-        for (format, label) in [
-            (None, "All"),
-            (Some(PluginFormat::AudioUnit), "AU"),
-            (Some(PluginFormat::Vst3), "VST3"),
-            (Some(PluginFormat::Builtin), "Built-in"),
-        ] {
+    let count = plugins.len().to_string();
+    let more = kit::card_heading(ui, "Plugins", Some(&count), Some("Plugin list actions"));
+    if let Some(more) = more {
+        kit::menu(&more, |ui| {
+            if ui.button("Rescan").on_hover_text(RESCAN_HINT).clicked() {
+                actions.push(Action::RescanPlugins);
+                ui.close();
+            }
             if ui
-                .selectable_label(state.browser_format == format, label)
+                .button("Hide plugin list")
+                .on_hover_text("Bring it back from the Setup menu")
                 .clicked()
             {
-                state.browser_format = format;
+                state.show_browser = false;
+                ui.close();
             }
-        }
-    });
+        });
+    }
+    kit::search_field(ui, &mut state.browser_filter, "Search plugins");
+    if let Some(format) = kit::segmented(
+        ui,
+        state.browser_format,
+        &[
+            (None, "All", ""),
+            (Some(PluginFormat::AudioUnit), "AU", "Audio Units"),
+            (Some(PluginFormat::Vst3), "VST3", ""),
+            (
+                Some(PluginFormat::Builtin),
+                "Built-in",
+                "Utilities that come with OpenLiveHost",
+            ),
+        ],
+    ) {
+        state.browser_format = format;
+    }
 
     let target = state
         .selected_chain
         .and_then(|id| chains.iter().find(|c| c.id == id));
-    match target {
-        Some(chain) => ui.label(
-            RichText::new(format!("Double-click adds to “{}”", chain.name))
-                .small()
-                .color(theme::TEXT_DIM),
-        ),
-        None => ui.label(
-            RichText::new("Select a chain to add plugins to it")
-                .small()
-                .color(theme::WARN),
-        ),
-    };
-    ui.separator();
+    ui.add(
+        egui::Label::new(match target {
+            Some(chain) => kit::hint(format!("+ adds to {}", chain.name)),
+            None if chains.is_empty() => kit::hint("Add a chain, then add plugins to it"),
+            None => kit::hint("+ asks which chain to add to"),
+        })
+        .truncate(),
+    );
 
-    let needle = state.browser_filter.trim().to_lowercase();
-    let mut groups: BTreeMap<(u8, String), Vec<&PluginDescriptor>> = BTreeMap::new();
-    for plugin in plugins {
-        if state.browser_format.is_some_and(|f| f != plugin.format) {
-            continue;
-        }
-        if !needle.is_empty()
-            && !plugin.name.to_lowercase().contains(&needle)
-            && !plugin.vendor.to_lowercase().contains(&needle)
-        {
-            continue;
-        }
-        // Built-ins first, then vendors alphabetically.
-        let order = if plugin.format == PluginFormat::Builtin {
-            0
-        } else {
-            1
-        };
-        let vendor = if plugin.vendor.is_empty() {
-            "Other".to_string()
-        } else {
-            plugin.vendor.clone()
-        };
-        groups.entry((order, vendor)).or_default().push(plugin);
-    }
+    let groups = grouped(plugins, state.browser_format, &state.browser_filter);
+    let searching = !state.browser_filter.trim().is_empty();
 
-    let footer = 34.0;
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .max_height((ui.available_height() - footer).max(40.0))
         .show(ui, |ui| {
             if groups.is_empty() {
-                let text = if state.browser_format == Some(PluginFormat::Vst3) && needle.is_empty()
-                {
-                    "No VST3 plugins known yet. Press Rescan to look for them; the first \
-                     scan loads every plugin once and can take a while."
+                if searching {
+                    kit::empty_state(
+                        ui,
+                        "No plugins match",
+                        "Try fewer letters or another format.",
+                    );
                 } else {
-                    "No plugins match."
-                };
-                ui.label(RichText::new(text).color(theme::TEXT_DIM));
-            }
-            for ((_, vendor), mut list) in groups {
-                list.sort_by_key(|p| p.name.to_lowercase());
-                CollapsingHeader::new(
-                    RichText::new(format!("{vendor}  ({})", list.len())).strong(),
-                )
-                .id_salt(("vendor", &vendor))
-                // Collapsed vendors would hide search hits.
-                .open((!needle.is_empty()).then_some(true))
-                .default_open(true)
-                .show(ui, |ui| {
-                    for plugin in list {
-                        let row = ui.add(
-                            Label::new(&plugin.name)
-                                .truncate()
-                                .selectable(false)
-                                .sense(Sense::click()),
-                        );
-                        if row.double_clicked() {
-                            if let Some(chain) = target {
-                                actions.push(Action::AddPlugin(chain.id, plugin.clone()));
-                            }
-                        }
-                        row.on_hover_ui(|ui| {
-                            ui.label(RichText::new(&plugin.name).strong());
-                            ui.label(format!(
-                                "{} · {}{}",
-                                plugin.format.label(),
-                                plugin.category,
-                                if plugin.version.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" · v{}", plugin.version)
-                                }
-                            ));
-                            ui.label(RichText::new(&plugin.id).small().color(theme::TEXT_DIM));
-                        })
-                        .context_menu(|ui| {
-                            for chain in chains {
-                                if ui.button(format!("Add to “{}”", chain.name)).clicked() {
-                                    actions.push(Action::AddPlugin(chain.id, plugin.clone()));
-                                    ui.close();
-                                }
-                            }
-                            if chains.is_empty() {
-                                ui.label("Add a chain first");
-                            }
-                        });
+                    let (title, body) = if state.browser_format == Some(PluginFormat::Vst3) {
+                        (
+                            "No VST3 plugins found yet",
+                            "The first scan loads every plugin once and can take a while.",
+                        )
+                    } else {
+                        (
+                            "No plugins found",
+                            "Rescan looks for plugins installed on this computer.",
+                        )
+                    };
+                    kit::empty_state(ui, title, body);
+                    // What to do about it is right here, not in a menu.
+                    if Pill::new("Rescan").kind(Kind::Glass).show(ui).clicked() {
+                        actions.push(Action::RescanPlugins);
                     }
-                });
+                }
+            }
+            for (vendor, list) in groups {
+                CollapsingHeader::new(kit::caption(format!("{vendor} · {}", list.len())))
+                    .id_salt(("vendor", &vendor))
+                    // Collapsed vendors would hide search hits.
+                    .open(searching.then_some(true))
+                    .default_open(true)
+                    .show_unindented(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for plugin in list {
+                            plugin_row(ui, plugin, target, chains, actions);
+                        }
+                        ui.add_space(4.0);
+                    });
             }
         });
+}
 
-    ui.separator();
-    if ui
-        .button("Rescan")
-        .on_hover_text(
-            "Look for newly installed plugins. New VST3 plugins are loaded once to see what \
-             they contain, so this can take a while.",
-        )
-        .clicked()
-    {
-        actions.push(Action::RescanPlugins);
+const RESCAN_HINT: &str = "Look for newly installed plugins. New VST3 plugins are loaded once to \
+                           see what they contain, so this can take a while.";
+
+/// One plugin, with the button that adds it: to the selected chain, or to
+/// one chosen from a list if none is selected. Double-clicking the name is a
+/// shortcut for the same.
+fn plugin_row(
+    ui: &mut Ui,
+    plugin: &PluginDescriptor,
+    target: Option<&ChainView>,
+    chains: &[ChainView],
+    actions: &mut Vec<Action>,
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::ROW_HEIGHT),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let add_name = match target {
+                Some(chain) => format!("Add {} to {}", plugin.name, chain.name),
+                None => format!("Add {} to a chain", plugin.name),
+            };
+            let add = kit::icon_button(ui, Icon::Plus, &add_name);
+            match target {
+                Some(chain) => {
+                    if add.clicked() {
+                        actions.push(Action::AddPlugin(chain.id, plugin.clone()));
+                    }
+                }
+                None => {
+                    kit::menu(&add, |ui| add_to_menu(ui, plugin, chains, actions));
+                }
+            }
+
+            let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &plugin.name));
+            if ui.is_rect_visible(rect) {
+                let lifted = response.hovered() || response.has_focus();
+                let fill = if response.is_pointer_button_down_on() {
+                    Some(theme::ROW_HOVER)
+                } else if lifted {
+                    Some(theme::ROW)
+                } else {
+                    None
+                };
+                if let Some(fill) = fill {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), fill);
+                }
+                kit::focus_ring(ui, &response, f32::from(theme::RADIUS_ROW));
+                let color = if lifted { theme::INK } else { theme::INK_BODY };
+                let painter = ui.painter();
+                let name = kit::truncated(
+                    painter,
+                    &plugin.name,
+                    egui::FontId::proportional(theme::SIZE_BODY),
+                    color,
+                    rect.width() - 12.0,
+                );
+                painter.galley(
+                    egui::pos2(rect.left() + 8.0, rect.center().y - name.size().y / 2.0),
+                    name,
+                    color,
+                );
+            }
+            let shortcut = response.double_clicked()
+                // Enter or Space on a focused row.
+                || (response.clicked() && response.has_focus() && response.hover_pos().is_none());
+            if shortcut {
+                if let Some(chain) = target {
+                    actions.push(Action::AddPlugin(chain.id, plugin.clone()));
+                }
+            }
+            response
+                .on_hover_ui_at_pointer(|ui| {
+                    kit::tooltip_spacing(ui);
+                    ui.label(kit::strong(&plugin.name));
+                    let mut line = plugin.format.label().to_string();
+                    if !plugin.category.is_empty() {
+                        line.push_str(&format!(" · {}", plugin.category));
+                    }
+                    if !plugin.version.is_empty() {
+                        line.push_str(&format!(" · v{}", plugin.version));
+                    }
+                    ui.label(line);
+                    ui.label(kit::hint(&plugin.id));
+                })
+                .context_menu(|ui| add_to_menu(ui, plugin, chains, actions));
+        },
+    );
+}
+
+/// Every chain the plugin could be added to.
+fn add_to_menu(
+    ui: &mut Ui,
+    plugin: &PluginDescriptor,
+    chains: &[ChainView],
+    actions: &mut Vec<Action>,
+) {
+    for chain in chains {
+        if ui.button(format!("Add to {}", chain.name)).clicked() {
+            actions.push(Action::AddPlugin(chain.id, plugin.clone()));
+            ui.close();
+        }
+    }
+    if chains.is_empty() {
+        ui.label(kit::hint("Add a chain first"));
     }
 }

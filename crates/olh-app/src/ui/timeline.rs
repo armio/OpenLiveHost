@@ -7,12 +7,11 @@
 //! is zoomed out.
 
 use chrono::{Local, TimeZone};
-use eframe::egui::{
-    self, Align, Align2, Button, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui,
-};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui};
 use olh_core::load::BUCKET_SECONDS;
 use olh_core::{LoadHistory, LoadMarker, LoadPoint, MarkerKind};
 
+use super::kit::{self, Kind, Led, Pill};
 use super::{theme, Action};
 
 /// Shortest and longest stretch of time the view can show, in seconds.
@@ -20,8 +19,8 @@ const MIN_SPAN: f64 = 10.0;
 const MAX_SPAN: f64 = 12.0 * 3600.0;
 
 /// Space reserved for the percent labels and the clock labels.
-const LEFT_MARGIN: f32 = 40.0;
-const BOTTOM_MARGIN: f32 = 16.0;
+const LEFT_MARGIN: f32 = 46.0;
+const BOTTOM_MARGIN: f32 = 18.0;
 
 /// What part of the recording is on screen.
 pub struct TimelineState {
@@ -32,6 +31,8 @@ pub struct TimelineState {
     pub end: Option<f64>,
     /// Scale the vertical axis to the visible data instead of 0–100 %.
     pub fit: bool,
+    /// Show everything recorded, and keep doing so as the recording grows.
+    pub all: bool,
 }
 
 impl Default for TimelineState {
@@ -40,6 +41,7 @@ impl Default for TimelineState {
             span: 300.0,
             end: None,
             fit: false,
+            all: false,
         }
     }
 }
@@ -150,21 +152,23 @@ pub fn fold<'a>(
     folded
 }
 
+/// Colour of a load: plain while there is headroom, so that the stretches
+/// worth looking at are the only coloured thing on the graph.
 fn level_color(load: f32) -> Color32 {
     if load >= 1.0 {
-        theme::DANGER
+        theme::ALERT
     } else if load >= 0.75 {
-        theme::WARN
+        theme::CAUTION
     } else {
-        theme::GOOD
+        theme::INK_SOFT
     }
 }
 
 fn marker_color(kind: MarkerKind) -> Color32 {
     match kind {
-        MarkerKind::Dropout => theme::DANGER,
-        MarkerKind::Snapshot | MarkerKind::Cue => theme::ACCENT,
-        MarkerKind::AudioStarted => theme::TEXT_DIM,
+        MarkerKind::Dropout => theme::ALERT,
+        MarkerKind::Snapshot | MarkerKind::Cue => theme::INK,
+        MarkerKind::AudioStarted => theme::INK_GHOST,
     }
 }
 
@@ -219,101 +223,132 @@ pub fn timeline_panel(
     actions: &mut Vec<Action>,
 ) {
     let now = history.now();
+    if state.all {
+        if let Some((first, _)) = history.span() {
+            state.span = (now - first).clamp(60.0, MAX_SPAN);
+        }
+    }
     let end = state.end.unwrap_or(now);
     let start = end - state.span;
     let summary = history.summary(start, end);
 
-    ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("CPU").strong());
-        for (label, seconds) in [
-            ("1 m", 60.0),
-            ("5 m", 300.0),
-            ("30 m", 1800.0),
-            ("2 h", 7200.0),
-        ] {
-            if ui
-                .selectable_label(state.span == seconds, RichText::new(label).small())
-                .clicked()
-            {
+        ui.label(kit::caption("CPU timeline"));
+        ui.add_space(4.0);
+        // The stretch of time on screen. `None` is "all of it".
+        let current = if state.all {
+            Some(None)
+        } else {
+            [60.0, 300.0, 1800.0, 7200.0]
+                .into_iter()
+                .find(|preset| *preset == state.span)
+                .map(Some)
+        };
+        let picked = kit::segmented(
+            ui,
+            current,
+            &[
+                (Some(Some(60.0)), "1 m", ""),
+                (Some(Some(300.0)), "5 m", ""),
+                (Some(Some(1800.0)), "30 m", ""),
+                (Some(Some(7200.0)), "2 h", ""),
+                (Some(None), "All", "Everything recorded so far"),
+            ],
+        );
+        match picked {
+            Some(Some(Some(seconds))) => {
                 state.span = seconds;
+                state.all = false;
             }
-        }
-        if ui
-            .selectable_label(false, RichText::new("all").small())
-            .on_hover_text("Show everything recorded")
-            .clicked()
-        {
-            if let Some((first, _)) = history.span() {
-                state.span = (now - first).clamp(60.0, MAX_SPAN);
+            Some(Some(None)) => {
+                state.all = true;
                 state.end = None;
             }
+            _ => {}
         }
-        ui.separator();
-        if ui
-            .selectable_label(state.end.is_none(), RichText::new("live").small())
-            .on_hover_text("Follow the present · drag the graph to look back")
-            .clicked()
-        {
-            state.end = None;
-        }
-        if ui
-            .selectable_label(state.fit, RichText::new("fit").small())
-            .on_hover_text("Scale the vertical axis to what is on screen instead of 0–100 %")
-            .clicked()
-        {
+
+        let live = state.end.is_none();
+        ui.add_space(4.0);
+        // Lit while the graph follows the present.
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            kit::led(ui, if live { Led::On } else { Led::Off });
+            let live_button = Pill::new("Live")
+                .kind(Kind::Ghost)
+                .show(ui)
+                .on_hover_text(if live {
+                    "Following the present · drag the graph to look back"
+                } else {
+                    "Looking back · click to return to the present"
+                });
+            if live_button.clicked() {
+                state.end = None;
+            }
+        });
+        let fit = Pill::new(if state.fit { "Fit: on" } else { "Fit" })
+            .kind(Kind::Ghost)
+            .show(ui)
+            .on_hover_text("Scale the vertical axis to what is on screen instead of 0–100 %");
+        if fit.clicked() {
             state.fit = !state.fit;
         }
-        ui.separator();
+
+        ui.add_space(6.0);
         match summary {
             Some(summary) => {
+                ui.label(kit::hint(format!("Average {}", percent(summary.average))));
+                // The peak is written in ink; a light next to it says when
+                // it was too much.
+                if summary.peak >= 1.0 {
+                    kit::led(ui, Led::Alert);
+                } else if summary.peak >= 0.75 {
+                    kit::led(ui, Led::Caution);
+                }
                 ui.label(
-                    RichText::new(format!("avg {}", percent(summary.average)))
-                        .small()
-                        .color(theme::TEXT_DIM),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "peak {} at {}",
+                    kit::hint(format!(
+                        "Peak {} at {}",
                         percent(summary.peak),
                         clock(summary.peak_time, true)
                     ))
-                    .small()
-                    .color(level_color(summary.peak)),
+                    .color(theme::INK_SOFT),
                 );
                 if summary.dropouts > 0 {
+                    kit::led(ui, Led::Alert);
                     ui.label(
-                        RichText::new(format!("{} dropout marker(s)", summary.dropouts))
-                            .small()
-                            .color(theme::DANGER),
+                        kit::hint(if summary.dropouts == 1 {
+                            "1 dropout".to_string()
+                        } else {
+                            format!("{} dropouts", summary.dropouts)
+                        })
+                        .color(theme::INK),
                     );
                 }
             }
             None => {
-                ui.label(
-                    RichText::new("nothing recorded in this stretch")
-                        .small()
-                        .color(theme::TEXT_DIM),
-                );
+                ui.label(kit::hint("Nothing recorded in this stretch"));
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(Button::new(RichText::new("hide").small()))
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if Pill::new("Hide")
+                .kind(Kind::Ghost)
+                .show(ui)
                 .on_hover_text("Hide the timeline; recording continues")
                 .clicked()
             {
                 actions.push(Action::ToggleTimeline);
             }
-            if ui
-                .add(Button::new(RichText::new("clear").small()))
+            if Pill::new("Clear")
+                .kind(Kind::Ghost)
+                .show(ui)
                 .on_hover_text("Forget everything recorded so far")
                 .clicked()
             {
                 actions.push(Action::ClearLoadHistory);
             }
-            if ui
-                .add(Button::new(RichText::new("export…").small()))
+            if Pill::new("Export…")
+                .kind(Kind::Ghost)
+                .show(ui)
                 .on_hover_text("Save the recording as a CSV file")
                 .clicked()
             {
@@ -346,6 +381,7 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
     } else if response.dragged() {
         end -= response.drag_delta().x as f64 / width * state.span;
         state.end = (end < now - 0.5).then_some(end);
+        state.all = false;
         end = end.min(now);
     }
     if let Some(pos) = pointer {
@@ -357,6 +393,7 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
             let span = (state.span * (-scroll * 0.006).exp()).clamp(MIN_SPAN, MAX_SPAN);
             end = anchor + span * (1.0 - fraction);
             state.span = span;
+            state.all = false;
             state.end = (end < now - 0.5).then_some(end);
             end = end.min(now);
         }
@@ -390,7 +427,7 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
     let y_of = |load: f32| plot.bottom() - (load / top).clamp(0.0, 1.0) * plot.height();
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(plot, 2.0, theme::BACKGROUND);
+    painter.rect_filled(plot, CornerRadius::same(6), theme::WELL);
 
     // --- horizontal grid with percent labels.
     for quarter in 1..=4 {
@@ -398,14 +435,14 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
         let y = y_of(level);
         painter.line_segment(
             [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-            Stroke::new(1.0, theme::BORDER.gamma_multiply(0.5)),
+            Stroke::new(1.0, theme::HAIRLINE.gamma_multiply(0.7)),
         );
         painter.text(
-            egui::pos2(plot.left() - 4.0, y),
-            Align2::RIGHT_CENTER,
+            egui::pos2(plot.left() - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
             percent(level),
-            FontId::proportional(9.5),
-            theme::TEXT_DIM,
+            theme::mono(theme::SIZE_MIN),
+            theme::INK_FAINT,
         );
     }
     if top > 1.0 || (top - 1.0).abs() < f32::EPSILON {
@@ -413,7 +450,7 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
         let y = y_of(1.0);
         painter.line_segment(
             [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-            Stroke::new(1.0, theme::DANGER.gamma_multiply(0.6)),
+            Stroke::new(1.0, theme::ALERT.gamma_multiply(0.6)),
         );
     }
 
@@ -428,20 +465,20 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
             let x = x_of(tick);
             painter.line_segment(
                 [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-                Stroke::new(1.0, theme::BORDER.gamma_multiply(0.35)),
+                Stroke::new(1.0, theme::HAIRLINE.gamma_multiply(0.5)),
             );
             // Centred under its tick, but kept whole at either end of the
             // graph: the newest tick sits at the right edge in the live view.
             let galley = painter.layout_no_wrap(
                 clock(tick, with_seconds),
-                FontId::proportional(9.5),
-                theme::TEXT_DIM,
+                theme::mono(theme::SIZE_MIN),
+                theme::INK_FAINT,
             );
             let left = label_left(x, galley.size().x, plot.left(), rect.right() - 2.0);
             painter.galley(
-                egui::pos2(left, plot.bottom() + 2.0),
+                egui::pos2(left, plot.bottom() + 3.0),
                 galley,
-                theme::TEXT_DIM,
+                theme::INK_FAINT,
             );
             tick += step;
         }
@@ -491,10 +528,10 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
     if history.is_empty() {
         painter.text(
             plot.center(),
-            Align2::CENTER_CENTER,
+            egui::Align2::CENTER_CENTER,
             "Recording starts with the audio engine",
-            FontId::proportional(12.0),
-            theme::TEXT_DIM,
+            egui::FontId::proportional(theme::SIZE_SMALL),
+            theme::INK_FAINT,
         );
     }
 
@@ -505,7 +542,7 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
                 egui::pos2(pos.x, plot.top()),
                 egui::pos2(pos.x, plot.bottom()),
             ],
-            Stroke::new(1.0, theme::TEXT.gamma_multiply(0.5)),
+            Stroke::new(1.0, theme::INK_GHOST),
         );
         let time = start + (pos.x - plot.left()) as f64 / width * span;
         let column = ((pos.x - plot.left()).floor() as usize).min(columns - 1);
@@ -520,20 +557,20 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
         if let Some(marker) = hovered_marker {
             text.push_str(&format!("   ·   {}", marker.label));
         }
-        let anchor = egui::pos2(plot.left() + 6.0, plot.top() + 4.0);
-        let galley = painter.layout_no_wrap(text, FontId::proportional(11.0), theme::TEXT);
-        let background = Rect::from_min_size(anchor, galley.size()).expand(3.0);
-        painter.rect_filled(background, 3.0, theme::PANEL.gamma_multiply(0.92));
-        painter.galley(anchor, galley, theme::TEXT);
+        let anchor = egui::pos2(plot.left() + 10.0, plot.top() + 7.0);
+        let galley = painter.layout_no_wrap(text, theme::mono(theme::SIZE_SMALL), theme::INK);
+        let background = Rect::from_min_size(anchor, galley.size()).expand2(egui::vec2(6.0, 3.0));
+        painter.rect_filled(background, 6.0, theme::POPOVER);
+        painter.galley(anchor, galley, theme::INK);
     }
 
     if state.end.is_some() {
         painter.text(
             egui::pos2(plot.right() - 6.0, plot.top() + 4.0),
-            Align2::RIGHT_TOP,
-            "looking back · double-click for live",
-            FontId::proportional(10.0),
-            theme::WARN,
+            egui::Align2::RIGHT_TOP,
+            "Looking back · double-click for live",
+            egui::FontId::proportional(theme::SIZE_MIN),
+            theme::INK_SOFT,
         );
     }
 

@@ -252,10 +252,12 @@ fn load(path: &Path, engine: &mut Engine) -> Result<Vec<String>> {
 fn print_session(engine: &Engine) {
     for chain in engine.chains() {
         println!(
-            "{} ({} ch, {:+.1} dB{})",
+            "{} ({} ch, in {:+.1} dB, out {:+.1} dB{}{})",
             chain.name(),
             chain.channels(),
-            chain.gain_db(),
+            chain.input_gain_db(),
+            chain.output_gain_db(),
+            if chain.bypass() { ", bypassed" } else { "" },
             if chain.mute() { ", muted" } else { "" }
         );
         for slot in chain.slots() {

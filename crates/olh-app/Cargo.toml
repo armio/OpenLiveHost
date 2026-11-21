@@ -23,6 +23,7 @@ serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 eframe = { version = "0.37", default-features = false, features = [
+    "accesskit",
     "default_fonts",
     "glow",
     "wgpu",

@@ -33,8 +33,8 @@ They talk through two lock-free ring buffers and a handful of atomics:
   modify the running graph. The engine compiles a new immutable `Graph` and
   sends it over; the audio thread swaps a pointer at the start of a block and
   sends the old graph back so it is freed on the main thread.
-- **Continuous values** (fader, mute, bypass) are atomics the audio thread
-  reads once per block and ramps towards.
+- **Continuous values** (a chain's two gains, mute, bypass) are atomics the
+  audio thread reads once per block and ramps towards.
 - **Parameter changes** go through a small queue per plugin. If a snapshot
   recall produces more changes than fit, the rest wait on the main thread and
   are sent on the following ticks; nothing is dropped and nothing blocks.
@@ -61,6 +61,53 @@ meanwhile.
 invariants spelled out at the top of the file. `tests/engine.rs` exercises
 the hand-over under a real second thread.
 
+### A chain, block by block
+
+1. Its sources are mixed into its buffer: hardware inputs and the outputs of
+   chains processed earlier.
+2. The **input gain** is applied, and the level after it is metered.
+3. Each plugin processes the buffer in place, metered on its way in and on
+   its way out (after the bypass crossfade, so a bypassed plugin's output
+   is its input). A plugin is bypassed if its own bypass is on or its
+   chain's is: the audio thread combines the two every block, so a chain
+   bypass crossfades each plugin the same way, and each plugin's own
+   setting is untouched underneath.
+4. The **output gain** and the mute are applied, and the level is metered
+   again. This is what other chains and the hardware outputs receive.
+
+Every meter is a peak per channel, kept in an atomic that the audio thread
+raises and the interface reads and resets a few times a second
+(`Engine::take_meters`, which returns the chain's and its plugins' at once).
+
+A chain's latency is the sum of what its plugins report while they are in
+the signal path. Bypass passes the dry signal on without delaying it, so a
+bypassed plugin's latency is left out; the interface shows it struck
+through.
+
+A gain runs from silence (−60 dB and below) to +24 dB. Sessions written
+before chains had two gains open with their one level as the output gain.
+
+### Sidechains
+
+A route's destination is a hardware output, a chain's input or a plugin's
+sidechain (`Dest::Sidechain`). A keyed plugin gets a second buffer with its
+block, mixed from its sidechain routes the same way a chain's input is.
+
+Two things follow from treating a key as a route:
+
+- **Order.** Feeding a plugin's sidechain makes its chain depend on the
+  source chain, so the source is processed first, and a connection that
+  would close a loop is refused like any other.
+- **Buses are switched with the routes.** A plugin is activated with its
+  sidechain bus on only while something feeds it. Unfed, the bus is off and
+  the plugin does what it does without a host: it listens to its own input.
+  Connecting or disconnecting therefore restarts that one plugin, with audio
+  flowing around it meanwhile.
+
+`Engine::set_sidechain` is the one-choice form the interface uses (a chain,
+or consecutive hardware inputs); anything else can be patched route by route
+in the matrix.
+
 ## The plugin abstraction
 
 Every format is adapted to two traits in `olh_core::plugin`:
@@ -72,6 +119,11 @@ Every format is adapted to two traits in `olh_core::plugin`:
 crossing this boundary are always normalized (0..1). A plugin sits on a
 chain of some width; the `PortBuffers` helper adapts when the plugin's
 channel count differs (mono plugin on a stereo chain, and so on).
+
+A plugin says how wide its sidechain is (`sidechain_channels`, zero for
+none), is told at activation whether it will be fed
+(`ActivateConfig::sidechain_channels`), and finds the key beside its audio in
+`ProcessContext::sidechain`.
 
 ### Audio Units
 
@@ -85,6 +137,9 @@ units through the system's bridge.
   units that require it.
 - **Rendering** is pull-model: the host calls `AudioUnitRender` and the unit
   pulls its input through a callback that points it at the host's buffers.
+- **Sidechain**: a unit's second input bus. It is given a render callback
+  only while it is fed; a unit with nothing connected there keys from its
+  main input.
 - **Parameters** use Apple's own linear mapping
   (`AUParameterValueToLinear`), so a frequency parameter's 0..1 range feels
   the way it does in the unit's own interface. Host changes are made with
@@ -110,6 +165,8 @@ units through the system's bridge.
   in `com.rs`.
 - **Channel layout**: the chain's width is requested first, then stereo,
   then mono; whatever the plugin ends up with, `PortBuffers` adapts.
+- **Sidechain**: the plugin's first auxiliary input bus. It is activated,
+  and included in the bus arrangement asked for, only while it is fed.
 - **Scanning** has to load plugin code, so results are cached per bundle
   (keyed by modification time) and a marker file records which bundle is
   being loaded. If the host dies there, the next scan blocks that bundle.
@@ -167,7 +224,10 @@ machine without an interface.
 
 `olh-app` is an immediate-mode interface (egui). Each frame it takes a
 read-only snapshot of the engine, the panels draw from it and emit actions,
-and the actions are applied afterwards. Plugin editors are native views and
+and the actions are applied afterwards. Actions that cannot be undone are
+held until a confirmation is answered. How it looks is decided in two files,
+`ui/theme.rs` (colours, type, spacing, and the size of a fingertip) and
+`ui/kit.rs` (the parts built from them); see [DESIGN.md](DESIGN.md). Plugin editors are native views and
 get their own native windows. `Engine::idle` is called every frame; it
 drains the queues from the audio thread, finishes pending plugin teardown
 and gives plugins their main-thread time.
@@ -180,4 +240,7 @@ and gives plugins their main-thread time.
 - `olh-plugins` and `olh-audio` have macOS-only suites that run against
   Apple's built-in Audio Units and whatever device the machine has. CI runs
   them on a Mac for every pull request.
-- The interface is checked by hand; there are no automated UI tests yet.
+- The interface's rules are tested where they can be stated as numbers or
+  words: contrast of every text colour on every surface, how panels share
+  short windows, what confirmations say. How it looks is checked by eye, on
+  screenshots CI takes of the running application.

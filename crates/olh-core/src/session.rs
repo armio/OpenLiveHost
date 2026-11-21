@@ -14,7 +14,7 @@ use crate::midi::MidiMapping;
 use crate::plugin::PluginDescriptor;
 
 /// Current session file format version.
-pub const SESSION_VERSION: u32 = 1;
+pub const SESSION_VERSION: u32 = 2;
 /// File extension of session files (without the dot).
 pub const SESSION_EXTENSION: &str = "olh";
 
@@ -84,7 +84,7 @@ impl<'de> Deserialize<'de> for Blob {
 pub enum Source {
     /// A hardware input channel (0-based).
     Hardware { channel: u32 },
-    /// An output channel of a chain (post fader).
+    /// An output channel of a chain, after its output gain and mute.
     Chain { chain: ChainId, channel: u32 },
 }
 
@@ -96,6 +96,8 @@ pub enum Dest {
     Hardware { channel: u32 },
     /// An input channel of a chain.
     Chain { chain: ChainId, channel: u32 },
+    /// A channel of a plugin's sidechain (key) input.
+    Sidechain { slot: SlotId, channel: u32 },
 }
 
 /// One connection in the patch matrix. Multiple routes into the same
@@ -140,16 +142,24 @@ pub struct SlotState {
     pub state: Option<Blob>,
 }
 
-/// A serial chain of plugins with a fader on the end.
+/// A serial chain of plugins with a gain before them and a gain after.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ChainState {
     pub id: ChainId,
     pub name: String,
     pub channels: u32,
-    #[serde(default)]
-    pub gain_db: f32,
+    /// Gain applied before the first plugin.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub input_gain_db: f32,
+    /// Gain applied after the last plugin. Sessions from before chains had
+    /// two gains call this `gain_db`.
+    #[serde(default, alias = "gain_db")]
+    pub output_gain_db: f32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mute: bool,
+    /// Every plugin of the chain bypassed, whatever its own setting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
     /// Excluded from snapshot recall.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_safe: bool,
@@ -173,9 +183,18 @@ pub struct SlotSnapshot {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ChainSnapshot {
     pub chain: ChainId,
-    pub gain_db: f32,
+    /// Absent in snapshots taken before chains had an input gain; recalling
+    /// one of those leaves the input gain alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_gain_db: Option<f32>,
+    #[serde(alias = "gain_db")]
+    pub output_gain_db: f32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mute: bool,
+    /// Absent in snapshots taken before chains could be bypassed; recalling
+    /// one of those leaves the chain bypass alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<bool>,
     #[serde(default)]
     pub slots: Vec<SlotSnapshot>,
 }
@@ -343,8 +362,10 @@ mod tests {
                 id: ChainId(1),
                 name: "Lead Vox".into(),
                 channels: 1,
-                gain_db: -3.0,
+                input_gain_db: 6.0,
+                output_gain_db: -3.0,
                 mute: false,
+                bypass: false,
                 snapshot_safe: false,
                 slots: vec![SlotState {
                     id: SlotId(2),
@@ -379,14 +400,23 @@ mod tests {
                     to: Dest::Hardware { channel: 1 },
                     gain_db: -6.0,
                 },
+                Route::new(
+                    Source::Hardware { channel: 1 },
+                    Dest::Sidechain {
+                        slot: SlotId(2),
+                        channel: 0,
+                    },
+                ),
             ],
             snapshots: vec![Snapshot {
                 id: SnapshotId(3),
                 name: "Verse".into(),
                 chains: vec![ChainSnapshot {
                     chain: ChainId(1),
-                    gain_db: -3.0,
+                    input_gain_db: Some(6.0),
+                    output_gain_db: -3.0,
                     mute: false,
+                    bypass: None,
                     slots: vec![SlotSnapshot {
                         slot: SlotId(2),
                         bypass: false,
@@ -405,9 +435,33 @@ mod tests {
         };
         let json = session.to_json().unwrap();
         assert!(json.contains("\"au\""), "{json}");
+        assert!(json.contains("\"sidechain\""), "{json}");
         let back = Session::from_json(&json).unwrap();
         assert_eq!(back, session);
         assert_eq!(back.max_id(), 4);
+    }
+
+    #[test]
+    fn sessions_from_before_the_two_gains_still_open() {
+        // Version 1 had one gain per chain, a fader after the plugins.
+        let old = r#"{
+            "version": 1,
+            "chains": [{"id": 1, "name": "Vox", "channels": 2, "gain_db": -4.5}],
+            "snapshots": [{"id": 2, "name": "Verse",
+                           "chains": [{"chain": 1, "gain_db": -9.0}]}]
+        }"#;
+        let session = Session::from_json(old).unwrap();
+        // It becomes the output gain; the input gain starts at unity.
+        assert_eq!(session.chains[0].output_gain_db, -4.5);
+        assert_eq!(session.chains[0].input_gain_db, 0.0);
+        // Its snapshots never stored an input gain, and say so.
+        let snapshot = &session.snapshots[0].chains[0];
+        assert_eq!(snapshot.output_gain_db, -9.0);
+        assert_eq!(snapshot.input_gain_db, None);
+        // Saved again, it uses the new names.
+        let json = session.to_json().unwrap();
+        assert!(json.contains("output_gain_db"), "{json}");
+        assert!(!json.contains("\"gain_db\""), "{json}");
     }
 
     #[test]

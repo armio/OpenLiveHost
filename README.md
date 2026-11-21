@@ -17,8 +17,19 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 
 ## What it does
 
-- **Chains** — a row of plugins with a fader, mute and meters. Mono, stereo
-  or up to 64 channels wide.
+- **Chains** — a row of plugins with a gain before them and a gain after
+  them, a level meter at each end, a mute, and a bypass that takes every
+  plugin out at once (each keeps its own bypass for when the chain goes back
+  in). Mono, stereo or up to 64 channels wide.
+- **Every plugin, at a glance** — a power button that bypasses it, meters
+  for the level going in and the level coming out, and the latency it adds
+  in milliseconds. Under the plugins, the chain's total plugin latency. A
+  bypassed plugin is passed around, so its latency is struck through and
+  left out of the total.
+- **Sidechains** — a plugin with a sidechain input (a compressor's key, a
+  ducker, a gate) can be fed from any other chain or straight from hardware
+  inputs. It is one choice in the plugin's menu; a connection that would
+  feed a chain back into itself is not offered.
 - **Routing** — patch any hardware input or chain output to any chain input
   or hardware output. Chains can feed other chains, so buses, parallel
   processing and effect returns are just routes. Feedback loops are refused.
@@ -30,16 +41,17 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   that crashes the scan is skipped from then on instead of taking the host
   down at every launch.
 - **Snapshots** — store and recall the parameters of every plugin plus
-  faders, mutes and bypasses. Recall is by parameter (glitch-free, the
+  gains, mutes and bypasses. Recall is by parameter (glitch-free, the
   default) or by full plugin state. Any chain or plugin can be made
   snapshot-safe.
 - **Cue list** — a running order of snapshots with a big GO button.
-- **MIDI control** — MIDI learn for faders, mutes, bypasses, plugin
+- **MIDI control** — MIDI learn for gains, mutes, bypasses, plugin
   parameters, snapshot recall, cues and tap tempo. Controllers plugged in
   mid-session are picked up automatically.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
-  and buffer size give you. Plugin latency is shown per chain.
+  and buffer size give you. Each plugin shows the latency it adds, and each
+  chain the total.
 - **CPU timeline** — DSP load is recorded for the whole session, not just
   shown as a number: the average and the worst single block of every 100 ms,
   measured on the audio thread and kept for up to twelve hours. Dropouts,
@@ -49,12 +61,16 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   one buffer, in milliseconds, next to the slowest recent buffer and how long
   a buffer lasts: the headroom as a time, not just a percentage.
 - **Built for a show** — the audio thread never waits on the interface:
-  edits are compiled off to the side and swapped in. Bypass crossfades, fader
-  moves ramp, and a plugin that outputs garbage (NaN) has its chain silenced
+  edits are compiled off to the side and swapped in. Bypass crossfades, gain
+  changes ramp, and a plugin that outputs garbage (NaN) has its chain silenced
   for that block instead of reaching the PA. Sessions are saved atomically; a
   session opened on a machine missing a plugin keeps that plugin's settings.
-- **Utilities included** — trim/polarity, an alignment delay and a tone/pink
-  noise generator.
+- **Made for a touch screen** — everything that is pressed is at least a
+  fingertip (44 points) high, with room around it. Nothing needs a hover, a
+  right-click or a double-click: each of those is a shortcut for something
+  that also has a button or a menu. A mouse and a keyboard work as before.
+- **Utilities included** — trim/polarity, an alignment delay, a ducker and a
+  tone/pink noise generator.
 
 ## Running it
 
@@ -97,39 +113,75 @@ Notes for macOS:
 
 ## Using it
 
-1. **Chain → Add stereo chain** (or mono). Pick its input and output at the
-   top and bottom of the strip.
-2. Click the chain's name to select it, then **double-click a plugin** in the
-   list on the left to add it. Click a plugin's name to open its editor; its
-   dot bypasses it; its `…` menu reorders or removes it.
-3. Set things up for a song, type a name under *Snapshots* and press
-   **Store new**. Double-click a snapshot to recall it.
-4. Right-click a snapshot → *Add to cue list*, then step through the show
-   with **GO**.
-5. Most controls have *MIDI learn* in their menu (right-click a parameter,
-   snapshot, GO or TAP): choose it and move a control.
+1. **Chain → Add stereo chain** (or mono). The block at the top of the strip
+   is its input and the one at the bottom its output: each shows what it is
+   patched to, its gain, and the level there. Press *IN* or *OUT* to patch
+   it to the hardware.
+2. **Set a gain** by dragging sideways anywhere on its block (hold Shift for
+   fine steps), or press the figure for buttons that step by 1 dB or 0.1 dB
+   and return to 0 dB.
+3. Press **Add plugin** on the chain and pick one from the list that opens
+   (type to search). The plugin list on the left does the same for the
+   selected chain: press the `+` beside a plugin. Press a plugin's name to
+   open its editor; its power button bypasses it (so does *Bypass* in its
+   `⋯` menu, which also reorders and removes it). Under its name are its IN
+   and OUT meters and the latency it adds; under the plugins, the chain's
+   total.
+4. **Key a plugin from somewhere else** with *Sidechain* in its `⋯` menu:
+   pick a chain or a hardware input. The plugin then shows where its key
+   comes from under its name. Not connected, it listens to its own chain.
+5. **Bypass a whole chain** with **Bypass** at the foot of the strip (or
+   *Bypass chain* in its `⋯` menu, or a MIDI control). Every plugin is
+   taken out, crossfaded like a plugin's own bypass; the gains and the mute
+   still apply. Snapshots store it.
+6. Set things up for a song, type a name under *Snapshots* and press
+   **Store**. Select a snapshot and press **Recall**; a green light marks the
+   one recalled last.
+7. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
+   with **GO**. The button says which cue it is about to fire.
+8. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
+   parameter, snapshot or the cue list, and the panel of a gain): choose it
+   and move a control.
 
-For buses and sends, open *Setup → Routing matrix*.
+For buses and sends, open *Setup → Routing matrix*. A plugin's sidechain is a
+destination there too, for anything the menu does not offer.
+
+The header shows the state of the rig at a glance: the audio device, the
+processor load, dropouts, MIDI inputs and the tempo. Each is a light with a
+word beside it, and each can be clicked: for the audio settings, the CPU
+timeline, to reset the dropout count, for the MIDI assignments.
+
+Removing a chain or a plugin, deleting a snapshot and replacing a session
+with unsaved changes ask first: none of them can be undone.
+
+Everything can be reached with Tab; a gain whose figure has the keyboard
+moves with the arrow keys (Shift for tenths, Home for 0 dB). ⌘+ and ⌘− zoom the whole window, for a screen that is further
+away. [docs/DESIGN.md](docs/DESIGN.md) describes how the interface is put
+together.
 
 ### The CPU timeline
 
 ![The CPU timeline](docs/cpu-timeline.png)
 
-The strip along the bottom is a recording of DSP load. The solid bars are
-the average; the lighter bars above them are the worst single block in that
-stretch of time, which is what causes a dropout. Blue markers are snapshot
-recalls and cues, red ones are dropouts reported by the audio device.
+The strip along the bottom is a recording of DSP load. The bright bars are
+the average; the dimmer bars above them are the worst single block in that
+stretch of time, which is what causes a dropout. They stay plain while there
+is headroom and turn amber, then red, as a block gets close to its limit.
+White markers are snapshot recalls and cues, red ones are dropouts reported
+by the audio device.
 
-- **Drag** the graph to look back in time; double-click or press *live* to
-  return to the present.
-- **Scroll** over it to zoom, or pick a range: 1 m, 5 m, 30 m, 2 h, all.
-- *fit* scales the vertical axis to what is on screen instead of 0–100 %.
+- **Drag** the graph to look back in time; double-click or press *Live* to
+  return to the present. The light beside *Live* is lit while the graph
+  follows the present.
+- **Scroll** over it to zoom, or pick a range: 1 m, 5 m, 30 m, 2 h, All.
+- *Fit* scales the vertical axis to what is on screen instead of 0–100 %.
 - The figures above the graph (average, peak and when it happened) describe
   what is currently in view.
-- *export…* saves the whole recording as a CSV file.
+- *Export…* saves the whole recording as a CSV file.
+- Drag the top edge of the strip to make it taller.
 
-Click the load bar in the top bar to hide or show it. Recording continues
-either way, and survives audio device restarts.
+Click *CPU* in the header to hide or show it. Recording continues either
+way, and survives audio device restarts.
 
 ### Processing time
 
@@ -196,7 +248,8 @@ in version control and fixed by hand. See
 | [`olh-test-vst3`](crates/olh-test-vst3) | A small VST3 plugin the host is tested against. |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the threading model
-and how to add a plugin format.
+and how to add a plugin format; [docs/DESIGN.md](docs/DESIGN.md) the look of
+the interface and the rules it follows.
 
 ```bash
 cargo test --workspace
@@ -218,7 +271,7 @@ Roughly in order:
 - Spreading chains across CPU cores
 - A signed `.app` bundle
 - Separate input and output devices without a manual Aggregate Device
-- Sidechain inputs, per-route send levels in the interface
+- Per-route send levels in the interface
 - MIDI output and OSC control
 - Undo, session autosave and backups
 - Windows and Linux audio backends (the engine already builds there)

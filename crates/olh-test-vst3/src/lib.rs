@@ -12,6 +12,11 @@
 //! It accepts mono or stereo (input and output alike), saves and restores
 //! its state, and reports a fixed latency so the host's latency plumbing
 //! has something to read.
+//!
+//! It also has a sidechain: an auxiliary input bus, mono by default, off by
+//! default. While the host has it switched on, the first sidechain channel
+//! is added to every output channel, so a test can see exactly what the
+//! plugin was given.
 
 #![allow(non_snake_case)]
 #![allow(clippy::missing_safety_doc)]
@@ -113,6 +118,10 @@ struct Processor {
     gain: AtomicU64,
     mute: AtomicBool,
     channels: AtomicU32,
+    /// Channels of the sidechain bus.
+    key_channels: AtomicU32,
+    /// Whether the host switched the sidechain bus on.
+    key_active: AtomicBool,
     /// Set once `initialize` received a working host application.
     host_named: AtomicBool,
 }
@@ -127,12 +136,22 @@ impl Processor {
             gain: AtomicU64::new(0.5_f64.to_bits()),
             mute: AtomicBool::new(false),
             channels: AtomicU32::new(2),
+            key_channels: AtomicU32::new(1),
+            key_active: AtomicBool::new(false),
             host_named: AtomicBool::new(false),
         }
     }
 
     fn arrangement(&self) -> SpeakerArrangement {
         if self.channels.load(Ordering::Relaxed) == 1 {
+            SpeakerArr::kMono
+        } else {
+            SpeakerArr::kStereo
+        }
+    }
+
+    fn key_arrangement(&self) -> SpeakerArrangement {
+        if self.key_channels.load(Ordering::Relaxed) == 1 {
             SpeakerArr::kMono
         } else {
             SpeakerArr::kStereo
@@ -169,11 +188,14 @@ impl IComponentTrait for Processor {
         kResultOk
     }
 
-    unsafe fn getBusCount(&self, media_type: MediaType, _dir: BusDirection) -> i32 {
-        if media_type == MediaTypes_::kAudio as MediaType {
-            1
-        } else {
+    unsafe fn getBusCount(&self, media_type: MediaType, dir: BusDirection) -> i32 {
+        if media_type != MediaTypes_::kAudio as MediaType {
             0
+        } else if dir == BusDirections_::kInput as BusDirection {
+            // Main and sidechain.
+            2
+        } else {
+            1
         }
     }
 
@@ -184,21 +206,25 @@ impl IComponentTrait for Processor {
         index: i32,
         bus: *mut BusInfo,
     ) -> tresult {
-        if media_type != MediaTypes_::kAudio as MediaType || index != 0 {
+        let is_input = dir == BusDirections_::kInput as BusDirection;
+        let is_key = is_input && index == 1;
+        if media_type != MediaTypes_::kAudio as MediaType || !(index == 0 || is_key) {
             return kInvalidArgument;
         }
         let bus = &mut *bus;
         bus.mediaType = media_type;
         bus.direction = dir;
-        bus.channelCount = self.channels.load(Ordering::Relaxed) as i32;
-        let name = if dir == BusDirections_::kInput as BusDirection {
-            "Input"
+        if is_key {
+            bus.channelCount = self.key_channels.load(Ordering::Relaxed) as i32;
+            copy_wstring("Sidechain", &mut bus.name);
+            bus.busType = BusTypes_::kAux as BusType;
+            bus.flags = 0;
         } else {
-            "Output"
-        };
-        copy_wstring(name, &mut bus.name);
-        bus.busType = BusTypes_::kMain as BusType;
-        bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+            bus.channelCount = self.channels.load(Ordering::Relaxed) as i32;
+            copy_wstring(if is_input { "Input" } else { "Output" }, &mut bus.name);
+            bus.busType = BusTypes_::kMain as BusType;
+            bus.flags = BusInfo_::BusFlags_::kDefaultActive as u32;
+        }
         kResultOk
     }
 
@@ -212,11 +238,17 @@ impl IComponentTrait for Processor {
 
     unsafe fn activateBus(
         &self,
-        _media_type: MediaType,
-        _dir: BusDirection,
-        _index: i32,
-        _state: TBool,
+        media_type: MediaType,
+        dir: BusDirection,
+        index: i32,
+        state: TBool,
     ) -> tresult {
+        if media_type == MediaTypes_::kAudio as MediaType
+            && dir == BusDirections_::kInput as BusDirection
+            && index == 1
+        {
+            self.key_active.store(state != 0, Ordering::Relaxed);
+        }
         kResultOk
     }
 
@@ -260,28 +292,42 @@ impl IAudioProcessorTrait for Processor {
         outputs: *mut SpeakerArrangement,
         num_outs: i32,
     ) -> tresult {
-        if num_ins != 1 || num_outs != 1 || *inputs != *outputs {
+        // Hosts describe either the main buses alone or every bus.
+        if !(1..=2).contains(&num_ins) || num_outs != 1 || *inputs != *outputs {
             return kResultFalse;
         }
-        let channels = match *inputs {
-            SpeakerArr::kMono => 1,
-            SpeakerArr::kStereo => 2,
-            _ => return kResultFalse,
+        let count = |arrangement: SpeakerArrangement| match arrangement {
+            SpeakerArr::kMono => Some(1),
+            SpeakerArr::kStereo => Some(2),
+            _ => None,
         };
+        let Some(channels) = count(*inputs) else {
+            return kResultFalse;
+        };
+        if num_ins == 2 {
+            let Some(key) = count(*inputs.add(1)) else {
+                return kResultFalse;
+            };
+            self.key_channels.store(key, Ordering::Relaxed);
+        }
         self.channels.store(channels, Ordering::Relaxed);
         kResultTrue
     }
 
     unsafe fn getBusArrangement(
         &self,
-        _dir: BusDirection,
+        dir: BusDirection,
         index: i32,
         arr: *mut SpeakerArrangement,
     ) -> tresult {
-        if index != 0 {
+        let is_key = dir == BusDirections_::kInput as BusDirection && index == 1;
+        if is_key {
+            *arr = self.key_arrangement();
+        } else if index == 0 {
+            *arr = self.arrangement();
+        } else {
             return kInvalidArgument;
         }
-        *arr = self.arrangement();
         kResultOk
     }
 
@@ -342,14 +388,26 @@ impl IAudioProcessorTrait for Processor {
             (f64::from_bits(self.gain.load(Ordering::Relaxed)) * 2.0) as f32
         };
 
+        // The key: the first channel of the sidechain bus, while it is on.
+        let key: Option<&[f32]> = if self.key_active.load(Ordering::Relaxed) && data.numInputs >= 2
+        {
+            let bus = &*data.inputs.add(1);
+            (bus.numChannels > 0).then(|| {
+                let channels = slice::from_raw_parts(bus.__field0.channelBuffers32, 1);
+                slice::from_raw_parts(channels[0], frames)
+            })
+        } else {
+            None
+        };
+
         let mut peak = 0.0_f32;
         let ins = slice::from_raw_parts(input.__field0.channelBuffers32, channels);
         let outs = slice::from_raw_parts(output.__field0.channelBuffers32, channels);
         for ch in 0..channels {
             let source = slice::from_raw_parts(ins[ch], frames);
             let target = slice::from_raw_parts_mut(outs[ch], frames);
-            for (t, s) in target.iter_mut().zip(source) {
-                *t = *s * gain;
+            for (frame, (t, s)) in target.iter_mut().zip(source).enumerate() {
+                *t = *s * gain + key.map_or(0.0, |key| key[frame]);
                 peak = peak.max(t.abs());
             }
         }

@@ -20,6 +20,9 @@ pub struct AppSettings {
     /// Whether the CPU timeline panel is shown.
     #[serde(default = "shown")]
     pub show_cpu_timeline: bool,
+    /// Whether the plugin list beside the chains is shown.
+    #[serde(default = "shown")]
+    pub show_plugin_list: bool,
 }
 
 fn shown() -> bool {
@@ -34,6 +37,7 @@ impl Default for AppSettings {
             buffer_size: None,
             last_session: None,
             show_cpu_timeline: true,
+            show_plugin_list: true,
         }
     }
 }

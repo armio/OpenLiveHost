@@ -5,7 +5,7 @@
 //! with the audio thread goes through lock-free queues and atomics, so no
 //! method here ever blocks audio, and nothing here is ever blocked by audio.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::graph::{
-    AudioConfig, ChainShared, EngineShared, Graph, GraphChain, MixSource, MixSourceKind, RtCommand,
-    RtMessage, RtProcessor, SlotShared,
+    AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphSlot, MixSource, MixSourceKind,
+    RtCommand, RtMessage, RtProcessor, SlotShared,
 };
 use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
@@ -26,7 +26,7 @@ use crate::session::{
     Blob, ChainId, ChainSnapshot, ChainState, Cue, CueId, Dest, ParamValue, RecallMode, Route,
     Session, SlotId, SlotSnapshot, SlotState, Snapshot, SnapshotId, Source, SESSION_VERSION,
 };
-use crate::util::{db_to_gain, fader_to_db, MAX_FADER_DB, MIN_DB};
+use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, AtomicF32};
 
 /// Widest chain the engine supports.
 pub const MAX_CHAIN_CHANNELS: usize = 64;
@@ -109,6 +109,8 @@ pub struct Slot {
     restarting: bool,
     error: Option<String>,
     latency: u32,
+    /// Sidechain channels the plugin offers on a chain of this width.
+    sidechain_inputs: usize,
 }
 
 impl Slot {
@@ -126,6 +128,7 @@ impl Slot {
             restarting: false,
             error: None,
             latency: 0,
+            sidechain_inputs: 0,
         }
     }
 
@@ -168,6 +171,26 @@ impl Slot {
     /// Reported processing latency in samples.
     pub fn latency(&self) -> u32 {
         self.latency
+    }
+
+    /// How many channels of sidechain signal the plugin can take here.
+    /// 0 means it has no sidechain input.
+    pub fn sidechain_inputs(&self) -> usize {
+        self.sidechain_inputs
+    }
+
+    /// Sidechain channels the plugin is running with: 0 unless something is
+    /// connected to its sidechain.
+    fn sidechain_width(&self) -> usize {
+        self.shared.as_ref().map_or(0, |shared| shared.sidechain)
+    }
+
+    /// Ask the plugin how wide its sidechain is on a chain `channels` wide.
+    fn probe_sidechain(&mut self, channels: usize) {
+        self.sidechain_inputs = match self.instance.as_mut() {
+            Some(instance) => instance.sidechain_channels(channels),
+            None => 0,
+        };
     }
 
     /// Direct access to the plugin, e.g. to open its editor.
@@ -214,7 +237,11 @@ impl Slot {
         }
     }
 
-    fn activate(&mut self, channels: usize, config: &AudioConfig) {
+    /// Activate the plugin. `keyed` says whether anything is connected to
+    /// its sidechain: only then is it activated with one.
+    fn activate(&mut self, channels: usize, config: &AudioConfig, keyed: bool) {
+        self.probe_sidechain(channels);
+        let sidechain = if keyed { self.sidechain_inputs } else { 0 };
         let Some(instance) = self.instance.as_mut() else {
             return;
         };
@@ -222,6 +249,7 @@ impl Slot {
             sample_rate: config.sample_rate,
             max_block: config.max_block,
             channels,
+            sidechain_channels: sidechain,
         });
         match result {
             Ok(processor) => {
@@ -229,6 +257,7 @@ impl Slot {
                     self.id,
                     processor,
                     channels,
+                    sidechain,
                     config.max_block,
                     config.sample_rate,
                     self.bypass,
@@ -268,13 +297,16 @@ impl Slot {
     }
 }
 
-/// A serial chain of plugins with a fader and meters.
+/// A serial chain of plugins with a gain before them, a gain after, and
+/// meters at both ends.
 pub struct Chain {
     id: ChainId,
     name: String,
     channels: usize,
-    gain_db: f32,
+    input_gain_db: f32,
+    output_gain_db: f32,
     mute: bool,
+    bypass: bool,
     snapshot_safe: bool,
     slots: Vec<Slot>,
     shared: Option<Arc<ChainShared>>,
@@ -293,12 +325,24 @@ impl Chain {
         self.channels
     }
 
-    pub fn gain_db(&self) -> f32 {
-        self.gain_db
+    /// Gain applied before the first plugin, in dB.
+    pub fn input_gain_db(&self) -> f32 {
+        self.input_gain_db
+    }
+
+    /// Gain applied after the last plugin, in dB.
+    pub fn output_gain_db(&self) -> f32 {
+        self.output_gain_db
     }
 
     pub fn mute(&self) -> bool {
         self.mute
+    }
+
+    /// Whether every plugin of the chain is bypassed, whatever its own
+    /// setting. The gains and the mute still apply.
+    pub fn bypass(&self) -> bool {
+        self.bypass
     }
 
     pub fn snapshot_safe(&self) -> bool {
@@ -310,7 +354,12 @@ impl Chain {
     }
 
     /// Sum of the latencies of all active, non-bypassed plugins, in samples.
+    /// Nothing while the chain is bypassed: bypass passes the signal on
+    /// without delaying it.
     pub fn latency(&self) -> u32 {
+        if self.bypass {
+            return 0;
+        }
         self.slots
             .iter()
             .filter(|s| s.is_active() && !s.bypass)
@@ -322,8 +371,10 @@ impl Chain {
         self.shared = Some(ChainShared::new(
             self.channels,
             config.max_block,
-            db_to_gain(self.gain_db),
+            chain_gain(self.input_gain_db),
+            chain_gain(self.output_gain_db),
             self.mute,
+            self.bypass,
         ));
     }
 }
@@ -331,10 +382,43 @@ impl Chain {
 /// Peak levels of a chain since they were last read. Linear, per channel.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChainMeters {
+    /// What the first plugin is given: after the input gain.
     pub input: Vec<f32>,
+    /// What leaves the chain: after the output gain and mute.
     pub output: Vec<f32>,
     /// Number of blocks silenced because a plugin produced invalid samples.
     pub faults: u32,
+    /// Each running plugin, in chain order.
+    pub plugins: Vec<PluginMeters>,
+}
+
+/// Peak levels into and out of one plugin since they were last read.
+/// Linear, per chain channel. A bypassed plugin's output is its input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginMeters {
+    pub slot: SlotId,
+    pub input: Vec<f32>,
+    pub output: Vec<f32>,
+}
+
+/// Where a plugin's sidechain can be fed from, as one choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidechainSource {
+    /// Consecutive hardware inputs starting here.
+    Hardware(u32),
+    /// The output of another chain.
+    Chain(ChainId),
+}
+
+/// How a plugin's sidechain is fed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidechainPatch {
+    /// Nothing is connected: the plugin listens to its own input.
+    None,
+    /// Fed the way [`Engine::set_sidechain`] connects this source.
+    From(SidechainSource),
+    /// Connected in some other way (see the routing matrix).
+    Custom,
 }
 
 /// How a chain's hardware input or output is patched.
@@ -413,6 +497,8 @@ pub struct Engine {
     snapshots: Vec<Snapshot>,
     cues: Vec<Cue>,
     current_cue: Option<usize>,
+    /// The snapshot recalled last, by any route.
+    last_recalled: Option<SnapshotId>,
     mappings: Vec<MidiMapping>,
     learn: Option<ControlTarget>,
     recall_mode: RecallMode,
@@ -441,6 +527,7 @@ impl Engine {
             snapshots: Vec::new(),
             cues: Vec::new(),
             current_cue: None,
+            last_recalled: None,
             mappings: Vec::new(),
             learn: None,
             recall_mode: RecallMode::default(),
@@ -472,11 +559,12 @@ impl Engine {
         assert!(config.max_block > 0, "max_block must be positive");
         assert!(config.sample_rate > 0.0, "sample_rate must be positive");
         self.config = Some(config);
+        let keyed = self.keyed_slots();
         for chain in &mut self.chains {
             chain.make_shared(&config);
             let channels = chain.channels;
             for slot in &mut chain.slots {
-                slot.activate(channels, &config);
+                slot.activate(channels, &config, keyed.contains(&slot.id));
             }
         }
         let (command_tx, command_rx) = RingBuffer::new(16);
@@ -752,8 +840,10 @@ impl Engine {
             id,
             name: name.into(),
             channels: channels.clamp(1, MAX_CHAIN_CHANNELS),
-            gain_db: 0.0,
+            input_gain_db: 0.0,
+            output_gain_db: 0.0,
             mute: false,
+            bypass: false,
             snapshot_safe: false,
             slots: Vec::new(),
             shared: None,
@@ -777,9 +867,15 @@ impl Engine {
         self.routes.retain(|r| {
             !matches!(r.from, Source::Chain { chain, .. } if chain == id)
                 && !matches!(r.to, Dest::Chain { chain, .. } if chain == id)
+                && !matches!(r.to, Dest::Sidechain { slot, .. } if slot_ids.contains(&slot))
         });
+        // A plugin elsewhere may have been keyed from this chain.
+        self.sync_sidechains();
         self.mappings.retain(|m| match m.target {
-            ControlTarget::ChainGain { chain } | ControlTarget::ChainMute { chain } => chain != id,
+            ControlTarget::ChainInputGain { chain }
+            | ControlTarget::ChainOutputGain { chain }
+            | ControlTarget::ChainMute { chain }
+            | ControlTarget::ChainBypass { chain } => chain != id,
             ControlTarget::SlotBypass { slot } | ControlTarget::Param { slot, .. } => {
                 !slot_ids.contains(&slot)
             }
@@ -812,16 +908,35 @@ impl Engine {
         Ok(())
     }
 
-    pub fn set_chain_gain_db(&mut self, id: ChainId, gain_db: f32) -> Result<(), EngineError> {
+    /// Set the gain applied before a chain's plugins, in dB. The bottom of
+    /// the range is silence.
+    pub fn set_chain_input_gain_db(
+        &mut self,
+        id: ChainId,
+        gain_db: f32,
+    ) -> Result<(), EngineError> {
         let index = self.chain_index(id)?;
         let chain = &mut self.chains[index];
-        chain.gain_db = if gain_db.is_finite() {
-            gain_db.clamp(MIN_DB, MAX_FADER_DB)
-        } else {
-            MIN_DB
-        };
+        chain.input_gain_db = clamp_gain_db(gain_db);
         if let Some(shared) = &chain.shared {
-            shared.gain.set(db_to_gain(chain.gain_db));
+            shared.input_gain.set(chain_gain(chain.input_gain_db));
+        }
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Set the gain applied after a chain's plugins, in dB. The bottom of
+    /// the range is silence.
+    pub fn set_chain_output_gain_db(
+        &mut self,
+        id: ChainId,
+        gain_db: f32,
+    ) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = &mut self.chains[index];
+        chain.output_gain_db = clamp_gain_db(gain_db);
+        if let Some(shared) = &chain.shared {
+            shared.output_gain.set(chain_gain(chain.output_gain_db));
         }
         self.modified = true;
         Ok(())
@@ -833,6 +948,19 @@ impl Engine {
         chain.mute = mute;
         if let Some(shared) = &chain.shared {
             shared.mute.store(mute, Ordering::Relaxed);
+        }
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Bypass every plugin of a chain, or put them back in. Each plugin keeps
+    /// its own bypass, which applies again when the chain is put back in.
+    pub fn set_chain_bypass(&mut self, id: ChainId, bypass: bool) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = &mut self.chains[index];
+        chain.bypass = bypass;
+        if let Some(shared) = &chain.shared {
+            shared.bypass.store(bypass, Ordering::Relaxed);
         }
         self.modified = true;
         Ok(())
@@ -859,31 +987,59 @@ impl Engine {
             Self::take_out_of_graph(slot, &mut self.retired);
         }
         chain.channels = channels;
-        if let Some(config) = config {
-            chain.make_shared(&config);
-            for slot in &mut chain.slots {
-                if !slot.restarting && slot.shared.is_none() {
-                    slot.activate(channels, &config);
-                }
-            }
+        // A plugin's sidechain may be narrower on the new width.
+        let mut sidechains: Vec<(SlotId, u32)> = Vec::new();
+        for slot in &mut chain.slots {
+            slot.probe_sidechain(channels);
+            sidechains.push((slot.id, slot.sidechain_inputs as u32));
         }
         let limit = channels as u32;
         self.routes.retain(|r| {
             !matches!(r.from, Source::Chain { chain, channel } if chain == id && channel >= limit)
                 && !matches!(r.to, Dest::Chain { chain, channel } if chain == id && channel >= limit)
+                && !matches!(
+                    r.to,
+                    Dest::Sidechain { slot, channel }
+                        if sidechains.iter().any(|(id, width)| *id == slot && channel >= *width)
+                )
         });
+        let keyed = self.keyed_slots();
+        let chain = &mut self.chains[index];
+        if let Some(config) = config {
+            chain.make_shared(&config);
+            for slot in &mut chain.slots {
+                if !slot.restarting && slot.shared.is_none() {
+                    slot.activate(channels, &config, keyed.contains(&slot.id));
+                }
+            }
+        }
+        self.sync_sidechains();
         self.modified = true;
         self.commit();
         Ok(())
     }
 
-    /// Read and reset the peak meters of a chain.
+    /// Read and reset the peak meters of a chain and of its plugins.
     pub fn take_meters(&self, id: ChainId) -> Option<ChainMeters> {
-        let shared = self.chain(id)?.shared.as_ref()?;
+        let chain = self.chain(id)?;
+        let shared = chain.shared.as_ref()?;
+        let take = |peaks: &[AtomicF32]| peaks.iter().map(|p| p.swap(0.0)).collect();
         Some(ChainMeters {
-            input: shared.input_peaks.iter().map(|p| p.swap(0.0)).collect(),
-            output: shared.output_peaks.iter().map(|p| p.swap(0.0)).collect(),
+            input: take(&shared.input_peaks),
+            output: take(&shared.output_peaks),
             faults: shared.faults.load(Ordering::Relaxed),
+            plugins: chain
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let shared = slot.shared.as_ref()?;
+                    Some(PluginMeters {
+                        slot: slot.id,
+                        input: take(&shared.input_peaks),
+                        output: take(&shared.output_peaks),
+                    })
+                })
+                .collect(),
         })
     }
 
@@ -928,8 +1084,10 @@ impl Engine {
         let mut slot = Slot::new(id, instance.descriptor().clone());
         slot.instance = Some(instance);
         let channels = self.chains[ci].channels;
+        slot.probe_sidechain(channels);
         if let Some(config) = self.config {
-            slot.activate(channels, &config);
+            // Nothing can be connected to a new plugin's sidechain yet.
+            slot.activate(channels, &config, false);
         }
         let slots = &mut self.chains[ci].slots;
         let index = index.unwrap_or(slots.len()).min(slots.len());
@@ -943,6 +1101,8 @@ impl Engine {
         let (ci, si) = self.slot_pos(id)?;
         let slot = self.chains[ci].slots.remove(si);
         self.retire_slot(slot);
+        self.routes
+            .retain(|r| !matches!(r.to, Dest::Sidechain { slot, .. } if slot == id));
         self.mappings.retain(|m| {
             !matches!(
                 m.target,
@@ -963,19 +1123,45 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let (ci, si) = self.slot_pos(id)?;
         let to_ci = self.chain_index(to_chain)?;
+        if ci != to_ci {
+            // Its sidechain must not end up fed, directly or through other
+            // chains, by the chain it is moving into.
+            let looped = self.routes.iter().any(|r| match (r.from, r.to) {
+                (Source::Chain { chain: from, .. }, Dest::Sidechain { slot, .. }) if slot == id => {
+                    from == to_chain || self.reaches(to_chain, from)
+                }
+                _ => false,
+            });
+            if looped {
+                return Err(EngineError::InvalidRoute(
+                    "its sidechain is fed from that chain: moving it there would create a \
+                     feedback loop"
+                        .into(),
+                ));
+            }
+        }
+        let keyed = self.is_keyed(id);
         let mut slot = self.chains[ci].slots.remove(si);
-        if self.chains[ci].channels != self.chains[to_ci].channels {
-            // Different width: the plugin has to be re-activated.
+        let channels = self.chains[to_ci].channels;
+        if self.chains[ci].channels != channels {
+            // Different width: the plugin has to be re-activated, and its
+            // sidechain may be narrower there.
             Self::take_out_of_graph(&mut slot, &mut self.retired);
+            slot.probe_sidechain(channels);
+            let width = slot.sidechain_inputs as u32;
+            self.routes.retain(|r| {
+                !matches!(r.to, Dest::Sidechain { slot, channel } if slot == id && channel >= width)
+            });
             if let (Some(config), false, true) =
                 (self.config, slot.restarting, slot.shared.is_none())
             {
-                slot.activate(self.chains[to_ci].channels, &config);
+                slot.activate(channels, &config, keyed);
             }
         }
         let slots = &mut self.chains[to_ci].slots;
         let to_index = to_index.min(slots.len());
         slots.insert(to_index, slot);
+        self.sync_sidechains();
         self.modified = true;
         self.commit();
         Ok(())
@@ -1005,11 +1191,12 @@ impl Engine {
         let (ci, si) = self.slot_pos(id)?;
         let channels = self.chains[ci].channels;
         let config = self.config;
+        let keyed = self.is_keyed(id);
         let slot = &mut self.chains[ci].slots[si];
         Self::take_out_of_graph(slot, &mut self.retired);
         if let (Some(config), false, true) = (config, slot.restarting, slot.shared.is_none()) {
             // It was not active (earlier activation failed): just try again.
-            slot.activate(channels, &config);
+            slot.activate(channels, &config, keyed);
         }
         self.commit();
         Ok(())
@@ -1077,13 +1264,14 @@ impl Engine {
                         continue;
                     };
                     let channels = self.chains[ci].channels;
+                    let keyed = self.is_keyed(entry.slot);
                     let slot = &mut self.chains[ci].slots[si];
                     if let (Some(processor), Some(instance)) = (processor, slot.instance.as_mut()) {
                         instance.deactivate(processor);
                     }
                     slot.restarting = false;
                     if let (true, Some(config)) = (reactivate, self.config) {
-                        slot.activate(channels, &config);
+                        slot.activate(channels, &config, keyed);
                         self.events
                             .push(EngineEvent::PluginRestarted { slot: entry.slot });
                         changed = true;
@@ -1152,6 +1340,24 @@ impl Engine {
         &self.routes
     }
 
+    /// The chain a destination belongs to, if it is part of one.
+    fn dest_chain(&self, dest: Dest) -> Option<ChainId> {
+        match dest {
+            Dest::Hardware { .. } => None,
+            Dest::Chain { chain, .. } => Some(chain),
+            Dest::Sidechain { slot, .. } => self.chain_of(slot),
+        }
+    }
+
+    /// The chain-to-chain dependency a route creates, if any: the second
+    /// chain cannot be processed before the first.
+    fn dependency(&self, route: &Route) -> Option<(ChainId, ChainId)> {
+        match route.from {
+            Source::Chain { chain: from, .. } => Some((from, self.dest_chain(route.to)?)),
+            Source::Hardware { .. } => None,
+        }
+    }
+
     fn validate_route(&self, route: &Route) -> Result<(), EngineError> {
         let check = |chain: ChainId, channel: u32| -> Result<(), EngineError> {
             let c = self.chain(chain).ok_or_else(|| {
@@ -1169,12 +1375,26 @@ impl Engine {
         if let Source::Chain { chain, channel } = route.from {
             check(chain, channel)?;
         }
-        if let Dest::Chain { chain, channel } = route.to {
-            check(chain, channel)?;
+        match route.to {
+            Dest::Hardware { .. } => {}
+            Dest::Chain { chain, channel } => check(chain, channel)?,
+            Dest::Sidechain { slot, channel } => {
+                let target = self.slot(slot).ok_or_else(|| {
+                    EngineError::InvalidRoute(format!("plugin {slot} does not exist"))
+                })?;
+                // A plugin that is missing on this computer cannot be asked;
+                // its connections are kept for when it is back.
+                if target.is_loaded() && channel as usize >= target.sidechain_inputs {
+                    let name = &target.descriptor.name;
+                    return Err(EngineError::InvalidRoute(if target.sidechain_inputs == 0 {
+                        format!("{name} has no sidechain input")
+                    } else {
+                        format!("{name} has no sidechain channel {}", channel + 1)
+                    }));
+                }
+            }
         }
-        if let (Source::Chain { chain: from, .. }, Dest::Chain { chain: to, .. }) =
-            (route.from, route.to)
-        {
+        if let Some((from, to)) = self.dependency(route) {
             if from == to || self.reaches(to, from) {
                 return Err(EngineError::InvalidRoute(
                     "this connection would create a feedback loop".into(),
@@ -1187,15 +1407,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Is there a chain-to-chain path from `from` to `to`?
+    /// Is there a chain-to-chain path from `from` to `to`? Feeding a plugin's
+    /// sidechain counts as feeding the chain the plugin is in.
     fn reaches(&self, from: ChainId, to: ChainId) -> bool {
         let mut stack = vec![from];
         let mut seen = vec![from];
         while let Some(current) = stack.pop() {
             for route in &self.routes {
-                if let (Source::Chain { chain: a, .. }, Dest::Chain { chain: b, .. }) =
-                    (route.from, route.to)
-                {
+                if let Some((a, b)) = self.dependency(route) {
                     if a == current {
                         if b == to {
                             return true;
@@ -1211,6 +1430,187 @@ impl Engine {
         false
     }
 
+    // --- sidechains -----------------------------------------------------------
+
+    /// Slots that have something connected to their sidechain.
+    fn keyed_slots(&self) -> HashSet<SlotId> {
+        self.routes
+            .iter()
+            .filter_map(|r| match r.to {
+                Dest::Sidechain { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_keyed(&self, id: SlotId) -> bool {
+        self.routes
+            .iter()
+            .any(|r| matches!(r.to, Dest::Sidechain { slot, .. } if slot == id))
+    }
+
+    /// Restart every plugin whose sidechain has just been connected or
+    /// disconnected: a plugin is only activated with a sidechain while
+    /// something feeds it, so that it listens to its own input otherwise.
+    fn sync_sidechains(&mut self) {
+        let keyed = self.keyed_slots();
+        let config = self.config;
+        for chain in &mut self.chains {
+            let channels = chain.channels;
+            for slot in &mut chain.slots {
+                let wanted = keyed.contains(&slot.id) && slot.sidechain_inputs > 0;
+                if slot.restarting || wanted == (slot.sidechain_width() > 0) {
+                    continue;
+                }
+                match (slot.shared.is_some(), config) {
+                    // Running: take it out; it comes back with the right
+                    // buses once the audio thread has let go of it.
+                    (true, _) => Self::take_out_of_graph(slot, &mut self.retired),
+                    (false, Some(config)) if slot.error.is_some() => {
+                        slot.activate(channels, &config, wanted);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The routes that feed `width` sidechain channels of `slot` from one
+    /// source. A mono source feeds every channel; a wider source feeds them
+    /// one to one, or summed at -6 dB into a mono sidechain.
+    fn sidechain_routes(&self, slot: SlotId, width: usize, source: SidechainSource) -> Vec<Route> {
+        let to = |channel: usize| Dest::Sidechain {
+            slot,
+            channel: channel as u32,
+        };
+        match source {
+            SidechainSource::Hardware(first) => (0..width)
+                .map(|ch| {
+                    Route::new(
+                        Source::Hardware {
+                            channel: first + ch as u32,
+                        },
+                        to(ch),
+                    )
+                })
+                .collect(),
+            SidechainSource::Chain(chain) => {
+                let channels = self.chain(chain).map_or(0, |c| c.channels);
+                let from = |channel: usize| Source::Chain {
+                    chain,
+                    channel: channel as u32,
+                };
+                if channels == 0 {
+                    Vec::new()
+                } else if channels == 1 {
+                    (0..width).map(|ch| Route::new(from(0), to(ch))).collect()
+                } else if width == 1 {
+                    (0..2)
+                        .map(|ch| Route {
+                            from: from(ch),
+                            to: to(0),
+                            gain_db: -6.0,
+                        })
+                        .collect()
+                } else {
+                    (0..width.min(channels))
+                        .map(|ch| Route::new(from(ch), to(ch)))
+                        .collect()
+                }
+            }
+        }
+    }
+
+    /// Feed a plugin's sidechain from one source, replacing whatever fed it
+    /// before. `None` disconnects it, and the plugin goes back to listening
+    /// to its own input.
+    pub fn set_sidechain(
+        &mut self,
+        id: SlotId,
+        source: Option<SidechainSource>,
+    ) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let slot = &self.chains[ci].slots[si];
+        let width = slot.sidechain_inputs;
+        let wanted = match source {
+            Some(source) => {
+                if width == 0 {
+                    return Err(EngineError::InvalidRoute(format!(
+                        "{} has no sidechain input",
+                        slot.descriptor.name
+                    )));
+                }
+                self.sidechain_routes(id, width, source)
+            }
+            None => Vec::new(),
+        };
+        // Validate against the routes as they will be, not as they are.
+        let previous = std::mem::take(&mut self.routes);
+        self.routes = previous
+            .iter()
+            .copied()
+            .filter(|r| !matches!(r.to, Dest::Sidechain { slot, .. } if slot == id))
+            .collect();
+        if let Some(err) = wanted.iter().find_map(|r| self.validate_route(r).err()) {
+            self.routes = previous;
+            return Err(err);
+        }
+        self.routes.extend(wanted);
+        self.sync_sidechains();
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// Whether a plugin on `chain` can be keyed from the chain `from`
+    /// without closing a feedback loop.
+    pub fn can_key(&self, chain: ChainId, from: ChainId) -> bool {
+        chain != from
+            && self.chain(chain).is_some()
+            && self.chain(from).is_some()
+            && !self.reaches(chain, from)
+    }
+
+    /// How a plugin's sidechain is fed.
+    pub fn sidechain(&self, id: SlotId) -> SidechainPatch {
+        let Some(slot) = self.slot(id) else {
+            return SidechainPatch::None;
+        };
+        let mut actual: Vec<Route> = self
+            .routes
+            .iter()
+            .copied()
+            .filter(|r| matches!(r.to, Dest::Sidechain { slot, .. } if slot == id))
+            .collect();
+        let Some(first) = actual.first().copied() else {
+            return SidechainPatch::None;
+        };
+        // What would `set_sidechain` have made of this route's source?
+        let source = match first.from {
+            Source::Chain { chain, .. } => SidechainSource::Chain(chain),
+            Source::Hardware { .. } => {
+                let lowest = actual
+                    .iter()
+                    .filter_map(|r| match r.from {
+                        Source::Hardware { channel } => Some(channel),
+                        Source::Chain { .. } => None,
+                    })
+                    .min()
+                    .unwrap_or(0);
+                SidechainSource::Hardware(lowest)
+            }
+        };
+        let mut expected = self.sidechain_routes(id, slot.sidechain_inputs, source);
+        let key = |r: &Route| (format!("{:?}", r.from), format!("{:?}", r.to));
+        actual.sort_by_key(key);
+        expected.sort_by_key(key);
+        if actual == expected {
+            SidechainPatch::From(source)
+        } else {
+            SidechainPatch::Custom
+        }
+    }
+
     /// Add a connection, or update its gain if it already exists.
     pub fn add_route(&mut self, route: Route) -> Result<(), EngineError> {
         self.validate_route(&route)?;
@@ -1222,6 +1622,7 @@ impl Engine {
             Some(existing) => existing.gain_db = route.gain_db,
             None => self.routes.push(route),
         }
+        self.sync_sidechains();
         self.modified = true;
         self.commit();
         Ok(())
@@ -1233,6 +1634,7 @@ impl Engine {
         self.routes.retain(|r| !(r.from == from && r.to == to));
         let removed = self.routes.len() != before;
         if removed {
+            self.sync_sidechains();
             self.modified = true;
             self.commit();
         }
@@ -1353,9 +1755,7 @@ impl Engine {
         let mut indegree = vec![0_usize; n];
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
         for route in &self.routes {
-            if let (Source::Chain { chain: a, .. }, Dest::Chain { chain: b, .. }) =
-                (route.from, route.to)
-            {
+            if let Some((a, b)) = self.dependency(route) {
                 if let (Some(&ia), Some(&ib)) = (index_of.get(&a), index_of.get(&b)) {
                     if ia != ib && !edges[ia].contains(&ib) {
                         edges[ia].push(ib);
@@ -1424,14 +1824,35 @@ impl Engine {
                     });
                 }
             }
+            // Sidechains are resolved before this chain gets a position, so
+            // they can only read hardware inputs and earlier chains.
+            let slots = chain
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let shared = slot.shared.clone()?;
+                    let mut sidechain = vec![Vec::new(); shared.sidechain];
+                    for route in &self.routes {
+                        let Dest::Sidechain { slot: to, channel } = route.to else {
+                            continue;
+                        };
+                        if to != slot.id || channel as usize >= shared.sidechain {
+                            continue;
+                        }
+                        if let Some(kind) = resolve(route.from, &position, &chains) {
+                            sidechain[channel as usize].push(MixSource {
+                                kind,
+                                gain: db_to_gain(route.gain_db),
+                            });
+                        }
+                    }
+                    Some(GraphSlot { shared, sidechain })
+                })
+                .collect();
             position.insert(chain.id, chains.len());
             chains.push(GraphChain {
                 shared,
-                slots: chain
-                    .slots
-                    .iter()
-                    .filter_map(|s| s.shared.clone())
-                    .collect(),
+                slots,
                 inputs,
             });
         }
@@ -1495,8 +1916,10 @@ impl Engine {
             .iter_mut()
             .map(|chain| ChainSnapshot {
                 chain: chain.id,
-                gain_db: chain.gain_db,
+                input_gain_db: Some(chain.input_gain_db),
+                output_gain_db: chain.output_gain_db,
                 mute: chain.mute,
+                bypass: Some(chain.bypass),
                 slots: chain
                     .slots
                     .iter_mut()
@@ -1568,6 +1991,9 @@ impl Engine {
             .position(|s| s.id == id)
             .ok_or(EngineError::NoSuchSnapshot(id))?;
         self.snapshots.remove(index);
+        if self.last_recalled == Some(id) {
+            self.last_recalled = None;
+        }
         for cue in &mut self.cues {
             if cue.snapshot == Some(id) {
                 cue.snapshot = None;
@@ -1602,8 +2028,14 @@ impl Engine {
         for cs in &snapshot.chains {
             if let Ok(ci) = self.chain_index(cs.chain) {
                 if !self.chains[ci].snapshot_safe {
-                    let _ = self.set_chain_gain_db(cs.chain, cs.gain_db);
+                    if let Some(input) = cs.input_gain_db {
+                        let _ = self.set_chain_input_gain_db(cs.chain, input);
+                    }
+                    let _ = self.set_chain_output_gain_db(cs.chain, cs.output_gain_db);
                     let _ = self.set_chain_mute(cs.chain, cs.mute);
+                    if let Some(bypass) = cs.bypass {
+                        let _ = self.set_chain_bypass(cs.chain, bypass);
+                    }
                 }
             }
             for ss in &cs.slots {
@@ -1651,9 +2083,16 @@ impl Engine {
             }
         }
         self.modified = true;
+        self.last_recalled = Some(id);
         self.events
             .push(EngineEvent::SnapshotRecalled { snapshot: id });
         Ok(())
+    }
+
+    /// The snapshot that was recalled last, whether from the list, a cue or
+    /// a MIDI control. What is heard may have been changed since.
+    pub fn last_recalled_snapshot(&self) -> Option<SnapshotId> {
+        self.last_recalled
     }
 
     pub fn cues(&self) -> &[Cue] {
@@ -1826,9 +2265,14 @@ impl Engine {
         value: TriggerValue,
     ) -> Result<(), EngineError> {
         match target {
-            ControlTarget::ChainGain { chain } => {
+            ControlTarget::ChainInputGain { chain } => {
                 if let TriggerValue::Continuous(v) = value {
-                    self.set_chain_gain_db(chain, fader_to_db(v))?;
+                    self.set_chain_input_gain_db(chain, position_to_gain_db(v))?;
+                }
+            }
+            ControlTarget::ChainOutputGain { chain } => {
+                if let TriggerValue::Continuous(v) = value {
+                    self.set_chain_output_gain_db(chain, position_to_gain_db(v))?;
                 }
             }
             ControlTarget::ChainMute { chain } => {
@@ -1838,6 +2282,15 @@ impl Engine {
                     .mute;
                 if let Some(mute) = midi::switch_state(value, current) {
                     self.set_chain_mute(chain, mute)?;
+                }
+            }
+            ControlTarget::ChainBypass { chain } => {
+                let current = self
+                    .chain(chain)
+                    .ok_or(EngineError::NoSuchChain(chain))?
+                    .bypass;
+                if let Some(bypass) = midi::switch_state(value, current) {
+                    self.set_chain_bypass(chain, bypass)?;
                 }
             }
             ControlTarget::SlotBypass { slot } => {
@@ -1896,8 +2349,10 @@ impl Engine {
                 id: chain.id,
                 name: chain.name.clone(),
                 channels: chain.channels as u32,
-                gain_db: chain.gain_db,
+                input_gain_db: chain.input_gain_db,
+                output_gain_db: chain.output_gain_db,
                 mute: chain.mute,
+                bypass: chain.bypass,
                 snapshot_safe: chain.snapshot_safe,
                 slots: chain
                     .slots
@@ -1959,6 +2414,7 @@ impl Engine {
         self.routes.clear();
         self.learn = None;
         self.current_cue = None;
+        self.last_recalled = None;
 
         self.next_id = session.next_id.max(session.max_id() + 1).max(1);
         self.name = session.name;
@@ -1967,17 +2423,34 @@ impl Engine {
             .set(session.tempo_bpm.clamp(20.0, 400.0));
         self.recall_mode = session.recall_mode;
 
+        // Plugins with a sidechain connection in the file are activated with
+        // their sidechain from the start.
+        let keyed: HashSet<SlotId> = session
+            .routes
+            .iter()
+            .filter_map(|r| match r.to {
+                Dest::Sidechain { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect();
+
         for cs in session.chains {
             let mut chain = Chain {
                 id: cs.id,
                 name: cs.name,
                 channels: (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS),
-                gain_db: if cs.gain_db.is_finite() {
-                    cs.gain_db.clamp(MIN_DB, MAX_FADER_DB)
+                input_gain_db: if cs.input_gain_db.is_finite() {
+                    clamp_gain_db(cs.input_gain_db)
+                } else {
+                    0.0
+                },
+                output_gain_db: if cs.output_gain_db.is_finite() {
+                    clamp_gain_db(cs.output_gain_db)
                 } else {
                     0.0
                 },
                 mute: cs.mute,
+                bypass: cs.bypass,
                 snapshot_safe: cs.snapshot_safe,
                 slots: Vec::with_capacity(cs.slots.len()),
                 shared: None,
@@ -2000,8 +2473,9 @@ impl Engine {
                             }
                         }
                         slot.instance = Some(instance);
+                        slot.probe_sidechain(chain.channels);
                         if let Some(config) = self.config {
-                            slot.activate(chain.channels, &config);
+                            slot.activate(chain.channels, &config, keyed.contains(&slot.id));
                             if let Some(err) = &slot.error {
                                 warnings.push(format!("{}: {err}", ss.plugin.name));
                             }
@@ -2024,6 +2498,8 @@ impl Engine {
                 Err(err) => warnings.push(format!("a route was dropped: {err}")),
             }
         }
+        // A sidechain connection that was dropped leaves its plugin without.
+        self.sync_sidechains();
         self.snapshots = session.snapshots;
         self.cues = session.cues;
         self.mappings = session.midi_mappings;

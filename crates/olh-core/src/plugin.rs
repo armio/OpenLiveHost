@@ -131,6 +131,10 @@ pub struct ActivateConfig {
     /// Channel count of the chain the plugin sits in. Adapters try to
     /// configure the plugin's main buses to match and convert if they cannot.
     pub channels: usize,
+    /// Channels of sidechain (key) signal the host will supply with every
+    /// block, or 0 if nothing is connected to the plugin's sidechain. Never
+    /// more than [`PluginInstance::sidechain_channels`] reported.
+    pub sidechain_channels: usize,
 }
 
 /// Musical time handed to plugins with every block.
@@ -255,6 +259,10 @@ pub struct ProcessContext<'a> {
     /// The chain's audio, processed **in place**. Its channel count is the
     /// `channels` the plugin was activated with.
     pub audio: &'a mut AudioBuffer,
+    /// The sidechain (key) signal for this block, if the plugin was
+    /// activated with one. As many channels as it was activated with and as
+    /// many frames as `audio`.
+    pub sidechain: Option<&'a AudioBuffer>,
     /// Host → plugin events for this block, ordered by offset.
     pub events_in: &'a [Event],
     /// Plugin → host events produced during this block.
@@ -340,6 +348,12 @@ pub trait PluginInstance {
 
     /// Processing latency in samples (valid while activated).
     fn latency_samples(&mut self) -> u32 {
+        0
+    }
+
+    /// How many channels of sidechain (key) signal the plugin can take when
+    /// it sits on a chain `channels` wide. 0 means it has no sidechain input.
+    fn sidechain_channels(&mut self, _channels: usize) -> usize {
         0
     }
 
