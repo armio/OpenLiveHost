@@ -306,6 +306,7 @@ pub struct Chain {
     input_gain_db: f32,
     output_gain_db: f32,
     mute: bool,
+    bypass: bool,
     snapshot_safe: bool,
     slots: Vec<Slot>,
     shared: Option<Arc<ChainShared>>,
@@ -338,6 +339,12 @@ impl Chain {
         self.mute
     }
 
+    /// Whether every plugin of the chain is bypassed, whatever its own
+    /// setting. The gains and the mute still apply.
+    pub fn bypass(&self) -> bool {
+        self.bypass
+    }
+
     pub fn snapshot_safe(&self) -> bool {
         self.snapshot_safe
     }
@@ -347,7 +354,12 @@ impl Chain {
     }
 
     /// Sum of the latencies of all active, non-bypassed plugins, in samples.
+    /// Nothing while the chain is bypassed: bypass passes the signal on
+    /// without delaying it.
     pub fn latency(&self) -> u32 {
+        if self.bypass {
+            return 0;
+        }
         self.slots
             .iter()
             .filter(|s| s.is_active() && !s.bypass)
@@ -362,6 +374,7 @@ impl Chain {
             chain_gain(self.input_gain_db),
             chain_gain(self.output_gain_db),
             self.mute,
+            self.bypass,
         ));
     }
 }
@@ -830,6 +843,7 @@ impl Engine {
             input_gain_db: 0.0,
             output_gain_db: 0.0,
             mute: false,
+            bypass: false,
             snapshot_safe: false,
             slots: Vec::new(),
             shared: None,
@@ -860,7 +874,8 @@ impl Engine {
         self.mappings.retain(|m| match m.target {
             ControlTarget::ChainInputGain { chain }
             | ControlTarget::ChainOutputGain { chain }
-            | ControlTarget::ChainMute { chain } => chain != id,
+            | ControlTarget::ChainMute { chain }
+            | ControlTarget::ChainBypass { chain } => chain != id,
             ControlTarget::SlotBypass { slot } | ControlTarget::Param { slot, .. } => {
                 !slot_ids.contains(&slot)
             }
@@ -933,6 +948,19 @@ impl Engine {
         chain.mute = mute;
         if let Some(shared) = &chain.shared {
             shared.mute.store(mute, Ordering::Relaxed);
+        }
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Bypass every plugin of a chain, or put them back in. Each plugin keeps
+    /// its own bypass, which applies again when the chain is put back in.
+    pub fn set_chain_bypass(&mut self, id: ChainId, bypass: bool) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = &mut self.chains[index];
+        chain.bypass = bypass;
+        if let Some(shared) = &chain.shared {
+            shared.bypass.store(bypass, Ordering::Relaxed);
         }
         self.modified = true;
         Ok(())
@@ -1891,6 +1919,7 @@ impl Engine {
                 input_gain_db: Some(chain.input_gain_db),
                 output_gain_db: chain.output_gain_db,
                 mute: chain.mute,
+                bypass: Some(chain.bypass),
                 slots: chain
                     .slots
                     .iter_mut()
@@ -2004,6 +2033,9 @@ impl Engine {
                     }
                     let _ = self.set_chain_output_gain_db(cs.chain, cs.output_gain_db);
                     let _ = self.set_chain_mute(cs.chain, cs.mute);
+                    if let Some(bypass) = cs.bypass {
+                        let _ = self.set_chain_bypass(cs.chain, bypass);
+                    }
                 }
             }
             for ss in &cs.slots {
@@ -2252,6 +2284,15 @@ impl Engine {
                     self.set_chain_mute(chain, mute)?;
                 }
             }
+            ControlTarget::ChainBypass { chain } => {
+                let current = self
+                    .chain(chain)
+                    .ok_or(EngineError::NoSuchChain(chain))?
+                    .bypass;
+                if let Some(bypass) = midi::switch_state(value, current) {
+                    self.set_chain_bypass(chain, bypass)?;
+                }
+            }
             ControlTarget::SlotBypass { slot } => {
                 let current = self.slot(slot).ok_or(EngineError::NoSuchSlot(slot))?.bypass;
                 if let Some(bypass) = midi::switch_state(value, current) {
@@ -2311,6 +2352,7 @@ impl Engine {
                 input_gain_db: chain.input_gain_db,
                 output_gain_db: chain.output_gain_db,
                 mute: chain.mute,
+                bypass: chain.bypass,
                 snapshot_safe: chain.snapshot_safe,
                 slots: chain
                     .slots
@@ -2408,6 +2450,7 @@ impl Engine {
                     0.0
                 },
                 mute: cs.mute,
+                bypass: cs.bypass,
                 snapshot_safe: cs.snapshot_safe,
                 slots: Vec::with_capacity(cs.slots.len()),
                 shared: None,

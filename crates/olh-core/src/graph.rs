@@ -43,6 +43,15 @@ const MAX_EVENTS_PER_BLOCK: usize = 1024;
 /// Length of the bypass crossfade.
 const BYPASS_FADE_SECONDS: f32 = 0.010;
 
+/// What every plugin is handed for one block: the graph being processed and
+/// what came in from the hardware, for its sidechain, and the transport.
+#[derive(Clone, Copy)]
+struct Block<'a> {
+    graph: &'a Graph,
+    hw_in: &'a AudioBuffer,
+    transport: &'a Transport,
+}
+
 /// Real-time state of one plugin slot, shared by every graph that contains it.
 pub(crate) struct SlotShared {
     pub id: SlotId,
@@ -123,18 +132,22 @@ impl SlotShared {
     }
 
     /// # Safety
-    /// Must only be called by the thread processing `graph`, which must own
-    /// this slot (see module documentation), and `key_sources` must be the
-    /// slot's own, as checked by [`Graph::validate`].
+    /// Must only be called by the thread processing `block.graph`, which
+    /// must own this slot (see module documentation), and `key_sources` must
+    /// be the slot's own, as checked by [`Graph::validate`].
     unsafe fn process(
         &self,
         audio: &mut AudioBuffer,
         key_sources: &[Vec<MixSource>],
-        graph: &Graph,
-        hw_in: &AudioBuffer,
-        transport: &Transport,
+        chain_bypass: bool,
+        block: &Block<'_>,
         messages: &mut Producer<RtMessage>,
     ) {
+        let Block {
+            graph,
+            hw_in,
+            transport,
+        } = *block;
         let rt = &mut *self.rt.get();
         let Some(processor) = rt.processor.as_mut() else {
             return;
@@ -151,7 +164,7 @@ impl SlotShared {
             }
         }
 
-        let bypass = self.bypass.load(Ordering::Relaxed);
+        let bypass = chain_bypass || self.bypass.load(Ordering::Relaxed);
         let target = if bypass { 1.0 } else { 0.0 };
         let fading = rt.bypass_mix != target;
 
@@ -235,6 +248,8 @@ pub(crate) struct ChainShared {
     /// Linear gain applied after the last plugin.
     pub output_gain: AtomicF32,
     pub mute: AtomicBool,
+    /// Every plugin of the chain is bypassed, whatever its own setting.
+    pub bypass: AtomicBool,
     /// Peak per channel since the control thread last read it.
     pub input_peaks: Vec<AtomicF32>,
     pub output_peaks: Vec<AtomicF32>,
@@ -262,12 +277,14 @@ impl ChainShared {
         input_gain: f32,
         output_gain: f32,
         mute: bool,
+        bypass: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             channels,
             input_gain: AtomicF32::new(input_gain),
             output_gain: AtomicF32::new(output_gain),
             mute: AtomicBool::new(mute),
+            bypass: AtomicBool::new(bypass),
             input_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
             output_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
             faults: AtomicU32::new(0),
@@ -383,13 +400,20 @@ impl Graph {
                 shared.input_peaks[ch].raise(crate::buffer::peak(dst));
             }
 
+            // A chain bypass bypasses each plugin the way its own bypass
+            // would, crossfade included, and leaves its own setting alone.
+            let chain_bypass = shared.bypass.load(Ordering::Relaxed);
+            let block = Block {
+                graph: self,
+                hw_in,
+                transport,
+            };
             for slot in &chain.slots {
                 slot.shared.process(
                     &mut rt.buffer,
                     &slot.sidechain,
-                    self,
-                    hw_in,
-                    transport,
+                    chain_bypass,
+                    &block,
                     messages,
                 );
             }

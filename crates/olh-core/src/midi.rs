@@ -198,6 +198,10 @@ pub enum ControlTarget {
     ChainMute {
         chain: ChainId,
     },
+    /// Every plugin of a chain.
+    ChainBypass {
+        chain: ChainId,
+    },
     SlotBypass {
         slot: SlotId,
     },

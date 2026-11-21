@@ -157,6 +157,9 @@ pub struct ChainState {
     pub output_gain_db: f32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mute: bool,
+    /// Every plugin of the chain bypassed, whatever its own setting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass: bool,
     /// Excluded from snapshot recall.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_safe: bool,
@@ -188,6 +191,10 @@ pub struct ChainSnapshot {
     pub output_gain_db: f32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mute: bool,
+    /// Absent in snapshots taken before chains could be bypassed; recalling
+    /// one of those leaves the chain bypass alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<bool>,
     #[serde(default)]
     pub slots: Vec<SlotSnapshot>,
 }
@@ -358,6 +365,7 @@ mod tests {
                 input_gain_db: 6.0,
                 output_gain_db: -3.0,
                 mute: false,
+                bypass: false,
                 snapshot_safe: false,
                 slots: vec![SlotState {
                     id: SlotId(2),
@@ -408,6 +416,7 @@ mod tests {
                     input_gain_db: Some(6.0),
                     output_gain_db: -3.0,
                     mute: false,
+                    bypass: None,
                     slots: vec![SlotSnapshot {
                         slot: SlotId(2),
                         bypass: false,

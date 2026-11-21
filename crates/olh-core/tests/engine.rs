@@ -1884,3 +1884,117 @@ fn the_latency_of_a_chain_is_what_its_plugins_add_while_they_are_in_play() {
     // It still reports what it would add.
     assert_eq!(engine.slot(b).unwrap().latency(), 128);
 }
+
+#[test]
+fn a_chain_bypass_takes_every_plugin_out_and_leaves_their_own_bypass_alone() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    let trim = builtin::descriptor("gain").unwrap();
+    let first = engine.add_plugin(chain, None, &trim).unwrap();
+    let second = engine.add_plugin(chain, None, &trim).unwrap();
+    let latent = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    engine
+        .set_param(first, gain::GAIN, gain::db_to_normalized(-6.0))
+        .unwrap();
+    engine
+        .set_param(second, gain::GAIN, gain::db_to_normalized(-12.0))
+        .unwrap();
+    // The second plugin is bypassed on its own.
+    engine.set_bypass(second, true).unwrap();
+    engine.set_chain_output_gain_db(chain, -3.0).unwrap();
+    let out = run(&mut rt, 1.0, 40);
+    assert_level(&out[0], db_to_gain(-9.0));
+    assert_eq!(engine.chain(chain).unwrap().latency(), 32);
+    let _ = probe;
+
+    // Bypassing the chain: no plugin is heard; the gains still apply.
+    engine.set_chain_bypass(chain, true).unwrap();
+    assert!(engine.chain(chain).unwrap().bypass());
+    // It crossfades rather than stepping.
+    let first_block = run(&mut rt, 1.0, 1);
+    assert!(first_block[0].windows(2).all(|w| w[1] >= w[0] - 1e-6));
+    assert!(first_block[0][0] < db_to_gain(-3.0) - 1e-3);
+    let out = run(&mut rt, 1.0, 40);
+    assert_level(&out[0], db_to_gain(-3.0));
+    // A bypassed chain adds no latency.
+    assert_eq!(engine.chain(chain).unwrap().latency(), 0);
+    // Each plugin keeps its own setting.
+    assert!(!engine.slot(first).unwrap().bypass());
+    assert!(engine.slot(second).unwrap().bypass());
+    assert!(!engine.slot(latent).unwrap().bypass());
+
+    // Back in: the plugins are as they were, the second still bypassed.
+    engine.set_chain_bypass(chain, false).unwrap();
+    let out = run(&mut rt, 1.0, 40);
+    assert_level(&out[0], db_to_gain(-9.0));
+    assert_eq!(engine.chain(chain).unwrap().latency(), 32);
+
+    // A plugin added to a bypassed chain is bypassed with it.
+    engine.set_chain_bypass(chain, true).unwrap();
+    let third = engine.add_plugin(chain, None, &trim).unwrap();
+    engine
+        .set_param(third, gain::GAIN, gain::db_to_normalized(-24.0))
+        .unwrap();
+    let out = run(&mut rt, 1.0, 60);
+    assert_level(&out[0], db_to_gain(-3.0));
+}
+
+#[test]
+fn a_chain_bypass_is_saved_recalled_and_controlled() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let other = stereo_chain(&mut engine, "Other");
+
+    // Saved with the session.
+    engine.set_chain_bypass(chain, true).unwrap();
+    let json = engine.to_session().to_json().unwrap();
+    let mut reopened = Engine::new(Box::new(BuiltinLoader));
+    reopened.load_session(Session::from_json(&json).unwrap());
+    assert!(reopened.chain(chain).unwrap().bypass());
+    assert!(!reopened.chain(other).unwrap().bypass());
+
+    // Stored in a snapshot.
+    let bypassed = engine.capture_snapshot("Dry");
+    engine.set_chain_bypass(chain, false).unwrap();
+    engine.recall_snapshot(bypassed).unwrap();
+    assert!(engine.chain(chain).unwrap().bypass());
+
+    // A snapshot from before chains could be bypassed leaves it alone.
+    let mut session = engine.to_session();
+    session.snapshots[0].chains[0].bypass = None;
+    engine.load_session(session);
+    engine.set_chain_bypass(chain, false).unwrap();
+    engine.recall_snapshot(bypassed).unwrap();
+    assert!(!engine.chain(chain).unwrap().bypass());
+
+    // A snapshot-safe chain is left alone too.
+    engine.set_chain_bypass(chain, true).unwrap();
+    let wet = {
+        engine.set_chain_bypass(chain, false).unwrap();
+        engine.capture_snapshot("Wet")
+    };
+    engine.set_chain_bypass(chain, true).unwrap();
+    engine.set_chain_snapshot_safe(chain, true).unwrap();
+    engine.recall_snapshot(wet).unwrap();
+    assert!(engine.chain(chain).unwrap().bypass());
+    engine.set_chain_snapshot_safe(chain, false).unwrap();
+
+    // A footswitch can toggle it.
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 64,
+        },
+        ControlTarget::ChainBypass { chain },
+    );
+    engine.set_chain_bypass(chain, false).unwrap();
+    engine.handle_midi(&[0xB0, 64, 127]);
+    assert!(engine.chain(chain).unwrap().bypass());
+    engine.handle_midi(&[0xB0, 64, 0]);
+    assert!(!engine.chain(chain).unwrap().bypass());
+
+    // The mapping goes when the chain goes.
+    engine.remove_chain(chain).unwrap();
+    assert!(engine.mappings().is_empty());
+}
