@@ -26,7 +26,7 @@ use crate::session::{
     Blob, ChainId, ChainSnapshot, ChainState, Cue, CueId, Dest, ParamValue, RecallMode, Route,
     Session, SlotId, SlotSnapshot, SlotState, Snapshot, SnapshotId, Source, SESSION_VERSION,
 };
-use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db};
+use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, AtomicF32};
 
 /// Widest chain the engine supports.
 pub const MAX_CHAIN_CHANNELS: usize = 64;
@@ -375,6 +375,17 @@ pub struct ChainMeters {
     pub output: Vec<f32>,
     /// Number of blocks silenced because a plugin produced invalid samples.
     pub faults: u32,
+    /// Each running plugin, in chain order.
+    pub plugins: Vec<PluginMeters>,
+}
+
+/// Peak levels into and out of one plugin since they were last read.
+/// Linear, per chain channel. A bypassed plugin's output is its input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginMeters {
+    pub slot: SlotId,
+    pub input: Vec<f32>,
+    pub output: Vec<f32>,
 }
 
 /// Where a plugin's sidechain can be fed from, as one choice.
@@ -980,13 +991,27 @@ impl Engine {
         Ok(())
     }
 
-    /// Read and reset the peak meters of a chain.
+    /// Read and reset the peak meters of a chain and of its plugins.
     pub fn take_meters(&self, id: ChainId) -> Option<ChainMeters> {
-        let shared = self.chain(id)?.shared.as_ref()?;
+        let chain = self.chain(id)?;
+        let shared = chain.shared.as_ref()?;
+        let take = |peaks: &[AtomicF32]| peaks.iter().map(|p| p.swap(0.0)).collect();
         Some(ChainMeters {
-            input: shared.input_peaks.iter().map(|p| p.swap(0.0)).collect(),
-            output: shared.output_peaks.iter().map(|p| p.swap(0.0)).collect(),
+            input: take(&shared.input_peaks),
+            output: take(&shared.output_peaks),
             faults: shared.faults.load(Ordering::Relaxed),
+            plugins: chain
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let shared = slot.shared.as_ref()?;
+                    Some(PluginMeters {
+                        slot: slot.id,
+                        input: take(&shared.input_peaks),
+                        output: take(&shared.output_peaks),
+                    })
+                })
+                .collect(),
         })
     }
 

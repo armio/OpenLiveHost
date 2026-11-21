@@ -50,6 +50,12 @@ pub(crate) struct SlotShared {
     pub bypass: AtomicBool,
     /// Channels of sidechain signal the plugin was activated with.
     pub sidechain: usize,
+    /// Peak level per chain channel of what the plugin is given and of what
+    /// leaves it (after the bypass crossfade), since the meters were last
+    /// read. Written by the audio thread, read and reset by the control
+    /// thread.
+    pub input_peaks: Vec<AtomicF32>,
+    pub output_peaks: Vec<AtomicF32>,
     rt: UnsafeCell<SlotRt>,
 }
 
@@ -88,6 +94,8 @@ impl SlotShared {
             id,
             bypass: AtomicBool::new(bypass),
             sidechain,
+            input_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
+            output_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
             rt: UnsafeCell::new(SlotRt {
                 processor: Some(processor),
                 params: rx,
@@ -100,6 +108,12 @@ impl SlotShared {
             }),
         });
         (shared, tx)
+    }
+
+    fn meter_output(&self, audio: &AudioBuffer) {
+        for (peak, samples) in self.output_peaks.iter().zip(audio.iter()) {
+            peak.raise(crate::buffer::peak(samples));
+        }
     }
 
     /// Take the processor back for deactivation. Fails (returning `None`)
@@ -125,6 +139,9 @@ impl SlotShared {
         let Some(processor) = rt.processor.as_mut() else {
             return;
         };
+        for (peak, samples) in self.input_peaks.iter().zip(audio.iter()) {
+            peak.raise(crate::buffer::peak(samples));
+        }
 
         rt.events_in.clear();
         while rt.events_in.len() < MAX_EVENTS_PER_BLOCK {
@@ -141,6 +158,7 @@ impl SlotShared {
         // Fully bypassed: skip the plugin entirely, unless it has parameter
         // changes waiting (a snapshot recall must still reach it).
         if bypass && !fading && rt.events_in.is_empty() {
+            self.meter_output(audio);
             return;
         }
 
@@ -195,6 +213,7 @@ impl SlotShared {
             }
             rt.bypass_mix = end;
         }
+        self.meter_output(audio);
 
         for event in rt.events_out.iter() {
             // If the control thread is not keeping up these are dropped; they

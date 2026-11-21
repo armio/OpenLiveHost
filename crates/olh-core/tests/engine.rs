@@ -33,6 +33,8 @@ fn config(inputs: usize, outputs: usize) -> AudioConfig {
 /// Shared observation points of the probe plugin.
 #[derive(Default)]
 struct Probe {
+    /// Latency the next probe reports; 0 means the default of 32.
+    latency: AtomicUsize,
     activations: AtomicUsize,
     deactivations: AtomicUsize,
     dropped: AtomicUsize,
@@ -96,7 +98,10 @@ impl PluginInstance for ProbeInstance {
     }
 
     fn latency_samples(&mut self) -> u32 {
-        32
+        match self.probe.latency.load(Ordering::SeqCst) {
+            0 => 32,
+            samples => samples as u32,
+        }
     }
 
     fn sidechain_channels(&mut self, _channels: usize) -> usize {
@@ -1800,4 +1805,82 @@ fn the_load_timeline_survives_a_control_thread_that_falls_behind() {
         after > recorded && after <= recorded + 3,
         "{recorded} -> {after}"
     );
+}
+
+#[test]
+fn every_plugin_is_metered_on_its_way_in_and_out() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let trim = builtin::descriptor("gain").unwrap();
+    let first = engine.add_plugin(chain, None, &trim).unwrap();
+    let second = engine.add_plugin(chain, None, &trim).unwrap();
+    engine
+        .set_param(first, gain::GAIN, gain::db_to_normalized(-6.0))
+        .unwrap();
+    engine
+        .set_param(second, gain::GAIN, gain::db_to_normalized(-12.0))
+        .unwrap();
+    engine.set_chain_input_gain_db(chain, -3.0).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    run(&mut rt, 1.0, 4);
+
+    let close = |level: f32, db: f32| (level - db_to_gain(db)).abs() < 1e-3;
+    engine.take_meters(chain).unwrap();
+    run(&mut rt, 1.0, 2);
+    let meters = engine.take_meters(chain).unwrap();
+    // In chain order, one entry per plugin, one figure per channel.
+    let order: Vec<_> = meters.plugins.iter().map(|p| p.slot).collect();
+    assert_eq!(order, [first, second]);
+    let (a, b) = (&meters.plugins[0], &meters.plugins[1]);
+    assert_eq!((a.input.len(), a.output.len()), (2, 2));
+    // The first plugin is given the signal after the input gain, and each
+    // plugin's output is the next one's input.
+    assert!(close(a.input[0], -3.0), "{a:?}");
+    assert!(close(a.output[0], -9.0), "{a:?}");
+    assert!(close(b.input[1], -9.0), "{b:?}");
+    assert!(close(b.output[1], -21.0), "{b:?}");
+
+    // Reading the meters resets them.
+    let again = engine.take_meters(chain).unwrap();
+    assert!(again.plugins.iter().all(|p| p.input[0] == 0.0));
+
+    // A bypassed plugin passes its input on, and its meters say so.
+    engine.set_bypass(second, true).unwrap();
+    run(&mut rt, 1.0, 8);
+    engine.take_meters(chain).unwrap();
+    run(&mut rt, 1.0, 2);
+    let meters = engine.take_meters(chain).unwrap();
+    let b = &meters.plugins[1];
+    assert!(close(b.input[0], -9.0) && close(b.output[0], -9.0), "{b:?}");
+
+    // Silence in, silence out: nothing is held over.
+    run(&mut rt, 0.0, 2);
+    engine.take_meters(chain).unwrap();
+    run(&mut rt, 0.0, 1);
+    let meters = engine.take_meters(chain).unwrap();
+    assert!(meters
+        .plugins
+        .iter()
+        .all(|p| p.input.iter().chain(&p.output).all(|l| *l == 0.0)));
+}
+
+#[test]
+fn the_latency_of_a_chain_is_what_its_plugins_add_while_they_are_in_play() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    // Plugins report their latency when they are switched on, so each is
+    // added to a running engine.
+    let _rt = engine.start(config(2, 2)).unwrap();
+    probe.latency.store(64, Ordering::SeqCst);
+    let a = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    probe.latency.store(128, Ordering::SeqCst);
+    let b = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    assert_eq!(engine.slot(a).unwrap().latency(), 64);
+    assert_eq!(engine.slot(b).unwrap().latency(), 128);
+    assert_eq!(engine.chain(chain).unwrap().latency(), 192);
+    // A bypassed plugin is passed around, so its latency is not added.
+    engine.set_bypass(b, true).unwrap();
+    assert_eq!(engine.chain(chain).unwrap().latency(), 64);
+    // It still reports what it would add.
+    assert_eq!(engine.slot(b).unwrap().latency(), 128);
 }
