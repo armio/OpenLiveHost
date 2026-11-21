@@ -789,6 +789,13 @@ pub fn menu_spacing(ui: &mut Ui) {
     ui.spacing_mut().item_spacing.y = 2.0;
 }
 
+/// A tooltip is read, never pressed: its lines sit as close as text does.
+/// Call this first in a tooltip's contents.
+pub fn tooltip_spacing(ui: &mut Ui) {
+    ui.spacing_mut().interact_size.y = 0.0;
+    ui.spacing_mut().item_spacing.y = 4.0;
+}
+
 /// Hang a menu on the button `response`: it opens when that is pressed.
 pub fn menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) {
     egui::Popup::menu(response).show(|ui| {

@@ -282,6 +282,7 @@ fn paint_meter(painter: &egui::Painter, rect: Rect, readout: &ProcessingReadout)
 }
 
 fn explanation(ui: &mut Ui, readout: &ProcessingReadout) {
+    kit::tooltip_spacing(ui);
     ui.label(kit::strong("Processing time"));
     ui.label("How long the engine takes to process one buffer of audio.");
     if readout.is_running() {

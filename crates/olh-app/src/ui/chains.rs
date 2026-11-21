@@ -657,6 +657,7 @@ fn slot_name(ui: &mut Ui, slot: &SlotView, key: Option<&str>, out_of_play: bool)
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
+            kit::tooltip_spacing(ui);
             ui.label(kit::strong(&slot.name));
             let vendor = if slot.vendor.is_empty() {
                 String::new()

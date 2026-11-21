@@ -188,6 +188,7 @@ fn plugin_row(
             }
             response
                 .on_hover_ui_at_pointer(|ui| {
+                    kit::tooltip_spacing(ui);
                     ui.label(kit::strong(&plugin.name));
                     let mut line = plugin.format.label().to_string();
                     if !plugin.category.is_empty() {

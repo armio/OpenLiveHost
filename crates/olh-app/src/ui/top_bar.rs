@@ -214,6 +214,7 @@ fn audio_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
         _ => "Audio".to_string(),
     };
     let response = kit::status_light(ui, &title, light, &word).on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
         match info.stream {
             Some(stream) if info.stats.running => {
                 ui.label(kit::strong(&stream.device_name));
@@ -272,6 +273,7 @@ fn cpu_light_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
         widgets::load_bar(ui, load, peak, color);
     })
     .on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
         ui.label(kit::strong("Processor load"));
         ui.label(format!(
             "{:.0} % of each buffer's time is spent processing; the slowest \
@@ -293,6 +295,7 @@ fn dropouts_light(ui: &mut Ui, info: &TopBarInfo<'_>, actions: &mut Vec<Action>)
         (Led::Alert, info.xruns.to_string())
     };
     let response = kit::status_light(ui, "Dropouts", light, &word).on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
         ui.label(kit::strong("Dropouts"));
         ui.label(
             "Times the audio device reported that processing was too slow and a \
@@ -315,6 +318,7 @@ fn midi_light(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
         (false, n) => (Led::On, format!("{n} inputs")),
     };
     let response = kit::status_light(ui, "MIDI", light, &word).on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
         ui.label(kit::strong("MIDI control"));
         ui.label(match info.midi_ports {
             0 => "No MIDI inputs are connected.".to_string(),
