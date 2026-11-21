@@ -23,6 +23,7 @@ fn apple(kind: &str, subtype: &str) -> PluginDescriptor {
         category: String::new(),
         path: Default::default(),
         is_instrument: kind == "aumu",
+        widths: None,
     }
 }
 

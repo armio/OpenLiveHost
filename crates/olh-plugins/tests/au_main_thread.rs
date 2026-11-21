@@ -43,6 +43,7 @@ mod macos {
             category: String::new(),
             path: Default::default(),
             is_instrument: false,
+            widths: None,
         }
     }
 

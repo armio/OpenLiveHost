@@ -112,6 +112,7 @@ fn describe(module: &Module) -> Vec<PluginDescriptor> {
             is_instrument: class.sub_categories.contains("Instrument"),
             category: class.sub_categories,
             path: module.path().to_path_buf(),
+            widths: None,
         })
         .collect()
 }

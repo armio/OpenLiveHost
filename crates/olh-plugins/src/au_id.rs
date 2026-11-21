@@ -2,6 +2,8 @@
 //! and channel-layout negotiation. Kept free of macOS APIs so they are
 //! tested on every platform.
 
+use olh_core::plugin::Widths;
+
 /// Pack four ASCII bytes into an `OSType`.
 pub const fn fourcc(code: &[u8; 4]) -> u32 {
     ((code[0] as u32) << 24) | ((code[1] as u32) << 16) | ((code[2] as u32) << 8) | code[3] as u32
@@ -114,53 +116,40 @@ pub fn config_matches(entry: (i16, i16), inputs: usize, outputs: usize) -> bool 
     side(ei, inputs) && side(eo, outputs)
 }
 
-/// Channel layouts to try for a plugin sitting on a chain of
-/// `chain_channels`, best first.
-pub fn channel_candidates(chain_channels: usize, has_input: bool) -> Vec<(usize, usize)> {
+/// The main-bus layout a plugin has on a chain `chain_channels` wide: the
+/// chain's width in and out, or only out for a plugin with no input (an
+/// instrument, a generator). A plugin runs at its chain's width or not at
+/// all.
+pub fn layout_for(chain_channels: usize, has_input: bool) -> (usize, usize) {
     let n = chain_channels.max(1);
-    let mut list: Vec<(usize, usize)> = Vec::new();
-    let mut push = |c: (usize, usize)| {
-        if !list.contains(&c) {
-            list.push(c);
-        }
-    };
-    if has_input {
-        push((n, n));
-        if n >= 2 {
-            // Mono-in/stereo-out, then plain stereo or mono on a wider chain.
-            push((1, n));
-            push((2, 2));
-            push((1, 2));
-            push((1, 1));
-        } else {
-            push((1, 2));
-            push((2, 2));
-        }
-    }
-    // Generators and instruments have no input bus.
-    push((0, n));
-    push((0, 2));
-    push((0, 1));
-    if !has_input {
-        return list.into_iter().filter(|c| c.0 == 0).collect();
-    }
-    list
+    (if has_input { n } else { 0 }, n)
 }
 
-/// Pick the layout to configure: the first candidate the plugin's supported
-/// list allows. An empty `supported` list means the plugin did not publish
-/// one, in which case every candidate is worth trying in order.
+/// The layout to configure on a chain `chain_channels` wide, if the
+/// plugin's published list allows it. An empty `supported` list means the
+/// plugin did not publish one; the layout is then worth trying.
 pub fn choose_channels(
     supported: &[(i16, i16)],
     chain_channels: usize,
     has_input: bool,
-) -> Vec<(usize, usize)> {
-    channel_candidates(chain_channels, has_input)
-        .into_iter()
-        .filter(|(i, o)| {
-            supported.is_empty() || supported.iter().any(|e| config_matches(*e, *i, *o))
-        })
-        .collect()
+) -> Option<(usize, usize)> {
+    let (inputs, outputs) = layout_for(chain_channels, has_input);
+    (supported.is_empty()
+        || supported
+            .iter()
+            .any(|e| config_matches(*e, inputs, outputs)))
+    .then_some((inputs, outputs))
+}
+
+/// The chain widths a plugin's published list allows; `None` if it did not
+/// publish one, so they have to be found by trying.
+pub fn widths_from_supported(supported: &[(i16, i16)], has_input: bool) -> Option<Widths> {
+    if supported.is_empty() {
+        return None;
+    }
+    Some(Widths::probe(|n| {
+        choose_channels(supported, n, has_input).is_some()
+    }))
 }
 
 #[cfg(test)]
@@ -235,21 +224,35 @@ mod tests {
     }
 
     #[test]
-    fn layout_choice_prefers_the_chain_width() {
-        // A normal effect on a stereo chain.
-        assert_eq!(choose_channels(&[(-1, -1)], 2, true)[0], (2, 2));
-        // A mono-only effect on a stereo chain.
-        assert_eq!(choose_channels(&[(1, 1)], 2, true)[0], (1, 1));
-        // Mono-to-stereo is preferred over mono-to-mono on a stereo chain.
-        assert_eq!(choose_channels(&[(1, 1), (1, 2)], 2, true)[0], (1, 2));
-        // A stereo-only effect on a mono chain.
-        assert_eq!(choose_channels(&[(2, 2)], 1, true)[0], (2, 2));
-        // An instrument never gets an input.
-        assert_eq!(choose_channels(&[(0, 2)], 2, false)[0], (0, 2));
-        assert!(choose_channels(&[], 2, false).iter().all(|c| c.0 == 0));
-        // No published list: try the chain width first.
-        assert_eq!(choose_channels(&[], 4, true)[0], (4, 4));
-        // Nothing fits.
-        assert!(choose_channels(&[(6, 6)], 2, true).is_empty());
+    fn a_plugin_runs_at_the_chain_width_or_not_at_all() {
+        // A normal effect on a stereo chain, and on an 8-channel one.
+        assert_eq!(choose_channels(&[(-1, -1)], 2, true), Some((2, 2)));
+        assert_eq!(choose_channels(&[(-1, -1)], 8, true), Some((8, 8)));
+        // A mono-only effect is not put on a stereo chain, nor a stereo-only
+        // one on a mono chain: nothing is summed or spread.
+        assert_eq!(choose_channels(&[(1, 1)], 2, true), None);
+        assert_eq!(choose_channels(&[(2, 2)], 1, true), None);
+        // Mono in, stereo out has no chain it fits.
+        assert_eq!(choose_channels(&[(1, 2)], 2, true), None);
+        assert_eq!(choose_channels(&[(1, 2)], 1, true), None);
+        // An instrument never gets an input, and its output is the chain's.
+        assert_eq!(choose_channels(&[(0, 2)], 2, false), Some((0, 2)));
+        assert_eq!(choose_channels(&[(0, 2)], 1, false), None);
+        // No published list: the chain's width is worth trying.
+        assert_eq!(choose_channels(&[], 4, true), Some((4, 4)));
+        assert_eq!(choose_channels(&[], 4, false), Some((0, 4)));
+    }
+
+    #[test]
+    fn published_lists_become_widths() {
+        let widths = |list: &[(i16, i16)], has_input| widths_from_supported(list, has_input);
+        assert_eq!(widths(&[(-1, -1)], true), Some(Widths::ANY));
+        assert_eq!(widths(&[(2, 2)], true), Some(Widths::of([2])));
+        assert_eq!(widths(&[(1, 1), (2, 2)], true), Some(Widths::of([1, 2])));
+        assert_eq!(widths(&[(1, 2)], true), Some(Widths::NONE));
+        assert_eq!(widths(&[(-8, -8)], true), Some(Widths::of(1..=8)));
+        assert_eq!(widths(&[(0, 2)], false), Some(Widths::of([2])));
+        assert_eq!(widths(&[(0, -1)], false), Some(Widths::ANY));
+        assert_eq!(widths(&[], true), None, "not published: found by trying");
     }
 }
