@@ -7,8 +7,9 @@
 //! * **VST3** — [`vst3`]
 //! * built-in utilities — re-exported from `olh-core`
 //!
-//! [`HostLoader`] instantiates any supported plugin from its descriptor and
-//! [`scan`] lists what is installed.
+//! [`HostLoader`] instantiates any supported plugin from its descriptor,
+//! [`scan`] lists what is installed, and a [`scanner::Rescan`] looks at new
+//! plugins in scanner processes, never in the host.
 
 use olh_core::builtin::{self, BuiltinLoader};
 use olh_core::plugin::{PluginDescriptor, PluginError, PluginFormat, PluginInstance, PluginLoader};
@@ -16,6 +17,7 @@ use olh_core::plugin::{PluginDescriptor, PluginError, PluginFormat, PluginInstan
 #[cfg(target_os = "macos")]
 pub mod au;
 pub mod au_id;
+pub mod scanner;
 pub mod vst3;
 pub mod widths;
 
@@ -74,7 +76,7 @@ fn builtins_and_audio_units() -> Vec<PluginDescriptor> {
 
 /// List the plugins the host can load on this machine, quickly: the
 /// built-ins, all installed Audio Units (macOS), and the VST3 plugins found
-/// by the last [`rescan`], each with the chain widths it can run at where a
+/// by the last rescan, each with the chain widths it can run at where a
 /// rescan or an earlier load found them out. No plugin code is loaded.
 pub fn scan() -> Vec<PluginDescriptor> {
     let mut plugins = builtins_and_audio_units();
@@ -83,30 +85,38 @@ pub fn scan() -> Vec<PluginDescriptor> {
     plugins
 }
 
-/// Like [`scan`], but looks through the VST3 folders again. New and changed
-/// VST3 bundles are loaded to find out what they contain, and every plugin
-/// whose widths are not known yet is loaded once to ask (see [`widths`]),
-/// which can take a while; `progress` is called with each bundle before it
-/// is loaded. Plugins that could not be asked are reported with the
-/// bundles that failed.
-pub fn rescan(
-    progress: &mut dyn FnMut(&std::path::Path),
-) -> (Vec<PluginDescriptor>, vst3::ScanReport) {
-    let mut plugins = builtins_and_audio_units();
-    let mut report = vst3::scan(progress);
-    plugins.extend(report.plugins.iter().cloned());
-    // Every plugin not asked before is loaded once and asked which widths
-    // it can run at, so the list can say so from then on.
-    if let Some(file) = widths::default_file() {
-        let mut loader = HostLoader::new();
-        let failed = widths::probe_missing(&file, &mut plugins, &mut loader, &mut |plugin| {
-            log::info!("asking {} which widths it takes", plugin.name);
-        });
-        for (name, reason) in failed {
-            report.failed.push((name.into(), reason));
+/// Allow this process more open files than the system's default.
+///
+/// macOS starts programs with a limit of 256 open files, and plugins use
+/// them up quickly: many open several as they load (threads waiting on
+/// network or file events, licence checks). Once the limit is reached, the
+/// next plugin to need one fails, and some plugins crash when that happens.
+/// The limit is raised as far as the system allows, up to 10 240. Returns
+/// the limit now in force, if it could be read.
+pub fn raise_open_file_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrlimit and setrlimit with a valid, initialized struct.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return None;
+            }
+            let wanted = limit.rlim_max.min(10_240);
+            if limit.rlim_cur < wanted {
+                let raised = libc::rlimit {
+                    rlim_cur: wanted,
+                    rlim_max: limit.rlim_max,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                    return Some(wanted);
+                }
+            }
+            Some(limit.rlim_cur)
         }
     }
-    (plugins, report)
+    #[cfg(not(unix))]
+    None
 }
 
 /// Let the platform's main event loop run for up to `seconds`.

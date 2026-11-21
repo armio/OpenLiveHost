@@ -20,7 +20,11 @@ pub fn browser_panel(
     let more = kit::card_heading(ui, "Plugins", Some(&count), Some("Plugin list actions"));
     if let Some(more) = more {
         kit::menu(&more, |ui| {
-            if ui.button("Rescan").on_hover_text(RESCAN_HINT).clicked() {
+            let rescan = ui
+                .add_enabled(state.rescan.is_none(), egui::Button::new("Rescan"))
+                .on_hover_text(RESCAN_HINT)
+                .on_disabled_hover_text("A rescan is running");
+            if rescan.clicked() {
                 actions.push(Action::RescanPlugins);
                 ui.close();
             }
@@ -33,6 +37,9 @@ pub fn browser_panel(
                 ui.close();
             }
         });
+    }
+    if let Some(progress) = &state.rescan {
+        rescan_progress(ui, progress);
     }
     kit::search_field(ui, &mut state.browser_filter, "Search plugins");
     if let Some(format) = kit::segmented(
@@ -81,7 +88,7 @@ pub fn browser_panel(
                     let (title, body) = if state.browser_format == Some(PluginFormat::Vst3) {
                         (
                             "No VST3 plugins found yet",
-                            "The first scan loads every plugin once and can take a while.",
+                            "The first rescan loads every plugin once and can take a while.",
                         )
                     } else {
                         (
@@ -91,7 +98,9 @@ pub fn browser_panel(
                     };
                     kit::empty_state(ui, title, body);
                     // What to do about it is right here, not in a menu.
-                    if Pill::new("Rescan").kind(Kind::Glass).show(ui).clicked() {
+                    if state.rescan.is_none()
+                        && Pill::new("Rescan").kind(Kind::Glass).show(ui).clicked()
+                    {
                         actions.push(Action::RescanPlugins);
                     }
                 }
@@ -113,8 +122,30 @@ pub fn browser_panel(
         });
 }
 
-const RESCAN_HINT: &str = "Look for newly installed plugins. New VST3 plugins are loaded once to \
-                           see what they contain, so this can take a while.";
+const RESCAN_HINT: &str = "Look for newly installed plugins. Each new plugin is loaded once, in a \
+                           separate process, to see what it contains. That can take a while; \
+                           the show carries on meanwhile.";
+
+/// How far the rescan has got: what it is loading, and a bar.
+fn rescan_progress(ui: &mut Ui, progress: &olh_plugins::scanner::Progress) {
+    let total = progress.total.max(progress.done);
+    let counted = if total == 0 {
+        "Rescanning…".to_string()
+    } else {
+        format!("Rescanning {} of {total}", (progress.done + 1).min(total))
+    };
+    ui.add(egui::Label::new(kit::strong(&counted)).truncate());
+    if let Some(current) = &progress.current {
+        ui.add(egui::Label::new(kit::hint(current)).truncate());
+    }
+    let fraction = if total == 0 {
+        0.0
+    } else {
+        progress.done as f32 / total as f32
+    };
+    kit::progress_bar(ui, fraction, &counted);
+    ui.add_space(theme::GAP / 2.0);
+}
 
 /// One plugin, with the button that adds it: to the selected chain, or to
 /// one chosen from a list if none is selected. Double-clicking the name is a

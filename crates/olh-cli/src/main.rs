@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::Session;
 use olh_core::{Engine, PluginDescriptor, PluginFormat, PluginLoader};
+use olh_plugins::scanner::{Rescan, RescanOptions, Worker};
 use olh_plugins::HostLoader;
 
 #[derive(Parser)]
@@ -26,7 +27,8 @@ enum Command {
     Plugins {
         /// Only show plugins whose name or vendor contains this text
         filter: Option<String>,
-        /// Look through the VST3 folders again (loads new plugins once)
+        /// Look for new plugins (each new one is loaded once, in a separate
+        /// process)
         #[arg(long)]
         rescan: bool,
     },
@@ -73,6 +75,9 @@ enum Command {
 }
 
 fn main() {
+    // A rescan starts this program again to look at plugins out of harm's way.
+    olh_plugins::scanner::serve_if_worker();
+    olh_plugins::raise_open_file_limit();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     if let Err(err) = dispatch(Cli::parse().command) {
         // `{:#}` prints the whole cause chain on one line, without a
@@ -134,19 +139,23 @@ fn format_code(format: PluginFormat) -> &'static str {
 fn plugins(filter: Option<&str>, rescan: bool) -> Result<()> {
     let needle = filter.map(str::to_lowercase);
     let all = if rescan {
-        let (all, report) = olh_plugins::rescan(&mut |bundle| {
-            eprintln!("scanning {}", bundle.display());
+        let worker = Worker::this_program().context("finding this program to scan with")?;
+        let mut shown = None;
+        let report = Rescan::start(RescanOptions::new(worker)).wait_with(|progress| {
+            if progress.current.is_some() && progress.current != shown {
+                shown.clone_from(&progress.current);
+                eprintln!(
+                    "[{}/{}] {}",
+                    progress.done + 1,
+                    progress.total.max(progress.done + 1),
+                    progress.current.as_deref().unwrap_or_default()
+                );
+            }
         });
-        for (bundle, reason) in &report.failed {
-            eprintln!("warning: {}: {reason}", bundle.display());
+        for (name, reason) in &report.failed {
+            eprintln!("warning: {name}: {reason}");
         }
-        for bundle in &report.blocked {
-            eprintln!(
-                "warning: {} skipped: it crashed an earlier scan",
-                bundle.display()
-            );
-        }
-        all
+        report.plugins
     } else {
         olh_plugins::scan()
     };

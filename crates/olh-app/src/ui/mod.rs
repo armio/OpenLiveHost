@@ -241,6 +241,8 @@ pub struct UiState {
     pub show_timeline: bool,
     /// Whether the plugin list is shown (remembered in the settings).
     pub show_browser: bool,
+    /// How far a rescan of the plugins has got, while one runs.
+    pub rescan: Option<olh_plugins::scanner::Progress>,
     pub timeline: timeline::TimelineState,
     /// The processing-time figures as shown in the status bar.
     pub processing: processing::ProcessingReadout,

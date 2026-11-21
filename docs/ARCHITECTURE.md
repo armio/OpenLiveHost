@@ -223,9 +223,9 @@ still opens: the plugin stays, keeping its state, not running, and says why.
 
 So that the plugin list can filter without loading plugins, widths are kept
 between launches (`olh_plugins::widths`, keyed by format, id and version).
-A *Rescan* loads every plugin not asked before once and asks it, with the
-same crash marker as the VST3 scan; a plugin loaded onto a chain is asked
-anyway, and its answer kept too. Until then a plugin's widths are not known
+A *Rescan* asks every plugin not asked before, in a scanner process (see
+*Rescanning* below); a plugin loaded onto a chain is asked anyway, and its
+answer kept too. Until then a plugin's widths are not known
 and it is offered everywhere; trying it decides.
 
 A plugin says how wide its sidechain is (`sidechain_channels`, zero for
@@ -278,10 +278,51 @@ units through the system's bridge.
   is not activated.
 - **Sidechain**: the plugin's first auxiliary input bus. It is activated,
   and included in the bus arrangement asked for, only while it is fed.
-- **Scanning** has to load plugin code, so results are cached per bundle
-  (keyed by modification time) and a marker file records which bundle is
-  being loaded. If the host dies there, the next scan blocks that bundle.
+- **Scanning** has to load plugin code, so it is done by a rescan, in
+  scanner processes, and the results are cached per bundle (keyed by
+  modification time).
 - Modules are never unloaded while the host runs.
+
+### Rescanning
+
+Finding out what a VST3 bundle contains, and which widths a plugin takes,
+means loading the plugin's code. Plugins run code as they load (they start
+threads, open files and sockets, check licences), some of that code is
+broken, and a loaded plugin cannot be unloaded. A host that loaded every
+installed plugin to look at it would carry hundreds of them for the rest of
+the show, and could be taken down by any of them: macOS gives a program 256
+open files by default, and a few hundred plugins use them up, at which point
+the next one to need a file can crash.
+
+So the host never loads a plugin just to look at it (`olh_plugins::scanner`).
+A `Rescan` lists what is installed without loading anything (the Audio Unit
+registry, the VST3 folders, the caches), then runs *scanner processes*: the
+host's own program started again with `--olh-scan-worker`. The app and the
+CLI call `scanner::serve_if_worker()` first thing in `main`, so nothing else
+is set up in a scanner. Each scanner gets a batch of tasks on its standard
+input (a bundle to describe and whose plugins to ask, or one plugin to ask),
+reports on each as it goes, one JSON line each on a standard output kept for
+the reports (what plugins print goes to the error output), and exits without
+running the plugins' clean-up code.
+
+Up to four scanners run at once (half the cores), each on up to eight
+tasks. The host reads their reports on background threads:
+
+- A scanner that crashes, or reports nothing for a minute, is stopped. The
+  task it was on is reported as failed, with the reason (*it crashed while
+  being loaded: signal 6 (abort)*) and the end of its error output in the
+  log; if it had already listed a bundle's plugins, the bundle is kept and
+  only the plugin it was asking fails. The tasks it had not got to go to a
+  fresh scanner. A scanner that exits without starting anything has its
+  first task counted as failed, so a rescan always moves on.
+- Each bundle found is written to the VST3 cache at once, widths at least
+  every half second, each file written whole and then put in place.
+  Failures are not cached: the next rescan tries them again, which costs a
+  scanner process and nothing else.
+
+The interface polls the rescan every frame for its progress and takes the
+result when it is done. Both programs also raise the open-file limit at
+start (`raise_open_file_limit`), since a show loads plugins too.
 
 ### Adding a format
 
@@ -304,7 +345,7 @@ also says how much of its audio was processed, in part or entirely, on an
 efficiency core.
 
 Recording on the audio thread rather than sampling from the interface is
-deliberate: the interface is busy (a file dialog, a plugin scan) at exactly
+deliberate: the interface is busy (a file dialog, a session loading) at exactly
 the moments worth looking at later. If the queue fills because the control
 thread is not draining it, the meter keeps accumulating into the current
 bucket, so a stall costs time resolution but never hides a peak.

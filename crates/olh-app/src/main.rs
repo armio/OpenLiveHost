@@ -28,6 +28,11 @@ Options:
 ";
 
 fn main() -> eframe::Result {
+    // A rescan starts this program again to look at plugins out of harm's
+    // way: nothing below is set up then.
+    olh_plugins::scanner::serve_if_worker();
+    // Plugins use up the 256 open files macOS allows by default.
+    olh_plugins::raise_open_file_limit();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();

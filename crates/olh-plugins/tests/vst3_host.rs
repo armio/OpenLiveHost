@@ -12,6 +12,7 @@ use olh_core::plugin::{
 };
 use olh_core::session::Session;
 use olh_core::{AudioBuffer, AudioConfig, Engine, SidechainPatch, SidechainSource};
+use olh_plugins::scanner::{self, Rescan, RescanOptions, RescanReport, Worker};
 use olh_plugins::{vst3, HostLoader};
 use olh_test_vst3::{
     LATENCY_SAMPLES, PARAM_GAIN, PARAM_LEVEL, PARAM_MUTE, PLUGIN_NAME, PROCESSOR_ID,
@@ -196,6 +197,10 @@ impl Fixture {
         self.root.join("cache").join("vst3.json")
     }
 
+    fn widths_file(&self) -> PathBuf {
+        self.root.join("cache").join("widths.json")
+    }
+
     fn descriptor(&self) -> PluginDescriptor {
         let mut found = vst3::scan_bundle(&self.bundle).expect("scan bundle");
         assert_eq!(found.len(), 1, "{found:?}");
@@ -258,22 +263,35 @@ fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-5
 }
 
-#[test]
-fn scanning_finds_the_plugin_and_caches_it() {
-    let fixture = Fixture::new("scan");
-    let mut loaded = Vec::new();
-    let report = vst3::scan_in(
-        &[fixture.plugins_folder()],
-        &fixture.cache_file(),
-        &mut |p| loaded.push(p.to_path_buf()),
+/// A rescan of the fixture's folder only, by real scanner processes.
+fn rescan(fixture: &Fixture) -> RescanReport {
+    let worker = Worker::program(
+        env!("CARGO_BIN_EXE_olh-scan-worker"),
+        [scanner::WORKER_FLAG],
     );
-    assert!(report.failed.is_empty(), "{:?}", report.failed);
-    assert_eq!(loaded, vec![fixture.bundle.clone()]);
-    assert_eq!(report.plugins.len(), 1);
+    let mut options = RescanOptions::new(worker);
+    options.vst3_folders = vec![fixture.plugins_folder()];
+    options.vst3_cache = Some(fixture.cache_file());
+    options.widths_cache = Some(fixture.widths_file());
+    options.audio_units = false;
+    Rescan::start(options).wait()
+}
 
-    let plugin = &report.plugins[0];
+#[test]
+fn a_rescan_finds_the_plugin_and_its_widths_in_a_scanner_process() {
+    let fixture = Fixture::new("scan");
+    let report = rescan(&fixture);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    // The bundle, then the plugin in it.
+    assert_eq!(report.looked_at, 2);
+    let found: Vec<&PluginDescriptor> = report
+        .plugins
+        .iter()
+        .filter(|p| p.format == PluginFormat::Vst3)
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let plugin = found[0];
     println!("{plugin:#?}");
-    assert_eq!(plugin.format, PluginFormat::Vst3);
     assert_eq!(plugin.id, PROCESSOR_ID);
     assert_eq!(plugin.name, PLUGIN_NAME);
     assert_eq!(plugin.vendor, VENDOR);
@@ -281,45 +299,51 @@ fn scanning_finds_the_plugin_and_caches_it() {
     assert_eq!(plugin.category, SUB_CATEGORIES);
     assert_eq!(plugin.path, fixture.bundle);
     assert!(!plugin.is_instrument);
+    assert_eq!(plugin.widths, Some(Widths::of([1, 2])));
+    // The built-ins are listed too.
+    assert!(report
+        .plugins
+        .iter()
+        .any(|p| p.format == PluginFormat::Builtin));
 
-    // The cache answers without loading anything...
-    assert_eq!(vst3::cached_in(&fixture.cache_file()), report.plugins);
-    // ...and an unchanged bundle is not loaded again.
-    let mut reloaded = 0;
-    let again = vst3::scan_in(
-        &[fixture.plugins_folder()],
-        &fixture.cache_file(),
-        &mut |_| reloaded += 1,
+    // The next launch knows it all without loading anything...
+    let mut listed = vst3::cached_in(&fixture.cache_file());
+    olh_plugins::widths::apply_from(&fixture.widths_file(), &mut listed);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].widths, Some(Widths::of([1, 2])));
+    // ...and the next rescan loads nothing it has seen.
+    let again = rescan(&fixture);
+    assert_eq!(again.looked_at, 0);
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(
+        again
+            .plugins
+            .iter()
+            .filter(|p| p.format == PluginFormat::Vst3)
+            .count(),
+        1
     );
-    assert_eq!(reloaded, 0);
-    assert_eq!(again.plugins, report.plugins);
 }
 
 #[test]
-fn a_rescan_asks_each_plugin_its_widths_once() {
-    let fixture = Fixture::new("widths");
-    let mut plugins = vst3::scan_in(
-        &[fixture.plugins_folder()],
-        &fixture.cache_file(),
-        &mut |_| {},
+fn a_bundle_that_will_not_load_is_reported_and_the_rest_are_found() {
+    let fixture = Fixture::new("broken");
+    // Sorted before the real one, so the same scanner gets to it first.
+    std::fs::create_dir_all(fixture.plugins_folder().join("Broken.vst3")).unwrap();
+    // Left behind by a version that scanned inside the host: ignored.
+    std::fs::create_dir_all(fixture.cache_file().parent().unwrap()).unwrap();
+    std::fs::write(
+        fixture.cache_file().with_extension("scanning"),
+        fixture.bundle.display().to_string(),
     )
-    .plugins;
-    assert_eq!(plugins[0].widths, None, "a scan alone does not ask");
-    let file = fixture.root.join("cache").join("widths.json");
-    let mut asked = Vec::new();
-    let failed =
-        olh_plugins::widths::probe_missing(&file, &mut plugins, &mut HostLoader::new(), &mut |p| {
-            asked.push(p.name.clone())
-        });
-    assert!(failed.is_empty(), "{failed:?}");
-    assert_eq!(asked, vec![PLUGIN_NAME.to_string()]);
-    assert_eq!(plugins[0].widths, Some(Widths::of([1, 2])));
-    assert_eq!(plugins[0].widths.unwrap().describe(), "Mono or stereo");
-
-    // The next launch knows without loading it.
-    let mut listed = vst3::cached_in(&fixture.cache_file());
-    olh_plugins::widths::apply_from(&file, &mut listed);
-    assert_eq!(listed[0].widths, Some(Widths::of([1, 2])));
+    .unwrap();
+    let report = rescan(&fixture);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    assert_eq!(report.failed[0].0, "Broken");
+    assert!(report.plugins.iter().any(|p| p.id == PROCESSOR_ID));
+    assert!(!fixture.cache_file().with_extension("scanning").exists());
+    // Not kept: it is tried again next time.
+    assert_eq!(vst3::cached_in(&fixture.cache_file()).len(), 1);
 }
 
 #[test]

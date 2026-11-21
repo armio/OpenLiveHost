@@ -19,6 +19,11 @@ vst3 = "0.3"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 libloading = "0.9"
 
+[target.'cfg(unix)'.dependencies]
+# Scanner processes: their own standard output, a quick exit, the open-file
+# limit.
+libc = "0.2"
+
 [dev-dependencies]
 # Built alongside the tests so there is a real VST3 plugin to host.
 olh-test-vst3 = { path = "../olh-test-vst3" }

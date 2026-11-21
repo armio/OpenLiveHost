@@ -2815,6 +2815,7 @@ version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
  "dirs",
+ "libc",
  "libloading 0.9.1",
  "log",
  "objc2 0.6.5",
