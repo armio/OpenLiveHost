@@ -17,8 +17,13 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 
 ## What it does
 
-- **Chains** — a row of plugins with a fader, mute and meters. Mono, stereo
-  or up to 64 channels wide.
+- **Chains** — a row of plugins with a gain before them and a gain after
+  them, a level meter at each end, and a mute. Mono, stereo or up to 64
+  channels wide.
+- **Sidechains** — a plugin with a sidechain input (a compressor's key, a
+  ducker, a gate) can be fed from any other chain or straight from hardware
+  inputs. It is one choice in the plugin's menu; a connection that would
+  feed a chain back into itself is not offered.
 - **Routing** — patch any hardware input or chain output to any chain input
   or hardware output. Chains can feed other chains, so buses, parallel
   processing and effect returns are just routes. Feedback loops are refused.
@@ -30,11 +35,11 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   that crashes the scan is skipped from then on instead of taking the host
   down at every launch.
 - **Snapshots** — store and recall the parameters of every plugin plus
-  faders, mutes and bypasses. Recall is by parameter (glitch-free, the
+  gains, mutes and bypasses. Recall is by parameter (glitch-free, the
   default) or by full plugin state. Any chain or plugin can be made
   snapshot-safe.
 - **Cue list** — a running order of snapshots with a big GO button.
-- **MIDI control** — MIDI learn for faders, mutes, bypasses, plugin
+- **MIDI control** — MIDI learn for gains, mutes, bypasses, plugin
   parameters, snapshot recall, cues and tap tempo. Controllers plugged in
   mid-session are picked up automatically.
 - **Low latency** — input and output run in a single CoreAudio callback with
@@ -49,12 +54,16 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   one buffer, in milliseconds, next to the slowest recent buffer and how long
   a buffer lasts: the headroom as a time, not just a percentage.
 - **Built for a show** — the audio thread never waits on the interface:
-  edits are compiled off to the side and swapped in. Bypass crossfades, fader
-  moves ramp, and a plugin that outputs garbage (NaN) has its chain silenced
+  edits are compiled off to the side and swapped in. Bypass crossfades, gain
+  changes ramp, and a plugin that outputs garbage (NaN) has its chain silenced
   for that block instead of reaching the PA. Sessions are saved atomically; a
   session opened on a machine missing a plugin keeps that plugin's settings.
-- **Utilities included** — trim/polarity, an alignment delay and a tone/pink
-  noise generator.
+- **Made for a touch screen** — everything that is pressed is at least a
+  fingertip (44 points) high, with room around it. Nothing needs a hover, a
+  right-click or a double-click: each of those is a shortcut for something
+  that also has a button or a menu. A mouse and a keyboard work as before.
+- **Utilities included** — trim/polarity, an alignment delay, a ducker and a
+  tone/pink noise generator.
 
 ## Running it
 
@@ -97,22 +106,32 @@ Notes for macOS:
 
 ## Using it
 
-1. **Chain → Add stereo chain** (or mono). Pick its input and output at the
-   top and bottom of the strip.
-2. Press **Add plugin** on the chain and pick one from the list that opens
-   (type to search). The browser on the left does the same for the selected
-   chain: double-click a plugin there. Click a plugin's name to open its
-   editor; its light bypasses it; its `⋯` menu reorders or removes it.
-3. Set things up for a song, type a name under *Snapshots* and press
-   **Store**. Double-click a snapshot to recall it; a green light marks the
+1. **Chain → Add stereo chain** (or mono). The block at the top of the strip
+   is its input and the one at the bottom its output: each shows what it is
+   patched to, its gain, and the level there. Press *IN* or *OUT* to patch
+   it to the hardware.
+2. **Set a gain** by dragging sideways anywhere on its block (hold Shift for
+   fine steps), or press the figure for buttons that step by 1 dB or 0.1 dB
+   and return to 0 dB.
+3. Press **Add plugin** on the chain and pick one from the list that opens
+   (type to search). The plugin list on the left does the same for the
+   selected chain: press the `+` beside a plugin. Press a plugin's name to
+   open its editor; its light bypasses it; its `⋯` menu reorders or removes
+   it.
+4. **Key a plugin from somewhere else** with *Sidechain* in its `⋯` menu:
+   pick a chain or a hardware input. The plugin then shows where its key
+   comes from under its name. Not connected, it listens to its own chain.
+5. Set things up for a song, type a name under *Snapshots* and press
+   **Store**. Select a snapshot and press **Recall**; a green light marks the
    one recalled last.
-4. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
+6. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
    with **GO**. The button says which cue it is about to fire.
-5. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
-   snapshot or cue; right-click a parameter, GO or Tap): choose it and move
-   a control.
+7. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
+   parameter, snapshot or the cue list, and the panel of a gain): choose it
+   and move a control.
 
-For buses and sends, open *Setup → Routing matrix*.
+For buses and sends, open *Setup → Routing matrix*. A plugin's sidechain is a
+destination there too, for anything the menu does not offer.
 
 The header shows the state of the rig at a glance: the audio device, the
 processor load, dropouts, MIDI inputs and the tempo. Each is a light with a
@@ -122,8 +141,8 @@ timeline, to reset the dropout count, for the MIDI assignments.
 Removing a chain or a plugin, deleting a snapshot and replacing a session
 with unsaved changes ask first: none of them can be undone.
 
-Everything can be reached with Tab; a fader that has been clicked moves with
-the arrow keys. ⌘+ and ⌘− zoom the whole window, for a screen that is further
+Everything can be reached with Tab; a gain whose figure has the keyboard
+moves with the arrow keys (Shift for tenths, Home for 0 dB). ⌘+ and ⌘− zoom the whole window, for a screen that is further
 away. [docs/DESIGN.md](docs/DESIGN.md) describes how the interface is put
 together.
 
@@ -239,7 +258,7 @@ Roughly in order:
 - Spreading chains across CPU cores
 - A signed `.app` bundle
 - Separate input and output devices without a manual Aggregate Device
-- Sidechain inputs, per-route send levels in the interface
+- Per-route send levels in the interface
 - MIDI output and OSC control
 - Undo, session autosave and backups
 - Windows and Linux audio backends (the engine already builds there)

@@ -11,13 +11,13 @@ glass cards, white-at-fixed-strengths text and single green signal come from
 [Amable](https://amable.chat); the titled status lights, sections and notices
 come from [OpenVirtualSoundcard](https://github.com/armio/OpenVirtualSoundcard).
 What is added here is what a show needs: meters, a red that means *now*, and
-controls large enough to hit without looking twice.
+controls large enough to hit with a finger without looking twice.
 
 ## Who it is for
 
 Someone running sound for a show: in a dim room, often an arm's length from
-the screen, with their attention on the stage. They glance, they do not read.
-Three things follow.
+a touch screen, with their attention on the stage. They glance, they do not
+read. Four things follow.
 
 - **State before decoration.** What is live, what is muted and what is wrong
   must be readable in a glance. Everything else is quiet.
@@ -25,6 +25,8 @@ Three things follow.
   a plugin, deleting a snapshot and discarding unsaved changes ask first.
 - **It holds still.** Figures that change are set in fixed-width digits and
   refresh a few times a second. Nothing bounces, slides or blinks off.
+- **A finger is enough.** Everything that is pressed is a fingertip across,
+  and nothing needs a hover, a right-click or a double-click. See *Touch*.
 
 ## Colour
 
@@ -34,7 +36,7 @@ Three things follow.
 | `CARD` | `#242424` | Panels, chain strips |
 | `POPOVER` | `#2C2C2C` | Menus, tooltips, dialogs |
 | `ROW` / `ROW_HOVER` / `ROW_QUIET` | `#2F2F2F` / `#3C3C3C` / `#282828` | Rows and controls on a card: at rest, lifted, out of play |
-| `WELL` | `#111111` | Recessed: meters, graphs, fader tracks |
+| `WELL` | `#111111` | Recessed: meters, graphs |
 | `INK` … `INK_FAINT` | `#F8F8F8` at 95, 85, 72, 64, 58 % | Text, strongest to faintest |
 | `INK_GHOST` | `#F8F8F8` at 38 % | Shapes and disabled states only |
 | `SIGNAL` | `#1FF431` | Live, on, go |
@@ -66,34 +68,72 @@ License; see `crates/olh-app/assets/fonts`).
 
 | Style | Size | Used for |
 | --- | --- | --- |
-| Title | 19, SemiBold | The session name |
-| Heading | 15, SemiBold | Chain names, dialog titles |
-| Body | 13.5 | Everything else |
+| Title | 20, SemiBold | The session name |
+| Heading | 16, SemiBold | Chain names, dialog titles |
+| Body | 14 | Everything else |
 | Small | 12 | Hints, secondary figures |
 | Caption | 11, SemiBold, capitals, spaced | Section labels: `CUES`, `IN`, `CPU` |
 
-Nothing is set below 11. Figures that change (levels, percentages,
-milliseconds, clock times) are in DM Mono so their width does not.
+Five sizes, no others. Nothing is set below 11. Figures that change (levels,
+gains, percentages, milliseconds, clock times) are in DM Mono so their width
+does not, and a negative gain is written with a minus sign as wide as the
+plus (`−6.0`, not `-6.0`) so the figures of neighbouring chains line up.
 
 ## Shape and space
 
 - Cards have a 14 radius and a hairline edge; groups 10; rows and controls 8;
   buttons are pills.
-- 8 between cards and between a card and the window edge; 12 inside a card.
-- A row or button that can be clicked is at least 24 high. The controls that
-  matter mid-show are larger: GO is 44, mute 28 by 68, a plugin's light sits
-  in a 26 square.
+- Spacing is in steps of 4: 8 between cards, between a card and the window
+  edge, and between the parts of a card; 12 inside a card; 4 between the rows
+  of one list.
+
+## Touch
+
+The sizes are tokens in `theme.rs` (`TOUCH`, `TOUCH_GAP`), and the ones that
+matter are checked when the app is built: a change that takes them below the
+platform guidelines does not compile.
+
+- **A fingertip.** Everything that is pressed is at least 44 by 44, with at
+  least 8 between it and the next thing. That is every button, row, menu
+  item, field and matrix cell, and the default for anything added later. GO
+  is larger: 52.
+- **Drawn smaller, pressed larger.** A plugin's light is 12 across and the
+  three dots of a menu are smaller still, but each is pressed over a 44
+  square. What lights up under the pointer is the size of what is drawn, so
+  the screen does not look as if it were made of slabs.
+- **Rows of one list sit closer** than separate controls (4 apart, 2 in a
+  menu): each is already a full fingertip high.
+- **Nothing is hidden behind a hover.** The `+` that adds a plugin from the
+  list is always there. Tooltips explain; they never hold the only way to do
+  something.
+- **Nothing needs a second button or a second click.** A right-click and a
+  double-click are shortcuts for something that also has a menu or a button:
+  recall a snapshot (select it, press *Recall*), fire a cue (its menu),
+  assign a MIDI control (the menu of the thing, or the panel of a gain),
+  rename a chain (its menu).
+- **A drag has a way around it.** A gain is dragged, and can also be stepped
+  with buttons or the arrow keys; the timeline is dragged, and has range
+  buttons.
+- **A press is answered at once.** What is pressed darkens or lifts while
+  the finger is on it, without moving anything around it. Nothing acts until
+  the finger is lifted, so a press that turns into a scroll does nothing.
+
+Words and lights that are not pressed stay as tall as their text
+(`kit::text_row`): a caption is not a button and does not take a button's
+room.
 
 ## Parts
 
 | Part | In `kit.rs` | Notes |
 | --- | --- | --- |
 | Card | `card`, `card_frame` | Every panel is ground with cards on it |
+| Card heading | `card_heading` | The card's name, a quiet note, and the button for its menu |
 | Caption | `caption` | The label of a section or a status light |
 | Status light | `status_light`, `status_block` | Caption, light, word. The word carries the meaning |
 | Light | `led`, `Led` | On, off (a ring), pending (pulses), caution, alert |
 | Button | `Pill`, `Kind` | Signal (the one lit action), glass, ink (a commit that cannot be undone), ghost, alert |
-| Icon button | `icon_button` | Drawn symbols, so they look the same on every machine |
+| Icon button | `icon_button` | Drawn symbols, so they look the same on every machine. A small disc, pressed over a fingertip |
+| Menu | `menu`, `menu_spacing` | Hangs on a button. Items are a fingertip high and sit close |
 | Segmented control | `segmented` | A choice between a few visible options |
 | Checkbox | `check` | A ringed box that fills with a tick |
 | Search field | `search_field` | |
@@ -103,8 +143,27 @@ milliseconds, clock times) are in DM Mono so their width does not.
 | Empty state | `empty_state` | What belongs here, and how to put it there |
 | Confirmation | `confirm`, `Confirmation` | See below |
 
-The audio widgets (fader, meter, plugin light, load bar) are in
+The audio widgets (the gain module, meter, plugin light, load bar) are in
 `widgets.rs` and follow the same rules.
+
+### The gain module
+
+Each end of a chain is one block: what it is patched to, its gain, and the
+level after that gain. A chain has no fader; it has one of these before its
+plugins and one after.
+
+- The **patch** (top left) and the **figure** (top right) are buttons. The
+  patch opens the list of hardware channels; the figure opens steps of 1 dB
+  and 0.1 dB, a button for 0 dB, and MIDI learn.
+- The **line** under them shows where the gain stands, with unity in the
+  middle: a cut reaches left of the tick, a boost right of it. Dragging
+  sideways anywhere on the block moves it. The whole range is 320 across
+  whatever the width of the strip, so a decibel near unity is several pixels
+  and Shift makes it five times finer. A dragged gain lands on tenths and
+  catches on 0 dB.
+- The **meter** under the line is the level after this gain: one bar per
+  channel, green to −12 dBFS, amber to full scale, red above, with the peak
+  held as a tick.
 
 ## Words
 
@@ -131,14 +190,25 @@ one fails the build:
 
 And by construction:
 
-- Everything that can be clicked can be reached with Tab and pressed with
-  Space or Enter, and shows a green ring while it has the keyboard. A fader
-  that has been clicked moves with the arrow keys (Shift for tenths of a dB,
-  Home for unity).
+- Everything that can be pressed can be reached with Tab and pressed with
+  Space or Enter, and shows a green ring while it has the keyboard. A gain
+  whose figure has the keyboard moves with the arrow keys (Shift for tenths
+  of a dB, Home for unity).
 - Every custom control tells a screen reader what it is and what state it is
   in.
 - The window can be zoomed with ⌘+ and ⌘− for a screen that is further away.
 
-Not done yet: nothing has been tried with VoiceOver on a real Mac, and the
-timeline graph itself answers only to the pointer (its range buttons cover
-most of what dragging and scrolling do).
+Not done yet: nothing has been tried with VoiceOver or on a touch screen on
+a real Mac (the sizes are measured, the feel is not), and the timeline graph
+itself answers only to the pointer (its range buttons cover most of what
+dragging and scrolling do).
+
+## Where the rules come from
+
+The touch sizes are Apple's (44 points) and the spacing and feedback rules
+are the common ground of Apple's and Google's guidelines, as collected in
+the checklists of
+[ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill):
+targets of 44 with 8 between them, no path that needs a hover, a right-click
+or a drag alone, feedback on press without layout shift, one type scale, a
+4/8 spacing rhythm, and fixed-width figures for values that change.

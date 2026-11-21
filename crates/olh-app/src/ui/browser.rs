@@ -16,14 +16,24 @@ pub fn browser_panel(
     state: &mut UiState,
     actions: &mut Vec<Action>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(kit::caption("Plugins"));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(kit::hint(plugins.len().to_string()))
-                .on_hover_text("Plugins known on this computer");
+    let count = plugins.len().to_string();
+    let more = kit::card_heading(ui, "Plugins", Some(&count), Some("Plugin list actions"));
+    if let Some(more) = more {
+        kit::menu(&more, |ui| {
+            if ui.button("Rescan").on_hover_text(RESCAN_HINT).clicked() {
+                actions.push(Action::RescanPlugins);
+                ui.close();
+            }
+            if ui
+                .button("Hide plugin list")
+                .on_hover_text("Bring it back from the Setup menu")
+                .clicked()
+            {
+                state.show_browser = false;
+                ui.close();
+            }
         });
-    });
-    ui.add_space(2.0);
+    }
     kit::search_field(ui, &mut state.browser_filter, "Search plugins");
     if let Some(format) = kit::segmented(
         ui,
@@ -47,9 +57,9 @@ pub fn browser_panel(
         .and_then(|id| chains.iter().find(|c| c.id == id));
     ui.add(
         egui::Label::new(match target {
-            Some(chain) => kit::hint(format!("Double-click to add to {}", chain.name)),
+            Some(chain) => kit::hint(format!("+ adds to {}", chain.name)),
             None if chains.is_empty() => kit::hint("Add a chain, then add plugins to it"),
-            None => kit::hint("Select a chain to add plugins to it"),
+            None => kit::hint("+ asks which chain to add to"),
         })
         .truncate(),
     );
@@ -57,31 +67,33 @@ pub fn browser_panel(
     let groups = grouped(plugins, state.browser_format, &state.browser_filter);
     let searching = !state.browser_filter.trim().is_empty();
 
-    let footer = 40.0;
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .max_height((ui.available_height() - footer).max(40.0))
         .show(ui, |ui| {
             if groups.is_empty() {
-                if state.browser_format == Some(PluginFormat::Vst3) && !searching {
-                    kit::empty_state(
-                        ui,
-                        "No VST3 plugins found yet",
-                        "Press Rescan to look for them. The first scan loads every \
-                         plugin once and can take a while.",
-                    );
-                } else if searching {
+                if searching {
                     kit::empty_state(
                         ui,
                         "No plugins match",
                         "Try fewer letters or another format.",
                     );
                 } else {
-                    kit::empty_state(
-                        ui,
-                        "No plugins found",
-                        "Press Rescan to look for installed plugins.",
-                    );
+                    let (title, body) = if state.browser_format == Some(PluginFormat::Vst3) {
+                        (
+                            "No VST3 plugins found yet",
+                            "The first scan loads every plugin once and can take a while.",
+                        )
+                    } else {
+                        (
+                            "No plugins found",
+                            "Rescan looks for plugins installed on this computer.",
+                        )
+                    };
+                    kit::empty_state(ui, title, body);
+                    // What to do about it is right here, not in a menu.
+                    if Pill::new("Rescan").kind(Kind::Glass).show(ui).clicked() {
+                        actions.push(Action::RescanPlugins);
+                    }
                 }
             }
             for (vendor, list) in groups {
@@ -91,7 +103,7 @@ pub fn browser_panel(
                     .open(searching.then_some(true))
                     .default_open(true)
                     .show_unindented(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         for plugin in list {
                             plugin_row(ui, plugin, target, chains, actions);
                         }
@@ -99,25 +111,14 @@ pub fn browser_panel(
                     });
             }
         });
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if Pill::new("Rescan")
-            .kind(Kind::Glass)
-            .show(ui)
-            .on_hover_text(
-                "Look for newly installed plugins. New VST3 plugins are loaded once to \
-                 see what they contain, so this can take a while.",
-            )
-            .clicked()
-        {
-            actions.push(Action::RescanPlugins);
-        }
-    });
 }
 
-/// One plugin: double-click, or the plus that appears under the pointer,
-/// adds it to the selected chain; right-click offers every chain.
+const RESCAN_HINT: &str = "Look for newly installed plugins. New VST3 plugins are loaded once to \
+                           see what they contain, so this can take a while.";
+
+/// One plugin, with the button that adds it: to the selected chain, or to
+/// one chosen from a list if none is selected. Double-clicking the name is a
+/// shortcut for the same.
 fn plugin_row(
     ui: &mut Ui,
     plugin: &PluginDescriptor,
@@ -125,73 +126,98 @@ fn plugin_row(
     chains: &[ChainView],
     actions: &mut Vec<Action>,
 ) {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &plugin.name));
-    let over_plus = response
-        .hover_pos()
-        .is_some_and(|pos| pos.x >= rect.right() - 30.0);
-    if ui.is_rect_visible(rect) {
-        let lifted = response.hovered() || response.has_focus();
-        if lifted {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), theme::ROW);
-        }
-        kit::focus_ring(ui, &response, f32::from(theme::RADIUS_ROW));
-        let painter = ui.painter();
-        let room = if lifted && target.is_some() {
-            34.0
-        } else {
-            8.0
-        };
-        let clip = rect.with_max_x(rect.right() - room);
-        painter.with_clip_rect(clip).text(
-            egui::pos2(rect.left() + 8.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            &plugin.name,
-            egui::FontId::proportional(theme::SIZE_BODY),
-            if lifted { theme::INK } else { theme::INK_BODY },
-        );
-        if lifted && target.is_some() {
-            let center = egui::pos2(rect.right() - 15.0, rect.center().y);
-            if over_plus {
-                painter.circle_filled(center, 11.0, theme::ROW_HOVER);
-            }
-            kit::paint_icon(painter, center, Icon::Plus, theme::INK);
-        }
-    }
-
-    let add = response.double_clicked()
-        || (response.clicked() && over_plus)
-        // Enter or Space on a focused row.
-        || (response.clicked() && response.has_focus() && response.hover_pos().is_none());
-    if add {
-        if let Some(chain) = target {
-            actions.push(Action::AddPlugin(chain.id, plugin.clone()));
-        }
-    }
-    response
-        .on_hover_ui_at_pointer(|ui| {
-            ui.label(kit::strong(&plugin.name));
-            let mut line = plugin.format.label().to_string();
-            if !plugin.category.is_empty() {
-                line.push_str(&format!(" · {}", plugin.category));
-            }
-            if !plugin.version.is_empty() {
-                line.push_str(&format!(" · v{}", plugin.version));
-            }
-            ui.label(line);
-            ui.label(kit::hint(&plugin.id));
-        })
-        .context_menu(|ui| {
-            for chain in chains {
-                if ui.button(format!("Add to {}", chain.name)).clicked() {
-                    actions.push(Action::AddPlugin(chain.id, plugin.clone()));
-                    ui.close();
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::ROW_HEIGHT),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let add_name = match target {
+                Some(chain) => format!("Add {} to {}", plugin.name, chain.name),
+                None => format!("Add {} to a chain", plugin.name),
+            };
+            let add = kit::icon_button(ui, Icon::Plus, &add_name);
+            match target {
+                Some(chain) => {
+                    if add.clicked() {
+                        actions.push(Action::AddPlugin(chain.id, plugin.clone()));
+                    }
+                }
+                None => {
+                    kit::menu(&add, |ui| add_to_menu(ui, plugin, chains, actions));
                 }
             }
-            if chains.is_empty() {
-                ui.label(kit::hint("Add a chain first"));
+
+            let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &plugin.name));
+            if ui.is_rect_visible(rect) {
+                let lifted = response.hovered() || response.has_focus();
+                let fill = if response.is_pointer_button_down_on() {
+                    Some(theme::ROW_HOVER)
+                } else if lifted {
+                    Some(theme::ROW)
+                } else {
+                    None
+                };
+                if let Some(fill) = fill {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), fill);
+                }
+                kit::focus_ring(ui, &response, f32::from(theme::RADIUS_ROW));
+                let color = if lifted { theme::INK } else { theme::INK_BODY };
+                let painter = ui.painter();
+                let name = kit::truncated(
+                    painter,
+                    &plugin.name,
+                    egui::FontId::proportional(theme::SIZE_BODY),
+                    color,
+                    rect.width() - 12.0,
+                );
+                painter.galley(
+                    egui::pos2(rect.left() + 8.0, rect.center().y - name.size().y / 2.0),
+                    name,
+                    color,
+                );
             }
-        });
+            let shortcut = response.double_clicked()
+                // Enter or Space on a focused row.
+                || (response.clicked() && response.has_focus() && response.hover_pos().is_none());
+            if shortcut {
+                if let Some(chain) = target {
+                    actions.push(Action::AddPlugin(chain.id, plugin.clone()));
+                }
+            }
+            response
+                .on_hover_ui_at_pointer(|ui| {
+                    ui.label(kit::strong(&plugin.name));
+                    let mut line = plugin.format.label().to_string();
+                    if !plugin.category.is_empty() {
+                        line.push_str(&format!(" · {}", plugin.category));
+                    }
+                    if !plugin.version.is_empty() {
+                        line.push_str(&format!(" · v{}", plugin.version));
+                    }
+                    ui.label(line);
+                    ui.label(kit::hint(&plugin.id));
+                })
+                .context_menu(|ui| add_to_menu(ui, plugin, chains, actions));
+        },
+    );
+}
+
+/// Every chain the plugin could be added to.
+fn add_to_menu(
+    ui: &mut Ui,
+    plugin: &PluginDescriptor,
+    chains: &[ChainView],
+    actions: &mut Vec<Action>,
+) {
+    for chain in chains {
+        if ui.button(format!("Add to {}", chain.name)).clicked() {
+            actions.push(Action::AddPlugin(chain.id, plugin.clone()));
+            ui.close();
+        }
+    }
+    if chains.is_empty() {
+        ui.label(kit::hint("Add a chain first"));
+    }
 }

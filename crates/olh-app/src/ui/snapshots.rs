@@ -27,11 +27,35 @@ pub fn next_cue(current: Option<usize>, count: usize) -> Option<usize> {
     (next < count).then_some(next)
 }
 
-/// The least the snapshots card needs: its heading, two rows and its
-/// controls.
-const SNAPSHOTS_MIN: f32 = 228.0;
-/// The least the cue card needs: its heading, GO and a row or two.
-const CUES_MIN: f32 = 150.0;
+/// Height of a card's heading: its name, and the button for its menu.
+const HEADING: f32 = theme::TOUCH;
+/// GO is the largest thing on screen that is pressed.
+const GO_HEIGHT: f32 = 52.0;
+/// A cue or snapshot row, and the gap to the next one.
+const ROW: f32 = theme::ROW_HEIGHT;
+const ROW_GAP: f32 = 4.0;
+/// A card's own padding, top and bottom together.
+const CARD_PAD: f32 = 2.0 * theme::PAD as f32;
+/// The least the snapshots card needs: its heading, two rows, and its two
+/// rows of controls.
+const SNAPSHOTS_MIN: f32 = CARD_PAD
+    + HEADING
+    + theme::TOUCH_GAP
+    + (2.0 * ROW + ROW_GAP)
+    + theme::TOUCH_GAP
+    + (2.0 * theme::TOUCH + theme::TOUCH_GAP);
+/// What the cue card holds besides its rows: its heading and GO.
+const CUES_FIXED: f32 = CARD_PAD + HEADING + theme::TOUCH_GAP + GO_HEIGHT + theme::TOUCH_GAP;
+/// The least the cue card needs: one row under GO.
+const CUES_MIN: f32 = CUES_FIXED + ROW;
+
+// Checked when the app is built: rows are a fingertip high and GO is larger
+// still, and both cards fit the column of a 1280 by 800 window (about 470
+// high) without scrolling.
+const _: () = {
+    assert!(ROW >= theme::TOUCH && GO_HEIGHT > theme::TOUCH);
+    assert!(CUES_MIN + theme::GAP + SNAPSHOTS_MIN <= 470.0);
+};
 
 /// How the column's height is shared: `(cues, snapshots)`.
 ///
@@ -42,7 +66,7 @@ pub fn share_height(total: f32, cues: usize, gap: f32) -> (f32, f32) {
     let wanted = if cues == 0 {
         CUES_MIN
     } else {
-        128.0 + cues as f32 * 31.0
+        CUES_FIXED + cues as f32 * (ROW + ROW_GAP) - ROW_GAP
     };
     let cues_height = wanted
         .min(total * 0.5)
@@ -76,38 +100,12 @@ pub fn show_panel(
 
 fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
     let next = next_cue(info.current_cue, info.cues.len());
-    ui.horizontal(|ui| {
-        ui.label(kit::caption("Cues"));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(current) = info.current_cue {
-                ui.label(kit::hint(format!("{} of {}", current + 1, info.cues.len())));
-            }
-        });
-    });
-    ui.add_space(2.0);
-
-    ui.horizontal(|ui| {
-        let back_width = 64.0;
-        let go_width = ui.available_width() - back_width - ui.spacing().item_spacing.x;
-        // The one lit control on screen. It says what it is about to do.
-        let detail = next.map(|index| format!("{} · {}", index + 1, info.cues[index].name));
-        let mut go = Pill::new("GO")
-            .kind(Kind::Signal)
-            .height(44.0)
-            .min_width(go_width)
-            .font(theme::semibold(17.0))
-            .enabled(next.is_some());
-        if let Some(detail) = &detail {
-            go = go.detail(detail);
-        }
-        let go = go
-            .show(ui)
-            .on_hover_text(match (next, info.cues.is_empty()) {
-                (Some(_), _) => "Fire the next cue · right-click to assign a MIDI control",
-                (None, true) => "There are no cues to fire yet",
-                (None, false) => "The last cue has fired",
-            });
-        go.context_menu(|ui| {
+    let place = info
+        .current_cue
+        .map(|current| format!("{} of {}", current + 1, info.cues.len()));
+    let more = kit::card_heading(ui, "Cues", place.as_deref(), Some("Cue list actions"));
+    if let Some(more) = more {
+        kit::menu(&more, |ui| {
             if ui.button("MIDI learn: next cue").clicked() {
                 actions.push(Action::Learn(ControlTarget::NextCue));
                 ui.close();
@@ -117,11 +115,34 @@ fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
                 ui.close();
             }
         });
+    }
+
+    ui.horizontal(|ui| {
+        let back_width = 76.0;
+        let go_width = ui.available_width() - back_width - ui.spacing().item_spacing.x;
+        // The one lit control on screen. It says what it is about to do.
+        let detail = next.map(|index| format!("{} · {}", index + 1, info.cues[index].name));
+        let mut go = Pill::new("GO")
+            .kind(Kind::Signal)
+            .height(GO_HEIGHT)
+            .min_width(go_width)
+            .font(theme::semibold(18.0))
+            .enabled(next.is_some());
+        if let Some(detail) = &detail {
+            go = go.detail(detail);
+        }
+        let go = go
+            .show(ui)
+            .on_hover_text(match (next, info.cues.is_empty()) {
+                (Some(_), _) => "Fire the next cue",
+                (None, true) => "There are no cues to fire yet",
+                (None, false) => "The last cue has fired",
+            });
         if go.clicked() {
             actions.push(Action::NextCue);
         }
         if Pill::new("Back")
-            .height(44.0)
+            .height(GO_HEIGHT)
             .min_width(back_width)
             .enabled(info.current_cue.is_some_and(|index| index > 0))
             .show(ui)
@@ -131,13 +152,12 @@ fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
             actions.push(Action::PreviousCue);
         }
     });
-    ui.add_space(4.0);
 
     ScrollArea::vertical()
         .id_salt("cues")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
             if info.cues.is_empty() {
                 kit::empty_state(
                     ui,
@@ -165,10 +185,13 @@ fn cue_row(
         .snapshot
         .and_then(|id| info.snapshots.iter().find(|s| s.id == id))
         .map(|s| s.name.as_str());
-    let frame = kit::row_frame(is_current, !is_current).inner_margin(Margin::symmetric(4, 1));
+    let frame = kit::row_frame(is_current, !is_current).inner_margin(Margin {
+        left: 8,
+        ..Margin::ZERO
+    });
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.set_height(theme::ROW_HEIGHT - 2.0);
+            ui.set_height(ROW);
             ui.spacing_mut().item_spacing.x = 4.0;
             // Lit: this cue is on. A ring: GO fires this one next.
             let light = if is_current {
@@ -200,7 +223,7 @@ fn cue_row(
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let more = kit::icon_button(ui, Icon::More, "Cue actions");
-                egui::Popup::menu(&more).show(|ui| {
+                kit::menu(&more, |ui| {
                     if ui.button("Fire now").clicked() {
                         actions.push(Action::GoCue(index));
                         ui.close();
@@ -242,7 +265,7 @@ fn cue_row(
                         actions.push(Action::GoCue(index));
                     }
                     row.on_hover_text(match snapshot_name {
-                        Some(name) => format!("Recalls {name} · double-click to fire now"),
+                        Some(name) => format!("Recalls {name} · Fire now is in the menu"),
                         None => "Recalls nothing: its snapshot was deleted".to_string(),
                     });
                 });
@@ -265,43 +288,47 @@ fn snapshots_card(
         state.selected_snapshot = None;
     }
 
-    ui.horizontal(|ui| {
-        ui.label(kit::caption("Snapshots"));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !snapshots.is_empty() {
-                ui.label(kit::hint(snapshots.len().to_string()));
+    // How a recall is done is set once and then left alone: it is said in
+    // the heading and changed from its menu.
+    let more = kit::card_heading(
+        ui,
+        "Snapshots",
+        Some(recall_mode_label(info.recall_mode)),
+        Some("Snapshot settings"),
+    );
+    if let Some(more) = more {
+        kit::menu(&more, |ui| {
+            ui.set_max_width(300.0);
+            ui.label(kit::caption("A recall restores"));
+            for (mode, explanation) in [
+                (
+                    RecallMode::Parameters,
+                    "Fast and glitch-free. Use this during a show.",
+                ),
+                (
+                    RecallMode::FullState,
+                    "Covers more, but a plugin may interrupt audio while it reloads.",
+                ),
+            ] {
+                let chosen = info.recall_mode == mode;
+                if ui
+                    .add(Button::selectable(chosen, recall_mode_label(mode)))
+                    .on_hover_text(explanation)
+                    .clicked()
+                {
+                    actions.push(Action::SetRecallMode(mode));
+                    ui.close();
+                }
+                ui.add(Label::new(kit::hint(explanation)).wrap());
             }
         });
-    });
-    ui.add_space(2.0);
+    }
 
     // The controls are laid out from the bottom up, so they always fit; the
     // list gets what is left above them.
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         ui.horizontal(|ui| {
-            ui.label(kit::caption("Recall"));
-            if let Some(mode) = kit::segmented(
-                ui,
-                info.recall_mode,
-                &[
-                    (
-                        RecallMode::Parameters,
-                        "Parameters",
-                        "Set parameter values: fast and glitch-free. Use this during a show.",
-                    ),
-                    (
-                        RecallMode::FullState,
-                        "Full state",
-                        "Restore each plugin's complete saved state. Covers more, but a \
-                         plugin may interrupt audio while it reloads.",
-                    ),
-                ],
-            ) {
-                actions.push(Action::SetRecallMode(mode));
-            }
-        });
-        ui.horizontal(|ui| {
-            let store_width = 64.0;
+            let store_width = 76.0;
             let edit = ui.add(
                 kit::text_field(&mut state.new_snapshot_name, "Name for a new snapshot")
                     .desired_width(
@@ -326,10 +353,12 @@ fn snapshots_card(
         });
         ui.horizontal(|ui| {
             let selected = state.selected_snapshot;
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
             if Pill::new("Recall")
                 .enabled(selected.is_some())
+                .min_width(width)
                 .show(ui)
-                .on_hover_text("Apply the selected snapshot · double-clicking it does the same")
+                .on_hover_text("Apply the selected snapshot")
                 .clicked()
             {
                 if let Some(id) = selected {
@@ -338,6 +367,7 @@ fn snapshots_card(
             }
             if Pill::new("Update")
                 .enabled(selected.is_some())
+                .min_width(width)
                 .show(ui)
                 .on_hover_text("Overwrite the selected snapshot with what is set now")
                 .clicked()
@@ -347,18 +377,17 @@ fn snapshots_card(
                 }
             }
         });
-        ui.add_space(2.0);
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ScrollArea::vertical()
                 .id_salt("snapshots")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = ROW_GAP;
                     if snapshots.is_empty() {
                         kit::empty_state(
                             ui,
                             "No snapshots yet",
-                            "A snapshot stores every plugin's settings with the faders, mutes \
+                            "A snapshot stores every plugin's settings with the gains, mutes \
                              and bypasses. Set things up, name it below and press Store.",
                         );
                     }
@@ -402,7 +431,10 @@ fn snapshot_row(
 
     let selected = state.selected_snapshot == Some(snapshot.id);
     let recalled = info.last_recalled == Some(snapshot.id);
-    let mut frame = kit::row_frame(selected, false).inner_margin(Margin::symmetric(4, 1));
+    let mut frame = kit::row_frame(selected, false).inner_margin(Margin {
+        left: 8,
+        ..Margin::ZERO
+    });
     if selected {
         frame = frame.stroke(Stroke::new(1.0, theme::RING));
     }
@@ -417,7 +449,7 @@ fn snapshot_row(
                 let response = ui.response();
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.set_height(theme::ROW_HEIGHT - 2.0);
+                        ui.set_height(ROW);
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if recalled {
                             kit::led(ui, Led::On).on_hover_text("Recalled last");
@@ -434,8 +466,7 @@ fn snapshot_row(
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let more = kit::icon_button(ui, Icon::More, "Snapshot actions");
-                            egui::Popup::menu(&more)
-                                .show(|ui| snapshot_menu(ui, snapshot, state, actions));
+                            kit::menu(&more, |ui| snapshot_menu(ui, snapshot, state, actions));
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let text = if selected || recalled {
                                     kit::strong(&snapshot.name)
@@ -465,8 +496,16 @@ fn snapshot_row(
     if row.double_clicked() {
         actions.push(Action::RecallSnapshot(snapshot.id));
     }
-    row.on_hover_text("Click to select · double-click to recall")
+    row.on_hover_text("Press to select, then Recall or Update")
         .context_menu(|ui| snapshot_menu(ui, snapshot, state, actions));
+}
+
+/// What a recall restores, in the words the heading and its menu use.
+pub fn recall_mode_label(mode: RecallMode) -> &'static str {
+    match mode {
+        RecallMode::Parameters => "Parameters",
+        RecallMode::FullState => "Full state",
+    }
 }
 
 fn snapshot_menu(ui: &mut Ui, snapshot: &Snapshot, state: &mut UiState, actions: &mut Vec<Action>) {
@@ -508,22 +547,22 @@ mod tests {
     fn the_column_is_shared_without_losing_the_snapshot_controls() {
         let gap = 8.0;
         // Plenty of room: the cue list takes what it needs, no more.
-        let (cues, snapshots) = share_height(700.0, 3, gap);
-        assert_eq!(cues, 128.0 + 3.0 * 31.0);
-        assert_eq!(cues + gap + snapshots, 700.0);
+        let (cues, snapshots) = share_height(900.0, 3, gap);
+        assert_eq!(cues, CUES_FIXED + 3.0 * ROW + 2.0 * ROW_GAP);
+        assert_eq!(cues + gap + snapshots, 900.0);
         // A long cue list stops at half the column.
-        let (cues, snapshots) = share_height(700.0, 40, gap);
-        assert_eq!(cues, 350.0);
-        assert_eq!(cues + gap + snapshots, 700.0);
+        let (cues, snapshots) = share_height(900.0, 40, gap);
+        assert_eq!(cues, 450.0);
+        assert_eq!(cues + gap + snapshots, 900.0);
         // A short column: the snapshots keep their controls.
-        let (cues, snapshots) = share_height(420.0, 40, gap);
+        let (cues, snapshots) = share_height(520.0, 40, gap);
         assert!(snapshots >= SNAPSHOTS_MIN);
-        assert_eq!(cues + gap + snapshots, 420.0);
+        assert_eq!(cues + gap + snapshots, 520.0);
         // Too short for both: each keeps its least, and the column scrolls.
         let (cues, snapshots) = share_height(300.0, 5, gap);
         assert_eq!((cues, snapshots), (CUES_MIN, SNAPSHOTS_MIN));
         // No cues: only room to say how to add them.
-        assert_eq!(share_height(700.0, 0, gap).0, CUES_MIN);
+        assert_eq!(share_height(900.0, 0, gap).0, CUES_MIN);
     }
 
     #[test]

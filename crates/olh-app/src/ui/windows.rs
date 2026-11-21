@@ -33,7 +33,7 @@ pub fn param_windows(
             .open(&mut window.open)
             .collapsible(false)
             .default_pos([280.0 + offset, 110.0 + offset])
-            .default_size([460.0, 420.0])
+            .default_size([580.0, 480.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui(egui::vec2(240.0, theme::CONTROL_HEIGHT), |ui| {
@@ -44,7 +44,6 @@ pub fn param_windows(
                         n => format!("{n} parameters"),
                     }));
                 });
-                ui.add_space(4.0);
                 let needle = window.filter.trim().to_lowercase();
                 let visible: Vec<_> = window
                     .params
@@ -63,7 +62,7 @@ pub fn param_windows(
                         kit::empty_state(ui, "No parameters match", "Try fewer letters.");
                     }
                 }
-                let row_height = 26.0;
+                let row_height = theme::ROW_HEIGHT;
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show_rows(ui, row_height, visible.len(), |ui, range| {
@@ -92,7 +91,7 @@ fn param_row(
     ui.horizontal(|ui| {
         let name = ui
             .allocate_ui_with_layout(
-                egui::vec2(160.0, 22.0),
+                egui::vec2(160.0, theme::ROW_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.set_min_width(160.0);
@@ -116,7 +115,18 @@ fn param_row(
                 if param.steps > 1 {
                     slider = slider.step_by(1.0 / param.steps as f64);
                 }
-                ui.spacing_mut().slider_width = 160.0;
+                ui.spacing_mut().slider_width = 180.0;
+                // A round, solid thumb a finger can find, on a thin rail.
+                ui.spacing_mut().interact_size.y = 34.0;
+                let visuals = ui.visuals_mut();
+                visuals.handle_shape = egui::style::HandleShape::Circle;
+                visuals.widgets.inactive.bg_fill = theme::INK_SOFT;
+                visuals.widgets.hovered.bg_fill = theme::INK;
+                visuals.widgets.active.bg_fill = theme::INK;
+                visuals.widgets.inactive.fg_stroke = Stroke::NONE;
+                visuals.widgets.hovered.fg_stroke = Stroke::NONE;
+                visuals.widgets.active.fg_stroke = Stroke::NONE;
+                visuals.selection.bg_fill = theme::RING_LOUD;
                 let response = ui.add(slider);
                 changed = response.changed();
                 if response.double_clicked() {
@@ -142,6 +152,13 @@ fn param_row(
             ui.label(kit::caption("MIDI").color(theme::INK_SOFT))
                 .on_hover_text(format!("Controlled by {}", trigger.label()));
         }
+        // What a right-click offers, where a finger can reach it.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let more = kit::icon_button(ui, kit::Icon::More, "Parameter actions");
+            kit::menu(&more, |ui| {
+                param_menu(ui, engine, slot, param, target, actions)
+            });
+        });
     });
 }
 
@@ -218,7 +235,7 @@ pub fn audio_settings_window(
             match stream {
                 Some(stream) if stream.device_id == NULL_DEVICE_ID => {
                     kit::notice(ui, Tone::Caution, |ui| {
-                        ui.horizontal(|ui| {
+                        kit::text_row(ui, |ui| {
                             kit::led(ui, Led::Caution);
                             ui.label(kit::strong("No audio device is open"));
                         });
@@ -233,7 +250,7 @@ pub fn audio_settings_window(
                 }
                 Some(stream) => {
                     kit::notice(ui, Tone::Neutral, |ui| {
-                        ui.horizontal(|ui| {
+                        kit::text_row(ui, |ui| {
                             kit::led(ui, Led::On);
                             ui.label(kit::strong(&stream.device_name));
                         });
@@ -252,7 +269,7 @@ pub fn audio_settings_window(
                 }
                 None => {
                     kit::notice(ui, Tone::Alert, |ui| {
-                        ui.horizontal(|ui| {
+                        kit::text_row(ui, |ui| {
                             kit::led(ui, Led::Alert);
                             ui.label(kit::strong("Audio is stopped"));
                         });
@@ -439,26 +456,51 @@ pub fn routing_window(
             });
         }
     }
+    // A plugin's sidechain is a destination like any other.
+    for chain in chains {
+        for slot in &chain.slots {
+            for ch in 0..slot.sidechain_inputs {
+                let suffix = channel_suffix(ch, slot.sidechain_inputs);
+                destinations.push(Port {
+                    label: format!("{} key{suffix}", slot.name),
+                    endpoint: Dest::Sidechain {
+                        slot: slot.id,
+                        channel: ch as u32,
+                    },
+                });
+            }
+        }
+    }
     destinations.extend((0..hardware.outputs).map(|ch| Port {
         label: format!("Out {}", ch + 1),
         endpoint: Dest::Hardware { channel: ch as u32 },
     }));
+    // The chain a destination belongs to: a chain cannot feed itself, nor
+    // key one of its own plugins.
+    let owner = |dest: Dest| match dest {
+        Dest::Chain { chain, .. } => Some(chain),
+        Dest::Sidechain { slot, .. } => chains
+            .iter()
+            .find(|c| c.slots.iter().any(|s| s.id == slot))
+            .map(|c| c.id),
+        Dest::Hardware { .. } => None,
+    };
 
     let mut open = state.show_routing;
     Window::new("Routing matrix")
         .open(&mut open)
         .collapsible(false)
-        .default_pos([260.0, 90.0])
-        .default_size([700.0, 440.0])
+        .default_pos([200.0, 80.0])
+        .default_size([820.0, 520.0])
         .show(ctx, |ui| {
             ui.add(
                 Label::new(kit::hint(
                     "Rows are sources, columns are destinations. Several sources into one \
-                     destination are summed. Chain outputs are taken after the fader.",
+                     destination are summed. Chain outputs are taken after the output \
+                     gain. A key is a plugin's sidechain.",
                 ))
                 .wrap(),
             );
-            ui.add_space(6.0);
             if sources.is_empty() || destinations.is_empty() {
                 kit::empty_state(
                     ui,
@@ -471,15 +513,19 @@ pub fn routing_window(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     Grid::new("routing-matrix")
-                        .spacing([6.0, 4.0])
+                        .spacing([4.0, 4.0])
                         .show(ui, |ui| {
                             ui.label(kit::caption("From ↓  To →"));
+                            // Column names stand on end, so every column
+                            // is exactly as wide as the cell to press.
+                            let longest = destinations
+                                .iter()
+                                .map(|d| d.label.chars().count())
+                                .max()
+                                .unwrap_or(0);
+                            let height = column_heading_height(longest);
                             for destination in &destinations {
-                                ui.label(
-                                    RichText::new(&destination.label)
-                                        .size(theme::SIZE_SMALL)
-                                        .color(theme::INK_SOFT),
-                                );
+                                column_heading(ui, &destination.label, height);
                             }
                             ui.end_row();
                             for source in &sources {
@@ -491,26 +537,20 @@ pub fn routing_window(
                                 for destination in &destinations {
                                     let (from, to) = (source.endpoint, destination.endpoint);
                                     let same_chain = matches!(
-                                        (from, to),
-                                        (Source::Chain { chain: a, .. }, Dest::Chain { chain: b, .. })
-                                            if a == b
+                                        from,
+                                        Source::Chain { chain, .. } if owner(to) == Some(chain)
                                     );
                                     if same_chain {
-                                        // A chain cannot feed itself.
                                         ui.allocate_exact_size(
-                                            egui::vec2(26.0, 24.0),
+                                            egui::Vec2::splat(theme::TOUCH),
                                             Sense::hover(),
                                         );
                                         continue;
                                     }
                                     let connected =
                                         routes.iter().any(|r| r.from == from && r.to == to);
-                                    if route_cell(
-                                        ui,
-                                        connected,
-                                        &source.label,
-                                        &destination.label,
-                                    ) {
+                                    if route_cell(ui, connected, &source.label, &destination.label)
+                                    {
                                         actions.push(Action::ToggleRoute(from, to));
                                     }
                                 }
@@ -522,20 +562,50 @@ pub fn routing_window(
     state.show_routing = open;
 }
 
+/// How tall the column headings of the matrix are when the longest name has
+/// `longest` characters: room for it standing on end, within reason.
+fn column_heading_height(longest: usize) -> f32 {
+    (longest as f32 * 6.5 + 10.0).clamp(48.0, 124.0)
+}
+
+/// The name of a matrix column, written upwards over its cells.
+fn column_heading(ui: &mut Ui, label: &str, height: f32) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(theme::TOUCH, height), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let galley = kit::truncated(
+            painter,
+            label,
+            egui::FontId::proportional(theme::SIZE_SMALL),
+            theme::INK_SOFT,
+            height - 6.0,
+        );
+        // Turned a quarter: it starts at the bottom of the cell and reads up.
+        let start = egui::pos2(rect.center().x - galley.size().y / 2.0, rect.bottom() - 2.0);
+        painter.add(
+            egui::epaint::TextShape::new(start, galley, theme::INK_SOFT)
+                .with_angle(-std::f32::consts::FRAC_PI_2),
+        );
+    }
+    response.on_hover_text(label);
+}
+
 /// One crossing in the matrix: lit when the route exists. Returns true when
 /// it was clicked.
 fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(theme::TOUCH), Sense::click());
     let name = format!("{from} to {to}");
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, connected, &name));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let cell = rect.shrink2(egui::vec2(1.0, 1.0));
+        let cell = rect;
         let hovered = response.hovered();
         painter.rect_filled(
             cell,
-            6.0,
-            if hovered {
+            8.0,
+            if response.is_pointer_button_down_on() {
+                theme::RING
+            } else if hovered {
                 theme::ROW_HOVER
             } else {
                 theme::ROW_QUIET
@@ -544,7 +614,7 @@ fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
         if response.has_focus() {
             painter.rect_stroke(
                 cell,
-                6.0,
+                8.0,
                 Stroke::new(1.5, theme::SIGNAL),
                 StrokeKind::Inside,
             );
@@ -558,7 +628,7 @@ fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
     }
     response
         .on_hover_text(if connected {
-            format!("{from} → {to} · click to disconnect")
+            format!("{from} → {to} · press to disconnect")
         } else {
             format!("Connect {from} → {to}")
         })
@@ -637,7 +707,7 @@ pub fn mappings_window(
         .show(ctx, |ui| {
             if midi_ports.is_empty() {
                 kit::notice(ui, Tone::Neutral, |ui| {
-                    ui.horizontal(|ui| {
+                    kit::text_row(ui, |ui| {
                         kit::led(ui, Led::Off);
                         ui.label(kit::strong("No MIDI inputs are connected"));
                     });
@@ -648,7 +718,7 @@ pub fn mappings_window(
                 });
             } else {
                 kit::notice(ui, Tone::Neutral, |ui| {
-                    ui.horizontal(|ui| {
+                    kit::text_row(ui, |ui| {
                         kit::led(ui, Led::On);
                         ui.label(kit::strong(match midi_ports.len() {
                             1 => "Listening to 1 input".to_string(),
@@ -666,13 +736,12 @@ pub fn mappings_window(
             kit::section(ui, "Assign a control", |ui| {
                 ui.add(
                     Label::new(RichText::new(
-                        "Choose MIDI learn in the menu of a fader, plugin, parameter, \
+                        "Choose MIDI learn in the menu of a chain, gain, plugin, parameter, \
                          snapshot or cue, then move the control. These three have no \
                          menu of their own:",
                     ))
                     .wrap(),
                 );
-                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     for (label, target) in [
                         ("Next cue", ControlTarget::NextCue),
@@ -701,11 +770,11 @@ pub fn mappings_window(
                             "Assigned controls are saved with the session.",
                         );
                     }
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     for (mapping, label) in mappings {
                         kit::row_frame(false, false).show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.set_height(theme::ROW_HEIGHT - 2.0);
+                                ui.set_height(theme::ROW_HEIGHT);
                                 ui.add_sized(
                                     [120.0, 18.0],
                                     Label::new(kit::figure(mapping.trigger.label())),
@@ -713,7 +782,6 @@ pub fn mappings_window(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if Pill::new("Remove")
                                         .kind(Kind::Ghost)
-                                        .height(24.0)
                                         .show(ui)
                                         .on_hover_text("Stop this control from driving it")
                                         .clicked()
@@ -742,6 +810,14 @@ mod tests {
         assert_eq!(buffer_label(64, 44_100.0), "64 samples · 1.5 ms");
         // A rate of zero must not divide by zero.
         assert!(buffer_label(64, 0.0).starts_with("64 samples"));
+    }
+
+    #[test]
+    fn matrix_headings_make_room_for_the_longest_name() {
+        assert_eq!(column_heading_height(0), 48.0);
+        assert!(column_heading_height(12) > column_heading_height(5));
+        // A very long name is cut short rather than pushing the grid down.
+        assert_eq!(column_heading_height(80), 124.0);
     }
 
     #[test]

@@ -275,7 +275,6 @@ pub fn timeline_panel(
             kit::led(ui, if live { Led::On } else { Led::Off });
             let live_button = Pill::new("Live")
                 .kind(Kind::Ghost)
-                .height(24.0)
                 .show(ui)
                 .on_hover_text(if live {
                     "Following the present · drag the graph to look back"
@@ -288,7 +287,6 @@ pub fn timeline_panel(
         });
         let fit = Pill::new(if state.fit { "Fit: on" } else { "Fit" })
             .kind(Kind::Ghost)
-            .height(24.0)
             .show(ui)
             .on_hover_text("Scale the vertical axis to what is on screen instead of 0–100 %");
         if fit.clicked() {
@@ -334,7 +332,6 @@ pub fn timeline_panel(
             ui.spacing_mut().item_spacing.x = 2.0;
             if Pill::new("Hide")
                 .kind(Kind::Ghost)
-                .height(24.0)
                 .show(ui)
                 .on_hover_text("Hide the timeline; recording continues")
                 .clicked()
@@ -343,7 +340,6 @@ pub fn timeline_panel(
             }
             if Pill::new("Clear")
                 .kind(Kind::Ghost)
-                .height(24.0)
                 .show(ui)
                 .on_hover_text("Forget everything recorded so far")
                 .clicked()
@@ -352,7 +348,6 @@ pub fn timeline_panel(
             }
             if Pill::new("Export…")
                 .kind(Kind::Ghost)
-                .height(24.0)
                 .show(ui)
                 .on_hover_text("Save the recording as a CSV file")
                 .clicked()

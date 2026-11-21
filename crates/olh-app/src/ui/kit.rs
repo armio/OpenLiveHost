@@ -256,20 +256,26 @@ pub fn status_block(
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(caption(title));
-        ui.horizontal(|ui| {
+        text_row(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             add_line(ui);
         });
     });
-    // One widget to hover and to click, whatever it is made of.
+    // One widget to hover and to press, whatever it is made of, and a
+    // fingertip high however short its two lines are.
+    let drawn = inner.response.rect;
+    let pressed = Rect::from_center_size(
+        drawn.center(),
+        egui::vec2(drawn.width(), drawn.height().max(theme::TOUCH)),
+    );
     let response = ui.interact(
-        inner.response.rect,
+        pressed,
         ui.scope_id().with(("status-light", title)),
         Sense::click(),
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, spoken));
     if response.hovered() || response.has_focus() {
-        let rect = response.rect.expand2(egui::vec2(6.0, 3.0));
+        let rect = drawn.expand2(egui::vec2(6.0, 3.0));
         ui.painter().rect_stroke(
             rect,
             theme::RADIUS_ROW,
@@ -473,6 +479,10 @@ pub enum Icon {
     More,
     Plus,
     Search,
+    /// A small arrow pointing down: this opens a list.
+    Chevron,
+    /// An arrow bending into a line: a signal that comes in from the side.
+    Sidechain,
 }
 
 pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: Color32) {
@@ -493,6 +503,20 @@ pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color
                 stroke,
             );
         }
+        Icon::Chevron => {
+            let tip = center + egui::vec2(0.0, 2.0);
+            painter.line_segment([tip - egui::vec2(4.0, 4.0), tip], stroke);
+            painter.line_segment([tip + egui::vec2(4.0, -4.0), tip], stroke);
+        }
+        Icon::Sidechain => {
+            // Down, then across into the plugin.
+            let corner = center + egui::vec2(-4.0, 2.0);
+            let tip = center + egui::vec2(5.0, 2.0);
+            painter.line_segment([center + egui::vec2(-4.0, -4.0), corner], stroke);
+            painter.line_segment([corner, tip], stroke);
+            painter.line_segment([tip, tip + egui::vec2(-3.0, -3.0)], stroke);
+            painter.line_segment([tip, tip + egui::vec2(-3.0, 3.0)], stroke);
+        }
         Icon::Search => {
             let lens = center - egui::vec2(1.5, 1.5);
             painter.circle_stroke(lens, 4.0, stroke);
@@ -506,28 +530,38 @@ pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color
 
 /// A round button that shows only a symbol. `name` is what it does, for the
 /// tooltip and for screen readers.
+///
+/// The symbol is small; what is pressed is a fingertip across.
 pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str) -> Response {
-    let size = Vec2::splat(26.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(theme::TOUCH), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let hovered = response.hovered();
-        if hovered || response.is_pointer_button_down_on() {
-            painter.circle_filled(rect.center(), 13.0, theme::ROW_HOVER);
+        let pressed = response.is_pointer_button_down_on();
+        let disc = ICON_DISC / 2.0;
+        if pressed {
+            painter.circle_filled(rect.center(), disc, theme::RING);
+        } else if hovered {
+            painter.circle_filled(rect.center(), disc, theme::ROW_HOVER);
         }
         if response.has_focus() {
-            painter.circle_stroke(rect.center(), 13.0, Stroke::new(1.5, theme::SIGNAL));
+            painter.circle_stroke(rect.center(), disc, Stroke::new(1.5, theme::SIGNAL));
         }
-        let color = if hovered {
+        let color = if hovered || pressed {
             theme::INK
         } else {
             theme::INK_QUIET
         };
         paint_icon(painter, rect.center(), icon, color);
     }
-    response.on_hover_text(name)
+    response
+        .on_hover_text(name)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
+/// Width of the disc an icon button shows under the pointer.
+pub const ICON_DISC: f32 = 34.0;
 
 /// A choice between a few options, all visible: the chosen one is raised.
 /// Returns the option that was picked, if one was.
@@ -537,45 +571,48 @@ pub fn segmented<T: Copy + PartialEq>(
     options: &[(T, &str, &str)],
 ) -> Option<T> {
     let mut picked = None;
+    // The well is a fingertip high and each chip is pressed over that whole
+    // height; the raised chip drawn inside it is a little smaller.
+    const INSET: f32 = 4.0;
+    let radius = theme::TOUCH / 2.0;
     Frame::new()
         .fill(theme::WELL)
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(2))
+        .corner_radius(CornerRadius::same(radius as u8))
+        .inner_margin(Margin::symmetric(INSET as i8, 0))
         .show(ui, |ui| {
-            // As tall as its chips, not as tall as a button.
-            ui.spacing_mut().interact_size.y = 24.0;
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 0.0;
                 for (value, label, explanation) in options {
                     let selected = *value == current;
                     let font = if selected {
-                        theme::medium(theme::SIZE_SMALL)
+                        theme::medium(theme::SIZE_BODY)
                     } else {
-                        FontId::proportional(theme::SIZE_SMALL)
+                        FontId::proportional(theme::SIZE_BODY)
                     };
                     let galley = ui.painter().layout_no_wrap(
                         (*label).to_owned(),
                         font,
                         Color32::PLACEHOLDER,
                     );
-                    let (rect, response) = ui.allocate_exact_size(
-                        egui::vec2(galley.size().x + 20.0, 24.0),
-                        Sense::click(),
-                    );
+                    let width = (galley.size().x + 20.0).max(theme::TOUCH);
+                    let (hit, response) =
+                        ui.allocate_exact_size(egui::vec2(width, theme::TOUCH), Sense::click());
+                    let rect = hit.shrink2(egui::vec2(0.0, INSET));
+                    let chip = radius - INSET;
                     response.widget_info(|| {
                         WidgetInfo::selected(Role::RadioButton, true, selected, *label)
                     });
                     if ui.is_rect_visible(rect) {
                         let painter = ui.painter();
-                        if selected {
-                            painter.rect_filled(rect, 12.0, theme::ROW_HOVER);
+                        if selected || response.is_pointer_button_down_on() {
+                            painter.rect_filled(rect, chip, theme::ROW_HOVER);
                         } else if response.hovered() {
-                            painter.rect_filled(rect, 12.0, theme::ROW);
+                            painter.rect_filled(rect, chip, theme::ROW);
                         }
                         if response.has_focus() {
                             painter.rect_stroke(
                                 rect,
-                                12.0,
+                                chip,
                                 Stroke::new(1.5, theme::SIGNAL),
                                 StrokeKind::Inside,
                             );
@@ -615,18 +652,19 @@ pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         FontId::proportional(theme::SIZE_BODY),
         Color32::PLACEHOLDER,
     );
-    let side = 16.0;
+    let side = 20.0;
     let text_width = if label.is_empty() {
         0.0
     } else {
-        8.0 + galley.size().x
+        10.0 + galley.size().x
     };
     let width = if label.is_empty() {
-        side
+        theme::TOUCH
     } else {
-        4.0 + side + text_width + 4.0
+        4.0 + side + text_width + 8.0
     };
-    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::click());
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, theme::TOUCH), Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -636,7 +674,7 @@ pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let left = if label.is_empty() {
-            rect.left()
+            rect.center().x - side / 2.0
         } else {
             rect.left() + 4.0
         };
@@ -645,21 +683,21 @@ pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
             Vec2::splat(side),
         );
         if checked {
-            painter.rect_filled(mark, 4.0, theme::INK);
+            painter.rect_filled(mark, 5.0, theme::INK);
             let tick = [
-                mark.min + egui::vec2(3.5, 8.5),
-                mark.min + egui::vec2(6.8, 11.5),
-                mark.min + egui::vec2(12.5, 4.8),
+                mark.min + egui::vec2(4.5, 10.5),
+                mark.min + egui::vec2(8.5, 14.2),
+                mark.min + egui::vec2(15.5, 6.0),
             ];
             painter.line_segment([tick[0], tick[1]], Stroke::new(2.0, theme::SIGNAL_INK));
             painter.line_segment([tick[1], tick[2]], Stroke::new(2.0, theme::SIGNAL_INK));
         } else {
             if response.hovered() {
-                painter.rect_filled(mark, 4.0, theme::ROW_HOVER);
+                painter.rect_filled(mark, 5.0, theme::ROW_HOVER);
             }
             painter.rect_stroke(
                 mark,
-                4.0,
+                5.0,
                 Stroke::new(1.5, theme::RING_LOUD),
                 StrokeKind::Inside,
             );
@@ -667,7 +705,7 @@ pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         if response.has_focus() {
             painter.rect_stroke(
                 mark.expand(3.0),
-                6.0,
+                7.0,
                 Stroke::new(1.5, theme::SIGNAL),
                 StrokeKind::Inside,
             );
@@ -679,7 +717,7 @@ pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         };
         let size = galley.size();
         painter.galley_with_override_text_color(
-            egui::pos2(mark.right() + 8.0, rect.center().y - size.y / 2.0),
+            egui::pos2(mark.right() + 10.0, rect.center().y - size.y / 2.0),
             galley,
             color,
         );
@@ -691,17 +729,17 @@ pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
 pub fn search_field(ui: &mut Ui, text: &mut String, hint_text: &str) -> Response {
     Frame::new()
         .fill(theme::ROW)
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same((theme::CONTROL_HEIGHT / 2.0) as u8))
         .inner_margin(Margin {
-            left: 8,
-            right: 10,
+            left: 12,
+            right: 14,
             top: 0,
             bottom: 0,
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(18.0, theme::CONTROL_HEIGHT), Sense::hover());
                 paint_icon(ui.painter(), rect.center(), Icon::Search, theme::INK_FAINT);
@@ -724,7 +762,9 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint_text: &str) -> Response
 pub fn text_field<'a>(text: &'a mut String, hint_text: &str) -> TextEdit<'a> {
     TextEdit::singleline(text)
         .hint_text(RichText::new(hint_text).color(theme::INK_FAINT))
-        .margin(Margin::symmetric(10, 5))
+        .margin(Margin::symmetric(12, 0))
+        .min_size(egui::vec2(0.0, theme::CONTROL_HEIGHT))
+        .align(egui::Align2::LEFT_CENTER)
 }
 
 /// The frame of a row in a list. Rows rest on their card and lift under the
@@ -743,11 +783,81 @@ pub fn row_frame(selected: bool, quiet: bool) -> Frame {
         .inner_margin(Margin::symmetric(6, 1))
 }
 
+/// Rows of a menu sit closer together than separate controls: each is
+/// already a fingertip high. Call this first in a menu's contents.
+pub fn menu_spacing(ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+}
+
+/// Hang a menu on the button `response`: it opens when that is pressed.
+pub fn menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Popup::menu(response).show(|ui| {
+        menu_spacing(ui);
+        add_contents(ui);
+    });
+}
+
+/// The heading of a card: its name, a quiet note beside it, and — if the
+/// card has a menu — the button that opens it, which is returned.
+pub fn card_heading(
+    ui: &mut Ui,
+    name: &str,
+    note: Option<&str>,
+    menu: Option<&str>,
+) -> Option<Response> {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), theme::TOUCH),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let more = menu.map(|menu| icon_button(ui, Icon::More, menu));
+            if let Some(note) = note {
+                ui.label(hint(note));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(caption(name));
+            });
+            more
+        },
+    )
+    .inner
+}
+
+/// A row of words and lights, not of controls: as tall as its text rather
+/// than as tall as something to press.
+pub fn text_row<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal(add_contents).inner
+    })
+    .inner
+}
+
+/// Lay out one line of text, cut short with an ellipsis if it is wider than
+/// `width`.
+pub fn truncated(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(0.0));
+    painter.layout_job(job)
+}
+
 /// Draw the keyboard-focus ring around a custom widget.
 pub fn focus_ring(ui: &Ui, response: &Response, radius: f32) {
+    focus_ring_on(ui, response, response.rect, radius);
+}
+
+/// Draw the keyboard-focus ring around `rect` while `response` has the
+/// keyboard: for a widget that is drawn smaller than what is pressed.
+pub fn focus_ring_on(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
     if response.has_focus() {
         ui.painter().rect_stroke(
-            response.rect.expand(2.0),
+            rect.expand(2.0),
             radius + 2.0,
             Stroke::new(1.5, theme::SIGNAL),
             StrokeKind::Inside,

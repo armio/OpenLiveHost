@@ -26,7 +26,7 @@ pub const ROW: Color32 = Color32::from_rgb(47, 47, 47);
 pub const ROW_HOVER: Color32 = Color32::from_rgb(60, 60, 60);
 /// A row that is present but out of play (a bypassed plugin).
 pub const ROW_QUIET: Color32 = Color32::from_rgb(40, 40, 40);
-/// Recessed: meter and graph backgrounds, fader tracks.
+/// Recessed: meter and graph backgrounds.
 pub const WELL: Color32 = Color32::from_rgb(17, 17, 17);
 
 /// The faint edge that keeps a card visible on a cheap display.
@@ -77,16 +77,22 @@ pub const RADIUS_ROW: u8 = 8;
 pub const GAP: f32 = 8.0;
 /// Space inside a card.
 pub const PAD: i8 = 12;
-/// Height of a row that can be clicked.
-pub const ROW_HEIGHT: f32 = 28.0;
+/// The least anything that is pressed measures, each way: a fingertip.
+pub const TOUCH: f32 = 44.0;
+/// The least room between two things that are pressed.
+pub const TOUCH_GAP: f32 = 8.0;
+// The sizes platform guidelines ask for; a change below them does not build.
+const _: () = assert!(TOUCH >= 44.0 && TOUCH_GAP >= 8.0);
+/// Height of a row that can be pressed.
+pub const ROW_HEIGHT: f32 = TOUCH;
 /// Height of an ordinary button or field.
-pub const CONTROL_HEIGHT: f32 = 28.0;
+pub const CONTROL_HEIGHT: f32 = TOUCH;
 
 // --- type -------------------------------------------------------------------
 
-pub const SIZE_TITLE: f32 = 19.0;
-pub const SIZE_HEADING: f32 = 15.0;
-pub const SIZE_BODY: f32 = 13.5;
+pub const SIZE_TITLE: f32 = 20.0;
+pub const SIZE_HEADING: f32 = 16.0;
+pub const SIZE_BODY: f32 = 14.0;
 pub const SIZE_SMALL: f32 = 12.0;
 pub const SIZE_CAPTION: f32 = 11.0;
 /// Nothing on screen is set smaller than this.
@@ -254,18 +260,23 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(12.0, 5.0);
-        style.spacing.interact_size = egui::vec2(40.0, CONTROL_HEIGHT);
-        style.spacing.menu_margin = Margin::same(6);
+        // Everything that is pressed is a fingertip high, with room between
+        // it and the next thing: menus, lists and fields included.
+        style.spacing.item_spacing = egui::vec2(TOUCH_GAP, TOUCH_GAP);
+        style.spacing.button_padding = egui::vec2(14.0, 8.0);
+        style.spacing.interact_size = egui::vec2(TOUCH, TOUCH);
+        style.spacing.menu_margin = Margin::same(8);
         style.spacing.window_margin = Margin::same(16);
-        style.spacing.icon_width = 16.0;
-        style.spacing.icon_spacing = 6.0;
-        style.spacing.combo_height = 320.0;
+        style.spacing.icon_width = 18.0;
+        style.spacing.icon_spacing = 8.0;
+        style.spacing.combo_height = 420.0;
         style.spacing.scroll = egui::style::ScrollStyle::thin();
+        // The edge of a panel can be taken hold of with a finger.
+        style.interaction.resize_grab_radius_side = 10.0;
+        style.interaction.resize_grab_radius_corner = 16.0;
         style.spacing.tooltip_width = 340.0;
         style.text_styles = [
-            (TextStyle::Heading, semibold(SIZE_HEADING + 1.0)),
+            (TextStyle::Heading, semibold(SIZE_HEADING)),
             (TextStyle::Body, FontId::proportional(SIZE_BODY)),
             (TextStyle::Button, FontId::proportional(SIZE_BODY)),
             (TextStyle::Small, FontId::proportional(SIZE_SMALL)),

@@ -3,36 +3,54 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{
-    self, Align, Button, ComboBox, CornerRadius, Label, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, TextEdit, Ui,
+    self, Align, Align2, Button, CornerRadius, FontId, Label, Layout, Margin, RichText, ScrollArea,
+    Sense, Stroke, Ui,
 };
-use olh_core::{ChainId, ControlTarget, HardwarePatch, PluginDescriptor, PluginFormat};
+use olh_core::{
+    ControlTarget, HardwarePatch, PluginDescriptor, PluginFormat, SidechainPatch, SidechainSource,
+};
 
 use super::kit::{self, Icon, Kind, Led, Pill};
-use super::widgets::{self, db_text};
+use super::widgets::{self, GainModule, GAIN_MODULE_HEIGHT};
 use super::{
-    channel_range_label, theme, width_label, Action, ChainView, HardwareView, SlotView, UiState,
+    channel_range_label, sidechain_label, theme, width_label, Action, ChainView, HardwareView,
+    MeterBars, SlotView, UiState,
 };
 
 /// Width of a strip's contents.
-const STRIP_WIDTH: f32 = 168.0;
-const SLOT_HEIGHT: f32 = 30.0;
-/// Height of everything in a strip above the plugin list.
-const TOP_SECTION: f32 = 104.0;
-/// Height of everything below the fader.
-const BOTTOM_SECTION: f32 = 102.0;
-const FADER_RANGE: (f32, f32) = (96.0, 240.0);
-/// The least a strip needs: everything above, one plugin row, the shortest
-/// fader and everything below. A window too short for it scrolls.
-const MIN_INNER_HEIGHT: f32 = TOP_SECTION + SLOT_HEIGHT + 4.0 + FADER_RANGE.0 + BOTTOM_SECTION;
+const STRIP_WIDTH: f32 = 200.0;
+/// A plugin row: a fingertip high.
+const SLOT_HEIGHT: f32 = theme::ROW_HEIGHT;
+/// Between plugin rows. They are rows of one list, each a full fingertip
+/// high, so they sit closer than separate controls do.
+const SLOT_GAP: f32 = 4.0;
+/// Between the parts of a strip.
+const SECTION_GAP: f32 = theme::TOUCH_GAP;
+/// The name of the chain and its menu.
+const HEADER_HEIGHT: f32 = theme::TOUCH;
+/// Everything in a strip that is not the plugin list: the header, a gain
+/// module at each end, the mute, and the gaps between the five parts.
+const FIXED_HEIGHT: f32 =
+    HEADER_HEIGHT + 2.0 * GAIN_MODULE_HEIGHT + theme::TOUCH + 4.0 * SECTION_GAP;
+/// The least the plugin list gets: one plugin and the row that adds another.
+const MIN_LIST_HEIGHT: f32 = 2.0 * SLOT_HEIGHT + SLOT_GAP;
+/// The least a strip needs. A window too short for it scrolls.
+const MIN_INNER_HEIGHT: f32 = FIXED_HEIGHT + MIN_LIST_HEIGHT;
 
-/// How tall the fader is in a strip with `inner_height` to fill, when the
-/// longest chain has `most_slots` plugins. The plugin list is given room for
-/// every plugin and the add row first; the fader takes what is left, within
-/// its limits. All strips share one height so the faders line up.
-pub fn fader_height(inner_height: f32, most_slots: usize) -> f32 {
-    let wanted = (most_slots.max(2) + 1) as f32 * (SLOT_HEIGHT + 4.0);
-    (inner_height - TOP_SECTION - BOTTOM_SECTION - wanted).clamp(FADER_RANGE.0, FADER_RANGE.1)
+// Checked when the app is built: everything in a strip that is pressed is a
+// fingertip high, and a plugin row has room for a name between its light
+// and its menu.
+const _: () = {
+    assert!(SLOT_HEIGHT >= theme::TOUCH && HEADER_HEIGHT >= theme::TOUCH);
+    assert!(GAIN_MODULE_HEIGHT >= theme::TOUCH);
+    assert!(MIN_LIST_HEIGHT >= 2.0 * theme::TOUCH);
+    assert!(STRIP_WIDTH - 2.0 * theme::TOUCH >= 100.0);
+};
+
+/// How tall the plugin list is in a strip with `inner_height` to fill. The
+/// two ends of a chain keep their size; the plugins take everything else.
+pub fn list_height(inner_height: f32) -> f32 {
+    (inner_height - FIXED_HEIGHT).max(MIN_LIST_HEIGHT)
 }
 
 pub fn chains_panel(
@@ -53,8 +71,6 @@ pub fn chains_panel(
     ScrollArea::both()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let most_slots = chains.iter().map(|c| c.slots.len()).max().unwrap_or(0);
-            let fader = fader_height(inner_height, most_slots);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = theme::GAP;
                 for (index, chain) in chains.iter().enumerate() {
@@ -62,10 +78,9 @@ pub fn chains_panel(
                         ui,
                         Strip {
                             chain,
+                            chains,
                             index,
-                            count: chains.len(),
                             inner_height,
-                            fader,
                         },
                         plugins,
                         hardware,
@@ -81,33 +96,30 @@ fn empty(ui: &mut Ui, actions: &mut Vec<Action>) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.28).max(24.0));
         ui.label(kit::title("No chains yet"));
-        ui.add_space(2.0);
         ui.label(
             RichText::new(
-                "A chain is a row of plugins with a fader. Patch an input, add \
-                 plugins, patch an output.",
+                "A chain is a row of plugins with a gain at each end. Patch an \
+                 input, add plugins, patch an output.",
             )
             .color(theme::INK_SOFT),
         );
-        ui.add_space(14.0);
+        ui.add_space(8.0);
         // Centred as a pair.
-        let width = 150.0 + 140.0 + ui.spacing().item_spacing.x;
+        let width = 170.0 + 160.0 + ui.spacing().item_spacing.x;
         ui.allocate_ui_with_layout(
-            egui::vec2(width, 34.0),
+            egui::vec2(width, theme::TOUCH),
             Layout::left_to_right(Align::Center),
             |ui| {
                 if Pill::new("Add stereo chain")
                     .kind(Kind::Signal)
-                    .height(34.0)
-                    .min_width(150.0)
+                    .min_width(170.0)
                     .show(ui)
                     .clicked()
                 {
                     actions.push(Action::AddChain { channels: 2 });
                 }
                 if Pill::new("Add mono chain")
-                    .height(34.0)
-                    .min_width(140.0)
+                    .min_width(160.0)
                     .show(ui)
                     .clicked()
                 {
@@ -120,10 +132,10 @@ fn empty(ui: &mut Ui, actions: &mut Vec<Action>) {
 
 struct Strip<'a> {
     chain: &'a ChainView,
+    /// Every chain, this one included: what a sidechain can be fed from.
+    chains: &'a [ChainView],
     index: usize,
-    count: usize,
     inner_height: f32,
-    fader: f32,
 }
 
 fn strip(
@@ -156,49 +168,27 @@ fn strip(
                     ui.set_width(STRIP_WIDTH);
                     ui.set_height(strip.inner_height);
                     ui.vertical(|ui| {
-                        header(ui, &strip, state, actions);
+                        ui.spacing_mut().item_spacing.y = SECTION_GAP;
+                        header(ui, &strip, hardware, state, actions);
+                        end_module(ui, End::Input, chain, hardware, state, actions);
 
-                        if let Some(first) = patch_selector(
-                            ui,
-                            ("input", chain.id),
-                            "In",
-                            chain.input,
-                            hardware.inputs,
-                            chain.channels,
-                        ) {
-                            actions.push(Action::SetChainInput(chain.id, first));
-                        }
-                        ui.add_space(2.0);
-
-                        let list_height =
-                            (ui.available_height() - strip.fader - BOTTOM_SECTION).max(SLOT_HEIGHT);
-                        ui.allocate_ui(egui::vec2(STRIP_WIDTH, list_height), |ui| {
+                        let list = list_height(strip.inner_height);
+                        ui.allocate_ui(egui::vec2(STRIP_WIDTH, list), |ui| {
                             ScrollArea::vertical()
                                 .id_salt(("slots", chain.id))
                                 .min_scrolled_height(SLOT_HEIGHT)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.spacing_mut().item_spacing.y = SLOT_GAP;
                                     for (slot_index, slot) in chain.slots.iter().enumerate() {
-                                        slot_row(ui, chain, slot, slot_index, actions);
+                                        slot_row(ui, &strip, slot, slot_index, hardware, actions);
                                     }
                                     add_plugin(ui, chain, plugins, state, actions);
                                 });
                         });
-                        ui.add_space(2.0);
 
-                        fader_section(ui, chain, strip.fader, hardware, state, actions);
-
-                        if let Some(first) = patch_selector(
-                            ui,
-                            ("output", chain.id),
-                            "Out",
-                            chain.output,
-                            hardware.outputs,
-                            chain.channels,
-                        ) {
-                            actions.push(Action::SetChainOutput(chain.id, first));
-                        }
+                        end_module(ui, End::Output, chain, hardware, state, actions);
+                        mute(ui, chain, actions);
                     });
                 });
                 response
@@ -219,62 +209,98 @@ fn strip(
     }
 }
 
-fn header(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
+fn header(
+    ui: &mut Ui,
+    strip: &Strip<'_>,
+    hardware: HardwareView,
+    state: &mut UiState,
+    actions: &mut Vec<Action>,
+) {
     let chain = strip.chain;
-    ui.horizontal(|ui| {
-        ui.set_height(26.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(
+        egui::vec2(STRIP_WIDTH, HEADER_HEIGHT),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             let more = kit::icon_button(ui, Icon::More, "Chain actions");
-            egui::Popup::menu(&more).show(|ui| chain_menu(ui, strip, state, actions));
+            kit::menu(&more, |ui| chain_menu(ui, strip, state, actions));
 
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let renaming = matches!(&state.renaming_chain, Some((id, _)) if *id == chain.id);
-                if renaming {
-                    let mut finished = false;
-                    if let Some((_, text)) = state.renaming_chain.as_mut() {
-                        let edit = ui.add(
-                            TextEdit::singleline(text)
-                                .font(theme::semibold(theme::SIZE_HEADING))
-                                .desired_width(f32::INFINITY),
-                        );
-                        if !edit.has_focus() && !edit.lost_focus() {
-                            edit.request_focus();
-                        }
-                        finished = edit.lost_focus();
-                    }
-                    if finished {
-                        if let Some((id, text)) = state.renaming_chain.take() {
-                            let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                            let text = text.trim().to_string();
-                            if !cancelled && !text.is_empty() {
-                                actions.push(Action::RenameChain(id, text));
-                            }
-                        }
-                    }
-                } else {
-                    let name = ui.add(
-                        Label::new(kit::heading(&chain.name))
-                            .truncate()
-                            .selectable(false)
-                            .sense(Sense::click()),
+            let renaming = matches!(&state.renaming_chain, Some((id, _)) if *id == chain.id);
+            if renaming {
+                let mut finished = false;
+                if let Some((_, text)) = state.renaming_chain.as_mut() {
+                    let edit = ui.add(
+                        kit::text_field(text, "Chain name")
+                            .font(theme::semibold(theme::SIZE_HEADING))
+                            .desired_width(f32::INFINITY),
                     );
-                    if name.clicked() {
-                        state.selected_chain = Some(chain.id);
+                    if !edit.has_focus() && !edit.lost_focus() {
+                        edit.request_focus();
                     }
-                    if name.double_clicked() {
-                        state.renaming_chain = Some((chain.id, chain.name.clone()));
-                    }
-                    name.on_hover_text("Click to select · double-click to rename");
+                    finished = edit.lost_focus();
                 }
+                if finished {
+                    if let Some((id, text)) = state.renaming_chain.take() {
+                        let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        let text = text.trim().to_string();
+                        if !cancelled && !text.is_empty() {
+                            actions.push(Action::RenameChain(id, text));
+                        }
+                    }
+                }
+                return;
+            }
+
+            // The name over a line of facts about the chain.
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(3.0);
+                let name = ui.add(
+                    Label::new(kit::heading(&chain.name))
+                        .truncate()
+                        .selectable(false)
+                        .sense(Sense::click()),
+                );
+                if name.clicked() {
+                    state.selected_chain = Some(chain.id);
+                }
+                if name.double_clicked() {
+                    state.renaming_chain = Some((chain.id, chain.name.clone()));
+                }
+                name.on_hover_text("Press to select · Rename is in the menu");
+                facts(ui, chain, hardware, state);
             });
-        });
-    });
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        },
+    );
+}
+
+/// The line under a chain's name: its width, and what is unusual about it.
+fn facts(ui: &mut Ui, chain: &ChainView, hardware: HardwareView, state: &UiState) {
+    kit::text_row(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let faults = state.meters.get(&chain.id).map_or(0, |m| m.faults);
+        if faults > 0 {
+            // Trouble replaces the small print: it is what matters now.
+            kit::led(ui, Led::Alert);
+            ui.label(kit::caption("Plugin fault").color(theme::INK))
+                .on_hover_text(format!(
+                    "A plugin produced invalid audio {faults} times. The chain was \
+                     silenced for those buffers instead of passing it on."
+                ));
+            return;
+        }
         ui.label(kit::caption(width_label(chain.channels)));
         if chain.snapshot_safe {
             ui.label(kit::caption("· Safe").color(theme::INK_SOFT))
                 .on_hover_text("Snapshots leave this chain and its plugins alone");
+        }
+        if chain.latency > 0 && hardware.sample_rate > 0.0 {
+            let ms = chain.latency as f64 / hardware.sample_rate * 1000.0;
+            ui.label(kit::caption(format!("· {ms:.1} ms")))
+                .on_hover_text(format!(
+                    "{} samples of plugin latency on this chain",
+                    chain.latency
+                ));
         }
     });
 }
@@ -286,6 +312,7 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
         ui.close();
     }
     ui.menu_button("Width", |ui| {
+        kit::menu_spacing(ui);
         for channels in [1, 2, 4, 6, 8] {
             if ui
                 .selectable_label(chain.channels == channels, width_label(channels))
@@ -305,7 +332,10 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
         ui.close();
     }
     if ui
-        .add_enabled(strip.index + 1 < strip.count, Button::new("Move right"))
+        .add_enabled(
+            strip.index + 1 < strip.chains.len(),
+            Button::new("Move right"),
+        )
         .clicked()
     {
         actions.push(Action::MoveChain(chain.id, 1));
@@ -319,16 +349,25 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
     {
         actions.push(Action::SetChainSafe(chain.id, safe));
     }
-    if ui.button("MIDI learn: fader").clicked() {
-        actions.push(Action::Learn(ControlTarget::ChainOutputGain {
-            chain: chain.id,
-        }));
-        ui.close();
-    }
-    if ui.button("MIDI learn: mute").clicked() {
-        actions.push(Action::Learn(ControlTarget::ChainMute { chain: chain.id }));
-        ui.close();
-    }
+    ui.menu_button("MIDI learn", |ui| {
+        kit::menu_spacing(ui);
+        for (label, target) in [
+            (
+                "Input gain",
+                ControlTarget::ChainInputGain { chain: chain.id },
+            ),
+            (
+                "Output gain",
+                ControlTarget::ChainOutputGain { chain: chain.id },
+            ),
+            ("Mute", ControlTarget::ChainMute { chain: chain.id }),
+        ] {
+            if ui.button(label).clicked() {
+                actions.push(Action::Learn(target));
+                ui.close();
+            }
+        }
+    });
     ui.separator();
     // Red is a light and a fill here, never a word: the ellipsis says a
     // question follows.
@@ -338,78 +377,152 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
     }
 }
 
-/// What a patch selector shows for the current patch.
+/// One end of a chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Input,
+    Output,
+}
+
+/// What a gain module shows for the current patch.
 pub fn patch_label(patch: HardwarePatch, channels: usize) -> String {
     match patch {
-        HardwarePatch::None => "Not connected".to_string(),
+        HardwarePatch::None => "None".to_string(),
         HardwarePatch::Consecutive(first) => channel_range_label(first, channels),
         HardwarePatch::Custom => "Custom".to_string(),
     }
 }
 
-/// A drop-down that patches a chain 1:1 to consecutive hardware channels.
-/// Returns `Some(new_first_channel)` when the user picked something.
-fn patch_selector(
+/// The patch, gain and meter at one end of a chain.
+fn end_module(
     ui: &mut Ui,
-    id: (&'static str, ChainId),
-    label: &str,
+    end: End,
+    chain: &ChainView,
+    hardware: HardwareView,
+    state: &UiState,
+    actions: &mut Vec<Action>,
+) {
+    let meters = state.meters.get(&chain.id);
+    let silent = MeterBars::default();
+    let (label, what, gain_db, patch, bars, hardware_channels) = match end {
+        End::Input => (
+            "IN",
+            "input gain",
+            chain.input_gain_db,
+            chain.input,
+            meters.map_or(&silent, |m| &m.input),
+            hardware.inputs,
+        ),
+        End::Output => (
+            "OUT",
+            "output gain",
+            chain.output_gain_db,
+            chain.output,
+            meters.map_or(&silent, |m| &m.output),
+            hardware.outputs,
+        ),
+    };
+    let name = format!("{} {what}", chain.name);
+    let text = patch_label(patch, chain.channels);
+    ui.push_id((label, chain.id), |ui| {
+        let response = widgets::gain_module(
+            ui,
+            GainModule {
+                label,
+                name: &name,
+                gain_db,
+                patch: &text,
+                patched: patch != HardwarePatch::None,
+                channels: chain.channels,
+                levels: &bars.level,
+                holds: &bars.hold,
+            },
+        );
+        if let Some(db) = response.gain {
+            actions.push(match end {
+                End::Input => Action::SetInputGain(chain.id, db),
+                End::Output => Action::SetOutputGain(chain.id, db),
+            });
+        }
+        if response.learn {
+            actions.push(Action::Learn(match end {
+                End::Input => ControlTarget::ChainInputGain { chain: chain.id },
+                End::Output => ControlTarget::ChainOutputGain { chain: chain.id },
+            }));
+        }
+        kit::menu(&response.patch, |ui| {
+            if let Some(first) = patch_menu(ui, end, patch, hardware_channels, chain.channels) {
+                actions.push(match end {
+                    End::Input => Action::SetChainInput(chain.id, first),
+                    End::Output => Action::SetChainOutput(chain.id, first),
+                });
+                ui.close();
+            }
+        });
+        response.patch.on_hover_text(match (end, patch) {
+            (_, HardwarePatch::Custom) => "Patched in the routing matrix (Setup → Routing matrix)",
+            (End::Input, _) => "Hardware input this chain listens to",
+            (End::Output, _) => "Hardware output this chain plays to",
+        });
+    });
+}
+
+/// The list that patches a chain 1:1 to consecutive hardware channels.
+/// Returns `Some(new_first_channel)` when something was picked.
+fn patch_menu(
+    ui: &mut Ui,
+    end: End,
     current: HardwarePatch,
     hardware_channels: usize,
     chain_channels: usize,
 ) -> Option<Option<u32>> {
-    let text = patch_label(current, chain_channels);
-    let color = if current == HardwarePatch::None {
-        theme::INK_FAINT
-    } else {
-        theme::INK
-    };
     let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.spacing_mut().button_padding.x = 8.0;
-        ui.add_sized([26.0, 20.0], Label::new(kit::caption(label)));
-        ComboBox::from_id_salt(id)
-            .selected_text(RichText::new(text).color(color))
-            .truncate()
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(current == HardwarePatch::None, "Not connected")
-                    .clicked()
-                {
-                    picked = Some(None);
-                }
-                let mut first = 0;
-                while first + chain_channels <= hardware_channels {
-                    let selected = current == HardwarePatch::Consecutive(first as u32);
-                    if ui
-                        .selectable_label(
-                            selected,
-                            channel_range_label(first as u32, chain_channels),
-                        )
-                        .clicked()
-                    {
-                        picked = Some(Some(first as u32));
-                    }
-                    first += chain_channels;
-                }
-                if hardware_channels < chain_channels {
-                    ui.label(kit::hint("The device has too few channels"));
-                }
-                if current == HardwarePatch::Custom {
-                    ui.label(kit::hint("Set in the routing matrix"));
-                }
-            })
-            .response
-            .on_hover_text(match (label, current) {
-                (_, HardwarePatch::Custom) => {
-                    "Patched in the routing matrix (Setup → Routing matrix)"
-                }
-                ("In", _) => "Hardware input this chain listens to",
-                _ => "Hardware output this chain plays to",
-            });
+    ui.set_min_width(180.0);
+    ui.label(kit::caption(match end {
+        End::Input => "Hardware input",
+        End::Output => "Hardware output",
+    }));
+    if ui
+        .selectable_label(current == HardwarePatch::None, "Not connected")
+        .clicked()
+    {
+        picked = Some(None);
+    }
+    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        let mut first = 0;
+        while first + chain_channels <= hardware_channels {
+            let selected = current == HardwarePatch::Consecutive(first as u32);
+            let label = channel_range_label(first as u32, chain_channels);
+            if ui.selectable_label(selected, label).clicked() {
+                picked = Some(Some(first as u32));
+            }
+            first += chain_channels;
+        }
     });
+    if hardware_channels < chain_channels {
+        ui.label(kit::hint("The device has too few channels"));
+    }
+    if current == HardwarePatch::Custom {
+        ui.label(kit::hint("Set in the routing matrix"));
+    }
     picked
+}
+
+/// The mute: the whole width of the strip, so it is never missed.
+fn mute(ui: &mut Ui, chain: &ChainView, actions: &mut Vec<Action>) {
+    let (label, kind, hint) = if chain.mute {
+        ("Muted", Kind::Alert, "Muted — press to unmute")
+    } else {
+        ("Mute", Kind::Glass, "Press to mute this chain")
+    };
+    let response = Pill::new(label)
+        .kind(kind)
+        .min_width(STRIP_WIDTH)
+        .show(ui)
+        .on_hover_text(hint);
+    if response.clicked() {
+        actions.push(Action::SetMute(chain.id, !chain.mute));
+    }
 }
 
 /// The light on a plugin row, and what pressing it does.
@@ -421,17 +534,18 @@ pub fn slot_light(slot: &SlotView) -> (Led, &'static str) {
     } else if !slot.active {
         (Led::Alert, "Not running")
     } else if slot.bypass {
-        (Led::Off, "Bypassed — click to enable")
+        (Led::Off, "Bypassed — press to enable")
     } else {
-        (Led::On, "Active — click to bypass")
+        (Led::On, "Active — press to bypass")
     }
 }
 
 fn slot_row(
     ui: &mut Ui,
-    chain: &ChainView,
+    strip: &Strip<'_>,
     slot: &SlotView,
     index: usize,
+    hardware: HardwareView,
     actions: &mut Vec<Action>,
 ) {
     let out_of_play = slot.bypass || !slot.active;
@@ -442,70 +556,144 @@ fn slot_row(
     } else {
         Stroke::NONE
     };
+    let key = sidechain_label(slot.sidechain, slot.sidechain_inputs, strip.chains);
     kit::row_frame(false, out_of_play)
         .stroke(stroke)
-        .inner_margin(Margin::symmetric(2, 2))
+        .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let (light, hint) = slot_light(slot);
-                let power = widgets::light_button(ui, light, hint);
-                if power.clicked() && slot.loaded {
-                    actions.push(Action::SetBypass(slot.id, !slot.bypass));
-                }
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), SLOT_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let (light, hint) = slot_light(slot);
+                    let power = widgets::light_button(ui, light, hint);
+                    if power.clicked() && slot.loaded {
+                        actions.push(Action::SetBypass(slot.id, !slot.bypass));
+                    }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let more = kit::icon_button(ui, Icon::More, "Plugin actions");
-                    egui::Popup::menu(&more).show(|ui| slot_menu(ui, chain, slot, index, actions));
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let text_color = if out_of_play {
-                            theme::INK_QUIET
-                        } else {
-                            theme::INK
-                        };
-                        let name = ui.add(
-                            Button::new(RichText::new(&slot.name).color(text_color))
-                                .frame(false)
-                                .truncate(),
-                        );
-                        if name.clicked() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let more = kit::icon_button(ui, Icon::More, "Plugin actions");
+                        kit::menu(&more, |ui| {
+                            slot_menu(ui, strip, slot, index, hardware, actions)
+                        });
+                        if slot_name(ui, slot, key.as_deref(), out_of_play).clicked() {
                             actions.push(Action::OpenEditor(slot.id));
                         }
-                        name.on_hover_ui(|ui| {
-                            ui.label(kit::strong(&slot.name));
-                            let vendor = if slot.vendor.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{} · ", slot.vendor)
-                            };
-                            ui.label(format!("{vendor}{}", slot.format.label()));
-                            if slot.latency > 0 {
-                                ui.label(format!("Latency: {} samples", slot.latency));
-                            }
-                            if slot.snapshot_safe {
-                                ui.label("Snapshot safe");
-                            }
-                            if let Some(error) = &slot.error {
-                                ui.horizontal(|ui| {
-                                    kit::led(ui, Led::Alert);
-                                    ui.label(kit::strong(error));
-                                });
-                            }
-                            ui.label(kit::hint("Click to open the editor"));
-                        });
                     });
-                });
-            });
+                },
+            );
         });
+}
+
+/// The name of a plugin, as the button that opens its editor. A plugin that
+/// is keyed says from where, in a second line.
+fn slot_name(ui: &mut Ui, slot: &SlotView, key: Option<&str>, out_of_play: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Open the editor of {}", slot.name),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let color = if response.hovered() {
+            theme::INK
+        } else if out_of_play {
+            theme::INK_QUIET
+        } else {
+            theme::INK_BODY
+        };
+        let painter = ui.painter();
+        if response.is_pointer_button_down_on() {
+            painter.rect_filled(rect, 6.0, theme::ROW_HOVER);
+        }
+        let width = rect.width() - 2.0;
+        let name = kit::truncated(
+            painter,
+            &slot.name,
+            FontId::proportional(theme::SIZE_BODY),
+            color,
+            width,
+        );
+        match key {
+            None => {
+                painter.galley(
+                    egui::pos2(rect.left(), rect.center().y - name.size().y / 2.0),
+                    name,
+                    color,
+                );
+            }
+            Some(key) => {
+                painter.galley(
+                    egui::pos2(rect.left(), rect.center().y - name.size().y + 1.0),
+                    name,
+                    color,
+                );
+                let y = rect.center().y + 10.0;
+                kit::paint_icon(
+                    painter,
+                    egui::pos2(rect.left() + 6.0, y - 2.0),
+                    Icon::Sidechain,
+                    theme::INK_FAINT,
+                );
+                let from = kit::truncated(
+                    painter,
+                    key,
+                    FontId::proportional(theme::SIZE_SMALL),
+                    theme::INK_SOFT,
+                    width - 18.0,
+                );
+                painter.galley(
+                    egui::pos2(rect.left() + 18.0, y - from.size().y / 2.0),
+                    from,
+                    theme::INK_SOFT,
+                );
+            }
+        }
+    }
+    kit::focus_ring(ui, &response, 6.0);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            ui.label(kit::strong(&slot.name));
+            let vendor = if slot.vendor.is_empty() {
+                String::new()
+            } else {
+                format!("{} · ", slot.vendor)
+            };
+            ui.label(format!("{vendor}{}", slot.format.label()));
+            if let Some(key) = key {
+                ui.label(format!("Sidechain from {key}"));
+            } else if slot.sidechain_inputs > 0 {
+                ui.label("Sidechain not connected: it listens to its own chain");
+            }
+            if slot.latency > 0 {
+                ui.label(format!("Latency: {} samples", slot.latency));
+            }
+            if slot.snapshot_safe {
+                ui.label("Snapshot safe");
+            }
+            if let Some(error) = &slot.error {
+                kit::text_row(ui, |ui| {
+                    kit::led(ui, Led::Alert);
+                    ui.label(kit::strong(error));
+                });
+            }
+            ui.label(kit::hint("Press to open the editor"));
+        })
 }
 
 fn slot_menu(
     ui: &mut Ui,
-    chain: &ChainView,
+    strip: &Strip<'_>,
     slot: &SlotView,
     index: usize,
+    hardware: HardwareView,
     actions: &mut Vec<Action>,
 ) {
+    let chain = strip.chain;
     if ui
         .add_enabled(slot.loaded, Button::new("Open editor"))
         .clicked()
@@ -519,6 +707,15 @@ fn slot_menu(
     {
         actions.push(Action::OpenParams(slot.id));
         ui.close();
+    }
+    if slot.sidechain_inputs > 0 {
+        ui.menu_button("Sidechain", |ui| {
+            kit::menu_spacing(ui);
+            sidechain_menu(ui, strip, slot, hardware, actions);
+        });
+    } else {
+        ui.add_enabled(false, Button::new("Sidechain"))
+            .on_disabled_hover_text("This plugin has no sidechain input");
     }
     ui.separator();
     if ui.add_enabled(index > 0, Button::new("Move up")).clicked() {
@@ -555,6 +752,111 @@ fn slot_menu(
     if ui.button("Remove…").clicked() {
         actions.push(Action::RemovePlugin(slot.id));
         ui.close();
+    }
+}
+
+/// One place a sidechain can be fed from, as the menu lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyChoice {
+    pub source: SidechainSource,
+    pub label: String,
+    /// Why it cannot be chosen, if it cannot.
+    pub refused: Option<String>,
+}
+
+/// Everything the sidechain of a plugin on `chain` could be fed from: the
+/// other chains first, then the hardware inputs, `width` channels at a time.
+pub fn key_choices(
+    chain: &ChainView,
+    chains: &[ChainView],
+    width: usize,
+    hardware_inputs: usize,
+) -> Vec<KeyChoice> {
+    let mut choices: Vec<KeyChoice> = chains
+        .iter()
+        .filter(|other| other.id != chain.id)
+        .map(|other| KeyChoice {
+            source: SidechainSource::Chain(other.id),
+            label: other.name.clone(),
+            refused: (!chain.key_sources.contains(&other.id)).then(|| {
+                format!(
+                    "{} feeds {}: keying from it would be a feedback loop",
+                    chain.name, other.name
+                )
+            }),
+        })
+        .collect();
+    let width = width.max(1);
+    let mut first = 0;
+    while first + width <= hardware_inputs {
+        choices.push(KeyChoice {
+            source: SidechainSource::Hardware(first as u32),
+            label: format!("Input {}", channel_range_label(first as u32, width)),
+            refused: None,
+        });
+        first += width;
+    }
+    choices
+}
+
+fn sidechain_menu(
+    ui: &mut Ui,
+    strip: &Strip<'_>,
+    slot: &SlotView,
+    hardware: HardwareView,
+    actions: &mut Vec<Action>,
+) {
+    ui.set_min_width(200.0);
+    let mut pick = |ui: &mut Ui, source: Option<SidechainSource>| {
+        actions.push(Action::SetSidechain(slot.id, source));
+        ui.close();
+    };
+    if ui
+        .selectable_label(slot.sidechain == SidechainPatch::None, "Not connected")
+        .on_hover_text("The plugin listens to its own chain")
+        .clicked()
+    {
+        pick(ui, None);
+    }
+    let choices = key_choices(
+        strip.chain,
+        strip.chains,
+        slot.sidechain_inputs,
+        hardware.inputs,
+    );
+    ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        let mut heading = "";
+        for choice in &choices {
+            let group = match choice.source {
+                SidechainSource::Chain(_) => "From a chain",
+                SidechainSource::Hardware(_) => "From the hardware",
+            };
+            if group != heading {
+                heading = group;
+                ui.add_space(4.0);
+                ui.label(kit::caption(group));
+            }
+            let selected = slot.sidechain == SidechainPatch::From(choice.source);
+            let row = ui.add_enabled(
+                choice.refused.is_none(),
+                Button::selectable(selected, &choice.label),
+            );
+            let clicked = row.clicked();
+            if let Some(reason) = &choice.refused {
+                row.on_disabled_hover_text(reason);
+            }
+            if clicked {
+                pick(ui, Some(choice.source));
+            }
+        }
+    });
+    if choices.is_empty() {
+        ui.label(kit::hint(
+            "Nothing to key from yet: add another chain or connect an audio device.",
+        ));
+    }
+    if slot.sidechain == SidechainPatch::Custom {
+        ui.label(kit::hint("Set in the routing matrix"));
     }
 }
 
@@ -604,7 +906,7 @@ fn add_plugin(
     actions: &mut Vec<Action>,
 ) {
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), SLOT_HEIGHT - 2.0),
+        egui::vec2(ui.available_width(), SLOT_HEIGHT),
         Sense::click(),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add plugin"));
@@ -613,7 +915,13 @@ fn add_plugin(
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let lifted = response.hovered() || open;
-        if lifted {
+        if response.is_pointer_button_down_on() {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(theme::RADIUS_ROW),
+                theme::ROW_HOVER,
+            );
+        } else if lifted {
             painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_ROW), theme::ROW);
         } else {
             painter.rect_stroke(
@@ -626,17 +934,19 @@ fn add_plugin(
         kit::focus_ring(ui, &response, f32::from(theme::RADIUS_ROW));
         let color = if lifted { theme::INK } else { theme::INK_QUIET };
         let painter = ui.painter();
+        // The plus sits where a plugin's light does, the words where its
+        // name does.
         kit::paint_icon(
             painter,
-            egui::pos2(rect.left() + 15.0, rect.center().y),
+            egui::pos2(rect.left() + theme::TOUCH / 2.0, rect.center().y),
             Icon::Plus,
             color,
         );
         painter.text(
-            egui::pos2(rect.left() + 30.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
+            egui::pos2(rect.left() + theme::TOUCH, rect.center().y),
+            Align2::LEFT_CENTER,
             "Add plugin",
-            egui::FontId::proportional(theme::SIZE_BODY),
+            FontId::proportional(theme::SIZE_BODY),
             color,
         );
     }
@@ -648,9 +958,9 @@ fn add_plugin(
     }
     egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(260.0)
+        .width(280.0)
         .show(|ui| {
-            ui.set_width(260.0);
+            ui.set_width(280.0);
             let search = kit::search_field(ui, &mut state.add_plugin_filter, "Search plugins");
             if std::mem::take(&mut state.focus_add_plugin) {
                 search.request_focus();
@@ -658,7 +968,7 @@ fn add_plugin(
             ui.add_space(2.0);
             let groups = grouped(plugins, None, &state.add_plugin_filter);
             ScrollArea::vertical()
-                .max_height(300.0)
+                .max_height(340.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if groups.is_empty() {
@@ -677,7 +987,7 @@ fn add_plugin(
                                 Button::new(&plugin.name)
                                     .frame_when_inactive(false)
                                     .right_text(kit::hint(plugin.format.label()))
-                                    .min_size(egui::vec2(ui.available_width(), 26.0)),
+                                    .min_size(egui::vec2(ui.available_width(), theme::TOUCH)),
                             );
                             if row.clicked() {
                                 actions.push(Action::AddPlugin(chain.id, plugin.clone()));
@@ -689,73 +999,10 @@ fn add_plugin(
         });
 }
 
-fn fader_section(
-    ui: &mut Ui,
-    chain: &ChainView,
-    height: f32,
-    hardware: HardwareView,
-    state: &UiState,
-    actions: &mut Vec<Action>,
-) {
-    let meter = state.meters.get(&chain.id);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        // Fader and meter as one block in the middle of the strip.
-        let block = widgets::FADER_WIDTH + 10.0 + widgets::meter_width(chain.channels);
-        ui.add_space(((STRIP_WIDTH - block) / 2.0).max(0.0));
-        if let Some(db) = widgets::fader(ui, chain.gain_db, height, &chain.name) {
-            actions.push(Action::SetGain(chain.id, db));
-        }
-        ui.add_space(10.0);
-        match meter {
-            Some(meter) => widgets::meter(ui, &meter.output, &meter.hold, height),
-            None => widgets::meter(ui, &vec![0.0; chain.channels], &[], height),
-        }
-    });
-
-    ui.horizontal(|ui| {
-        let mute = Pill::new("Mute")
-            .kind(if chain.mute { Kind::Alert } else { Kind::Glass })
-            .min_width(68.0)
-            .show(ui)
-            .on_hover_text(if chain.mute {
-                "Muted — click to unmute"
-            } else {
-                "Click to mute this chain"
-            });
-        if mute.clicked() {
-            actions.push(Action::SetMute(chain.id, !chain.mute));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(kit::figure(format!("{} dB", db_text(chain.gain_db))));
-        });
-    });
-
-    ui.horizontal(|ui| {
-        ui.set_height(14.0);
-        let faults = meter.map_or(0, |m| m.faults);
-        if faults > 0 {
-            kit::led(ui, Led::Alert);
-            ui.label(kit::caption("Plugin fault").color(theme::INK))
-                .on_hover_text(format!(
-                    "A plugin produced invalid audio {faults} times. The chain was \
-                     silenced for those buffers instead of passing it on."
-                ));
-        } else if chain.latency > 0 && hardware.sample_rate > 0.0 {
-            let ms = chain.latency as f64 / hardware.sample_rate * 1000.0;
-            ui.label(kit::hint(format!("Latency {ms:.1} ms")))
-                .on_hover_text(format!(
-                    "{} samples of plugin latency on this chain",
-                    chain.latency
-                ));
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use olh_core::SlotId;
+    use olh_core::{ChainId, SlotId};
 
     fn plugin(name: &str, vendor: &str, format: PluginFormat) -> PluginDescriptor {
         PluginDescriptor {
@@ -771,30 +1018,21 @@ mod tests {
     }
 
     #[test]
-    fn the_plugin_list_gets_room_before_the_fader_grows() {
-        // A tall strip with short chains: the fader takes its full length.
-        assert_eq!(fader_height(700.0, 2), FADER_RANGE.1);
-        // Long chains take the room back from the fader…
-        assert!(fader_height(700.0, 8) < fader_height(700.0, 4));
-        // …but never all of it.
-        assert_eq!(fader_height(700.0, 30), FADER_RANGE.0);
-        // A short window: the fader is at its minimum, not gone.
-        assert_eq!(fader_height(MIN_INNER_HEIGHT, 2), FADER_RANGE.0);
-        // Everything fits in the strip's height, with a plugin row to spare.
+    fn the_plugin_list_takes_whatever_the_two_ends_leave() {
+        // Every part of a strip is accounted for, at any height.
         for height in [MIN_INNER_HEIGHT, 480.0, 640.0, 900.0] {
-            for slots in [0, 3, 12] {
-                let fader = fader_height(height, slots);
-                assert!(
-                    TOP_SECTION + BOTTOM_SECTION + fader + SLOT_HEIGHT + 4.0 <= height,
-                    "{height} with {slots} plugins"
-                );
-            }
+            assert_eq!(FIXED_HEIGHT + list_height(height), height, "{height}");
         }
+        // A window too short still shows a plugin and the row that adds one;
+        // the strip scrolls instead of squeezing them out.
+        assert_eq!(list_height(100.0), MIN_LIST_HEIGHT);
+        // A taller window is all plugins.
+        assert_eq!(list_height(900.0) - list_height(800.0), 100.0);
     }
 
     #[test]
     fn an_unpatched_chain_says_so_in_words() {
-        assert_eq!(patch_label(HardwarePatch::None, 2), "Not connected");
+        assert_eq!(patch_label(HardwarePatch::None, 2), "None");
         assert_eq!(patch_label(HardwarePatch::Consecutive(0), 2), "1–2");
         assert_eq!(patch_label(HardwarePatch::Consecutive(4), 1), "5");
         assert_eq!(patch_label(HardwarePatch::Custom, 2), "Custom");
@@ -815,6 +1053,8 @@ mod tests {
             error: None,
             latency: 0,
             editor_open: false,
+            sidechain_inputs: 0,
+            sidechain: SidechainPatch::None,
         };
         assert_eq!(slot_light(&slot).0, Led::On);
         slot.bypass = true;
@@ -857,5 +1097,63 @@ mod tests {
         // The format filter narrows it further.
         let vst = grouped(&plugins, Some(PluginFormat::Vst3), "");
         assert_eq!(vst.len(), 2);
+    }
+
+    fn chain(id: u64, name: &str, key_sources: &[u64]) -> ChainView {
+        ChainView {
+            id: ChainId(id),
+            name: name.to_string(),
+            channels: 2,
+            input_gain_db: 0.0,
+            output_gain_db: 0.0,
+            mute: false,
+            snapshot_safe: false,
+            input: HardwarePatch::None,
+            output: HardwarePatch::None,
+            latency: 0,
+            key_sources: key_sources.iter().map(|id| ChainId(*id)).collect(),
+            slots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_sidechain_is_offered_every_other_chain_and_the_inputs() {
+        // Keys can be keyed from the voice; the main bus is fed by the keys,
+        // so keying the keys from it would loop.
+        let chains = [
+            chain(1, "Lead Vox", &[]),
+            chain(2, "Keys", &[1]),
+            chain(3, "Main", &[1, 2]),
+        ];
+        let choices = key_choices(&chains[1], &chains, 2, 5);
+        let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+        // Never its own chain; inputs two at a time, and no half pair.
+        assert_eq!(labels, ["Lead Vox", "Main", "Input 1–2", "Input 3–4"]);
+        assert_eq!(choices[0].refused, None);
+        let reason = choices[1].refused.as_deref().expect("refused");
+        assert!(reason.contains("feedback loop"), "{reason}");
+        assert_eq!(choices[2].source, SidechainSource::Hardware(0));
+        assert_eq!(choices[3].source, SidechainSource::Hardware(2));
+
+        // A mono sidechain is offered the inputs one at a time.
+        let mono = key_choices(&chains[0], &chains, 1, 2);
+        let labels: Vec<&str> = mono.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["Keys", "Main", "Input 1", "Input 2"]);
+    }
+
+    #[test]
+    fn a_keyed_plugin_says_where_its_key_comes_from() {
+        let chains = [chain(1, "Lead Vox", &[]), chain(2, "Keys", &[1])];
+        let from = |patch| sidechain_label(patch, 2, &chains);
+        assert_eq!(from(SidechainPatch::None), None);
+        assert_eq!(
+            from(SidechainPatch::From(SidechainSource::Chain(ChainId(1)))).as_deref(),
+            Some("Lead Vox")
+        );
+        assert_eq!(
+            from(SidechainPatch::From(SidechainSource::Hardware(2))).as_deref(),
+            Some("Input 3–4")
+        );
+        assert_eq!(from(SidechainPatch::Custom).as_deref(), Some("Custom"));
     }
 }

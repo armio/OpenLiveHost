@@ -92,7 +92,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenLiveHost")
             .with_inner_size(window_size)
-            .with_min_inner_size([1024.0, 660.0]),
+            .with_min_inner_size([1024.0, 740.0]),
         ..Default::default()
     };
     eframe::run_native(

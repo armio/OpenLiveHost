@@ -10,7 +10,10 @@ use olh_audio::midi::MidiInputs;
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
 use olh_core::session::{Route, Session, SESSION_EXTENSION};
-use olh_core::{ChainId, Engine, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat, SlotId};
+use olh_core::{
+    ChainId, Engine, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat, SidechainSource,
+    SlotId,
+};
 use olh_plugins::HostLoader;
 
 use crate::audio::AudioManager;
@@ -95,6 +98,7 @@ impl App {
         let midi = MidiInputs::open(Some(Arc::new(move || repaint.request_repaint())));
 
         let show_timeline = settings.show_cpu_timeline;
+        let show_browser = settings.show_plugin_list;
         let mut app = Self {
             engine: Engine::new(Box::new(HostLoader::new())),
             audio: AudioManager::new(request.clone()),
@@ -104,6 +108,7 @@ impl App {
             editors: EditorWindows::default(),
             state: UiState {
                 show_timeline,
+                show_browser,
                 ..UiState::default()
             },
             session_path: None,
@@ -230,6 +235,7 @@ impl App {
         let trim = builtin::descriptor("gain").expect("built-in");
         let delay = builtin::descriptor("delay").expect("built-in");
         let tone_generator = builtin::descriptor("tone").expect("built-in");
+        let ducker = builtin::descriptor("ducker").expect("built-in");
         let eq = has(&self.plugins, "aufx:nbeq:appl");
         let dynamics = has(&self.plugins, "aufx:dcmp:appl");
         let reverb = has(&self.plugins, "aufx:mrev:appl");
@@ -245,11 +251,14 @@ impl App {
         }
 
         let keys = engine.add_chain("Keys", 2);
-        let _ = engine.add_plugin(keys, None, &trim);
         if let Ok(slot) = engine.add_plugin(keys, None, &tone_generator) {
             let _ = engine.set_param(slot, tone::ENABLED, 1.0);
             let _ = engine.set_param(slot, tone::LEVEL, tone::db_to_normalized(-18.0));
             let _ = engine.set_param(slot, tone::KIND, 1.0);
+        }
+        // The keys make room for the voice: a ducker keyed from the vocal.
+        if let Ok(slot) = engine.add_plugin(keys, None, &ducker) {
+            let _ = engine.set_sidechain(slot, Some(SidechainSource::Chain(vox)));
         }
 
         let verb = engine.add_chain("Vox Reverb", 2);
@@ -288,6 +297,8 @@ impl App {
         }
         let _ = engine.set_chain_output(main, Some(0));
         let _ = engine.set_chain_mute(main, true);
+        let _ = engine.set_chain_input_gain_db(vox, 6.0);
+        let _ = engine.set_chain_input_gain_db(keys, 3.0);
         let _ = engine.set_chain_output_gain_db(keys, -6.0);
         let _ = engine.set_chain_output_gain_db(verb, -12.0);
 
@@ -417,7 +428,8 @@ impl App {
                     None => Ok(None),
                 }
             }
-            Action::SetGain(id, db) => done(self.engine.set_chain_output_gain_db(id, db)),
+            Action::SetInputGain(id, db) => done(self.engine.set_chain_input_gain_db(id, db)),
+            Action::SetOutputGain(id, db) => done(self.engine.set_chain_output_gain_db(id, db)),
             Action::SetMute(id, mute) => done(self.engine.set_chain_mute(id, mute)),
             Action::SetChainSafe(id, safe) => done(self.engine.set_chain_snapshot_safe(id, safe)),
             Action::SetChainInput(id, first) => done(self.engine.set_chain_input(id, first)),
@@ -438,6 +450,7 @@ impl App {
             Action::SetBypass(slot, bypass) => done(self.engine.set_bypass(slot, bypass)),
             Action::SetSlotSafe(slot, safe) => done(self.engine.set_slot_snapshot_safe(slot, safe)),
             Action::RestartPlugin(slot) => done(self.engine.restart_plugin(slot)),
+            Action::SetSidechain(slot, source) => done(self.engine.set_sidechain(slot, source)),
             Action::OpenEditor(slot) => {
                 self.open_editor(slot);
                 Ok(None)
@@ -743,7 +756,15 @@ impl App {
                 id,
                 name: chain.name().to_string(),
                 channels: chain.channels(),
-                gain_db: chain.output_gain_db(),
+                input_gain_db: chain.input_gain_db(),
+                output_gain_db: chain.output_gain_db(),
+                key_sources: self
+                    .engine
+                    .chains()
+                    .iter()
+                    .map(|other| other.id())
+                    .filter(|other| self.engine.can_key(id, *other))
+                    .collect(),
                 mute: chain.mute(),
                 snapshot_safe: chain.snapshot_safe(),
                 input: self.engine.chain_input(id),
@@ -766,6 +787,8 @@ impl App {
                         latency: slot.latency(),
                         editor_open: self.editors.is_open(slot.id())
                             || self.state.param_windows.iter().any(|w| w.slot == slot.id()),
+                        sidechain_inputs: slot.sidechain_inputs(),
+                        sidechain: self.engine.sidechain(slot.id()),
                     })
                     .collect(),
             });
@@ -823,8 +846,11 @@ impl eframe::App for App {
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
         self.mark_dropouts();
-        if self.state.show_timeline != self.settings.show_cpu_timeline {
+        if self.state.show_timeline != self.settings.show_cpu_timeline
+            || self.state.show_browser != self.settings.show_plugin_list
+        {
             self.settings.show_cpu_timeline = self.state.show_timeline;
+            self.settings.show_plugin_list = self.state.show_browser;
             self.settings.save();
         }
         if self.last_slow_poll.elapsed() >= Duration::from_secs(1) {
@@ -930,8 +956,8 @@ impl eframe::App for App {
                 }))
                 .show_separator_line(false)
                 .resizable(true)
-                .default_size(150.0)
-                .min_size(104.0)
+                .default_size(172.0)
+                .min_size(140.0)
                 .show(ui, |ui| {
                     kit::card(ui, |ui| {
                         ui::timeline::timeline_panel(
@@ -943,28 +969,30 @@ impl eframe::App for App {
                     });
                 });
         }
-        egui::Panel::left("browser")
-            .frame(kit::ground_frame(Margin {
-                left: gap,
-                right: 0,
-                top: gap,
-                bottom: 0,
-            }))
-            .show_separator_line(false)
-            .resizable(true)
-            .default_size(228.0)
-            .min_size(200.0)
-            .show(ui, |ui| {
-                kit::card(ui, |ui| {
-                    ui::browser::browser_panel(
-                        ui,
-                        &self.plugins,
-                        &chains,
-                        &mut self.state,
-                        &mut actions,
-                    );
+        if self.state.show_browser {
+            egui::Panel::left("browser")
+                .frame(kit::ground_frame(Margin {
+                    left: gap,
+                    right: 0,
+                    top: gap,
+                    bottom: 0,
+                }))
+                .show_separator_line(false)
+                .resizable(true)
+                .default_size(246.0)
+                .min_size(246.0)
+                .show(ui, |ui| {
+                    kit::card(ui, |ui| {
+                        ui::browser::browser_panel(
+                            ui,
+                            &self.plugins,
+                            &chains,
+                            &mut self.state,
+                            &mut actions,
+                        );
+                    });
                 });
-            });
+        }
         egui::Panel::right("show")
             .frame(kit::ground_frame(Margin {
                 left: 0,

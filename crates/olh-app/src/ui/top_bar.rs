@@ -67,7 +67,7 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.set_height(40.0);
+                ui.set_height(theme::TOUCH);
                 // How much room there is decides how much is said.
                 let roomy = ui.available_width() >= 1120.0;
 
@@ -109,12 +109,12 @@ fn session_title(ui: &mut Ui, info: &TopBarInfo<'_>, max_width: f32) {
         (None, false) => "New session".to_string(),
     };
     ui.allocate_ui_with_layout(
-        egui::vec2(max_width, 40.0),
+        egui::vec2(max_width, theme::TOUCH),
         Layout::top_down(Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add(Label::new(kit::title(name)).truncate());
-            ui.horizontal(|ui| {
+            kit::text_row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if info.modified {
                     kit::led(ui, Led::Caution);
@@ -130,9 +130,12 @@ fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
     // need it.
     ui.scope(|ui| {
         egui::containers::menu::menu_style(ui.style_mut());
-        ui.spacing_mut().item_spacing.x = 2.0;
+        // Words without a frame, but with a fingertip of room around each.
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
         let label = |text: &str| RichText::new(text).font(theme::medium(theme::SIZE_BODY));
         ui.menu_button(label("Session"), |ui| {
+            kit::menu_spacing(ui);
             if ui.button("New").clicked() {
                 actions.push(Action::NewSession);
                 ui.close();
@@ -152,6 +155,7 @@ fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
             }
         });
         ui.menu_button(label("Chain"), |ui| {
+            kit::menu_spacing(ui);
             for (label, channels) in [
                 ("Add mono chain", 1),
                 ("Add stereo chain", 2),
@@ -166,6 +170,7 @@ fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
             }
         });
         ui.menu_button(label("Setup"), |ui| {
+            kit::menu_spacing(ui);
             if ui.button("Audio device…").clicked() {
                 state.show_audio_settings = true;
                 ui.close();
@@ -179,6 +184,15 @@ fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
                 ui.close();
             }
             ui.separator();
+            if kit::check(ui, &mut state.show_browser, "Plugin list")
+                .on_hover_text(
+                    "The list of installed plugins beside the chains. Every chain \
+                     can also add plugins from its own Add plugin row.",
+                )
+                .clicked()
+            {
+                ui.close();
+            }
             if kit::check(ui, &mut state.show_timeline, "CPU timeline")
                 .on_hover_text("A recording of the load over time, with dropouts and cues marked")
                 .clicked()
@@ -315,42 +329,38 @@ fn midi_light(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
 }
 
 fn tempo(ui: &mut Ui, info: &TopBarInfo<'_>, actions: &mut Vec<Action>) {
-    ui.vertical(|ui| {
+    // No caption: the unit says what the figure is, and both parts are a
+    // fingertip high.
+    ui.horizontal(|ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.label(kit::caption("Tempo"));
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.spacing_mut().interact_size.y = 24.0;
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-            let mut tempo = info.tempo;
-            if ui
-                .add(
-                    DragValue::new(&mut tempo)
-                        .range(20.0..=400.0)
-                        .speed(0.1)
-                        .fixed_decimals(1)
-                        .suffix(" bpm"),
-                )
-                .on_hover_text("Drag to change · double-click to type")
-                .changed()
-            {
-                actions.push(Action::SetTempo(tempo));
-            }
-            let tap = Pill::new("Tap")
-                .height(24.0)
-                .show(ui)
-                .on_hover_text("Tap the tempo · right-click to assign a MIDI control");
-            tap.context_menu(|ui| {
-                if ui.button("MIDI learn: tap tempo").clicked() {
-                    actions.push(Action::Learn(ControlTarget::TapTempo));
-                    ui.close();
-                }
-            });
-            if tap.clicked() {
-                actions.push(Action::TapTempo);
+        ui.spacing_mut().item_spacing.x = theme::TOUCH_GAP;
+        ui.spacing_mut().button_padding = egui::vec2(10.0, 8.0);
+        let mut tempo = info.tempo;
+        if ui
+            .add(
+                DragValue::new(&mut tempo)
+                    .range(20.0..=400.0)
+                    .speed(0.1)
+                    .fixed_decimals(1)
+                    .suffix(" bpm"),
+            )
+            .on_hover_text("Tempo · drag to change · press twice to type")
+            .changed()
+        {
+            actions.push(Action::SetTempo(tempo));
+        }
+        let tap = Pill::new("Tap")
+            .show(ui)
+            .on_hover_text("Tap the tempo · MIDI learn for it is in Setup → MIDI control");
+        tap.context_menu(|ui| {
+            if ui.button("MIDI learn: tap tempo").clicked() {
+                actions.push(Action::Learn(ControlTarget::TapTempo));
+                ui.close();
             }
         });
+        if tap.clicked() {
+            actions.push(Action::TapTempo);
+        }
     });
 }
 
@@ -363,7 +373,7 @@ pub fn learn_notice(ui: &mut Ui, target: &str, actions: &mut Vec<Action>) {
                 "Move a MIDI control to assign it to {target}"
             )));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if Pill::new("Cancel").height(24.0).show(ui).clicked() {
+                if Pill::new("Cancel").show(ui).clicked() {
                     actions.push(Action::CancelLearn);
                 }
             });
@@ -374,7 +384,7 @@ pub fn learn_notice(ui: &mut Ui, target: &str, actions: &mut Vec<Action>) {
 /// The status bar at the bottom of the window: the last message on the left,
 /// the processing time on the right.
 pub fn status_bar(ui: &mut Ui, message: &str, is_error: bool, state: &mut UiState) {
-    ui.horizontal(|ui| {
+    kit::text_row(ui, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(kit::hint(concat!(
                 "OpenLiveHost ",

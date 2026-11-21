@@ -15,7 +15,7 @@ use olh_audio::StreamRequest;
 use olh_core::session::{CueId, Dest, RecallMode, SnapshotId, Source};
 use olh_core::{
     ChainId, ChainMeters, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor, PluginFormat,
-    SlotId,
+    SidechainPatch, SidechainSource, SlotId,
 };
 
 pub mod browser;
@@ -44,6 +44,10 @@ pub struct SlotView {
     pub error: Option<String>,
     pub latency: u32,
     pub editor_open: bool,
+    /// Channels of the plugin's sidechain input; zero if it has none.
+    pub sidechain_inputs: usize,
+    /// What feeds the sidechain.
+    pub sidechain: SidechainPatch,
 }
 
 /// What a panel needs to know about a chain.
@@ -51,13 +55,39 @@ pub struct ChainView {
     pub id: ChainId,
     pub name: String,
     pub channels: usize,
-    pub gain_db: f32,
+    /// The gain before the plugins, and the one after them.
+    pub input_gain_db: f32,
+    pub output_gain_db: f32,
     pub mute: bool,
     pub snapshot_safe: bool,
     pub input: HardwarePatch,
     pub output: HardwarePatch,
     pub latency: u32,
+    /// The chains a plugin on this one could be keyed from: every other
+    /// chain that this one does not already feed.
+    pub key_sources: Vec<ChainId>,
     pub slots: Vec<SlotView>,
+}
+
+/// What feeds a plugin's sidechain, in words; `None` if nothing does.
+pub fn sidechain_label(
+    patch: SidechainPatch,
+    width: usize,
+    chains: &[ChainView],
+) -> Option<String> {
+    match patch {
+        SidechainPatch::None => None,
+        SidechainPatch::Custom => Some("Custom".to_string()),
+        SidechainPatch::From(SidechainSource::Hardware(first)) => {
+            Some(format!("Input {}", channel_range_label(first, width)))
+        }
+        SidechainPatch::From(SidechainSource::Chain(id)) => Some(
+            chains
+                .iter()
+                .find(|c| c.id == id)
+                .map_or("Removed chain".to_string(), |c| c.name.clone()),
+        ),
+    }
 }
 
 /// Hardware facts the panels need.
@@ -68,31 +98,29 @@ pub struct HardwareView {
     pub sample_rate: f64,
 }
 
-/// Meter ballistics for one chain: fast attack, smooth release, peak hold.
+/// Meter ballistics for one point in a chain: fast attack, smooth release,
+/// peak hold.
 #[derive(Default)]
-pub struct MeterState {
-    pub output: Vec<f32>,
+pub struct MeterBars {
+    pub level: Vec<f32>,
     pub hold: Vec<f32>,
     hold_age: Vec<f32>,
-    pub faults: u32,
 }
 
-impl MeterState {
+impl MeterBars {
     /// Release rate of the bars.
     const FALL_DB_PER_SECOND: f32 = 30.0;
     /// How long a peak is held before it starts to fall.
     const HOLD_SECONDS: f32 = 1.2;
 
-    pub fn update(&mut self, meters: &ChainMeters, dt: f32) {
-        let channels = meters.output.len();
-        self.output.resize(channels, 0.0);
+    pub fn update(&mut self, peaks: &[f32], dt: f32) {
+        let channels = peaks.len();
+        self.level.resize(channels, 0.0);
         self.hold.resize(channels, 0.0);
         self.hold_age.resize(channels, 0.0);
-        self.faults = meters.faults;
         let decay = 10.0_f32.powf(-Self::FALL_DB_PER_SECOND * dt / 20.0);
-        for ch in 0..channels {
-            let peak = meters.output[ch];
-            self.output[ch] = peak.max(self.output[ch] * decay);
+        for (ch, &peak) in peaks.iter().enumerate() {
+            self.level[ch] = peak.max(self.level[ch] * decay);
             if peak >= self.hold[ch] {
                 self.hold[ch] = peak;
                 self.hold_age[ch] = 0.0;
@@ -103,6 +131,22 @@ impl MeterState {
                 }
             }
         }
+    }
+}
+
+/// The meters of one chain: after its input gain and after its output gain.
+#[derive(Default)]
+pub struct MeterState {
+    pub input: MeterBars,
+    pub output: MeterBars,
+    pub faults: u32,
+}
+
+impl MeterState {
+    pub fn update(&mut self, meters: &ChainMeters, dt: f32) {
+        self.input.update(&meters.input, dt);
+        self.output.update(&meters.output, dt);
+        self.faults = meters.faults;
     }
 }
 
@@ -146,6 +190,8 @@ pub struct UiState {
     pub audio_draft: AudioSettingsDraft,
     /// Whether the CPU timeline panel is shown (remembered in the settings).
     pub show_timeline: bool,
+    /// Whether the plugin list is shown (remembered in the settings).
+    pub show_browser: bool,
     pub timeline: timeline::TimelineState,
     /// The processing-time figures as shown in the status bar.
     pub processing: processing::ProcessingReadout,
@@ -166,7 +212,8 @@ pub enum Action {
     SetChainChannels(ChainId, usize),
     /// Move a chain one place left (-1) or right (+1).
     MoveChain(ChainId, isize),
-    SetGain(ChainId, f32),
+    SetInputGain(ChainId, f32),
+    SetOutputGain(ChainId, f32),
     SetMute(ChainId, bool),
     SetChainSafe(ChainId, bool),
     SetChainInput(ChainId, Option<u32>),
@@ -178,6 +225,8 @@ pub enum Action {
     SetBypass(SlotId, bool),
     SetSlotSafe(SlotId, bool),
     RestartPlugin(SlotId),
+    /// Feed a plugin's sidechain from here, or from nothing.
+    SetSidechain(SlotId, Option<SidechainSource>),
     OpenEditor(SlotId),
     OpenParams(SlotId),
 
