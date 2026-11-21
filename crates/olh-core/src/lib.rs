@@ -6,6 +6,7 @@
 //! * [`engine`] — the control-thread [`Engine`]: chains, routing,
 //!   snapshots, cues, MIDI mappings, sessions
 //! * [`graph`] — the audio-thread [`RtProcessor`] the engine feeds
+//! * [`parallel`] — chains processed on several cores at once
 //! * [`load`] — the recorded timeline of DSP load
 //! * [`session`] — the serializable show file model
 //! * [`builtin`] — utility plugins (trim, alignment delay, test tone)
@@ -20,6 +21,7 @@ pub mod engine;
 pub mod graph;
 pub mod load;
 pub mod midi;
+pub mod parallel;
 pub mod plugin;
 pub mod session;
 pub mod util;
@@ -30,8 +32,9 @@ pub use engine::{
     PluginMeters, SidechainPatch, SidechainSource, Slot, Timing, MAX_CHAIN_CHANNELS,
 };
 pub use graph::{AudioConfig, RtProcessor};
-pub use load::{LoadHistory, LoadMarker, LoadPoint, LoadSummary, MarkerKind};
+pub use load::{CoreKind, CoreProbe, LoadHistory, LoadMarker, LoadPoint, LoadSummary, MarkerKind};
 pub use midi::{ControlTarget, MidiMapping, MidiMessage, MidiTrigger};
+pub use parallel::{HelperSetup, MAX_HELPERS};
 pub use plugin::{
     ActivateConfig, Event, EventKind, EventQueue, ParamInfo, ParentWindow, PluginDescriptor,
     PluginError, PluginEvent, PluginFormat, PluginInstance, PluginLoader, PluginProcessor,

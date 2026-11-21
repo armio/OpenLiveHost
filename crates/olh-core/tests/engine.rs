@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use olh_core::builtin::{self, ducker, gain, BuiltinLoader};
@@ -54,6 +54,10 @@ struct Probe {
     /// Peak of each of the first two sidechain channels in the last block,
     /// in 1/1000; `usize::MAX` when the block came without a sidechain.
     key_peaks: [AtomicUsize; 2],
+    /// While set, every block is traced: which thread processed it, from
+    /// when until when.
+    trace: AtomicBool,
+    traces: Mutex<Vec<(std::thread::ThreadId, Instant, Instant)>>,
 }
 
 struct ProbeInstance {
@@ -153,6 +157,7 @@ impl Drop for ProbeInstance {
 
 impl PluginProcessor for ProbeProcessor {
     fn process(&mut self, ctx: &mut ProcessContext<'_>) {
+        let started = Instant::now();
         self.probe.processed_blocks.fetch_add(1, Ordering::SeqCst);
         for (ch, seen) in self.probe.key_peaks.iter().enumerate() {
             let peak = match ctx.sidechain {
@@ -184,6 +189,13 @@ impl PluginProcessor for ProbeProcessor {
             while Instant::now() < until {
                 std::hint::spin_loop();
             }
+        }
+        if self.probe.trace.load(Ordering::SeqCst) {
+            self.probe.traces.lock().unwrap().push((
+                std::thread::current().id(),
+                started,
+                Instant::now(),
+            ));
         }
     }
 
@@ -2514,4 +2526,292 @@ fn a_chain_with_a_missing_plugin_duplicates_with_its_saved_settings() {
         elsewhere.duplicate_chain(ChainId(9999)),
         Err(EngineError::NoSuchChain(_))
     ));
+}
+
+// --- several cores ----------------------------------------------------------
+
+/// A session with every kind of dependency between chains: two inputs, a
+/// chain with latency, a plain one, one whose ducker is keyed from another
+/// chain, a bus fed by two of them (compensated) and outputs from the bus
+/// and the keyed chain.
+fn tangled_session(engine: &mut Engine) {
+    let vox = engine.add_chain("Vox", 1);
+    engine.set_chain_input(vox, Some(0)).unwrap();
+    engine.add_plugin(vox, None, &lag_descriptor(16)).unwrap();
+    let gtr = engine.add_chain("Gtr", 1);
+    engine.set_chain_input(gtr, Some(1)).unwrap();
+    let trim = engine
+        .add_plugin(gtr, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    engine.set_param(trim, gain::GAIN, 0.4).unwrap();
+    let keys = engine.add_chain("Keys", 1);
+    engine.set_chain_input(keys, Some(1)).unwrap();
+    let duck = engine
+        .add_plugin(keys, None, &builtin::descriptor("ducker").unwrap())
+        .unwrap();
+    engine
+        .set_sidechain(duck, Some(SidechainSource::Chain(vox)))
+        .unwrap();
+    let bus = engine.add_chain("Bus", 1);
+    for from in [vox, gtr] {
+        engine
+            .add_route(Route::new(
+                Source::Chain {
+                    chain: from,
+                    channel: 0,
+                },
+                Dest::Chain {
+                    chain: bus,
+                    channel: 0,
+                },
+            ))
+            .unwrap();
+    }
+    engine.set_chain_output(bus, Some(0)).unwrap();
+    engine.set_chain_output(keys, Some(1)).unwrap();
+    // Three more that only read the hardware, to give helpers work.
+    for name in ["Pad", "Bass", "Drums"] {
+        let chain = engine.add_chain(name, 1);
+        engine.set_chain_input(chain, Some(0)).unwrap();
+        engine.set_chain_output(chain, Some(1)).unwrap();
+        engine.set_chain_output_gain_db(chain, -12.0).unwrap();
+    }
+}
+
+/// Feed both inputs something that moves, and record both outputs.
+fn record(rt: &mut RtProcessor, blocks: usize) -> Vec<f32> {
+    let mut recorded = Vec::new();
+    let mut n = 0_usize;
+    for _ in 0..blocks {
+        let hw_in = rt.begin_block(BLOCK);
+        for i in 0..BLOCK {
+            let t = (n + i) as f32;
+            hw_in.channel_mut(0)[i] = (t * 0.031).sin() * 0.5;
+            hw_in.channel_mut(1)[i] = if (n + i) % 1500 < 700 { 0.3 } else { -0.2 };
+        }
+        n += BLOCK;
+        rt.process_block();
+        recorded.extend_from_slice(rt.output().channel(0));
+        recorded.extend_from_slice(rt.output().channel(1));
+    }
+    recorded
+}
+
+#[test]
+fn chains_on_several_threads_sound_exactly_like_chains_on_one() {
+    let mut serial = engine();
+    tangled_session(&mut serial);
+    let mut rt = serial.start(config(2, 2)).unwrap();
+    let expected = record(&mut rt, 400);
+    assert!(expected.iter().any(|s| s.abs() > 0.1));
+
+    for helpers in [1, 3, 7] {
+        let mut parallel = engine();
+        tangled_session(&mut parallel);
+        let mut rt = parallel.start(config(2, 2)).unwrap();
+        rt.start_helpers(helpers, None);
+        assert_eq!(rt.helpers(), helpers);
+        assert_eq!(parallel.stats().threads, helpers + 1);
+        // Bit for bit: every chain does the same sums in the same order,
+        // whichever thread does them.
+        assert_eq!(record(&mut rt, 400), expected, "with {helpers} helpers");
+    }
+}
+
+#[test]
+fn chains_that_do_not_feed_each_other_are_processed_at_the_same_time() {
+    let (mut engine, probe) = engine_with_probe();
+    for name in ["A", "B", "C", "D"] {
+        let chain = engine.add_chain(name, 1);
+        engine.set_chain_input(chain, Some(0)).unwrap();
+        engine.set_chain_output(chain, Some(0)).unwrap();
+        engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    }
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    rt.start_helpers(3, None);
+    probe.work_micros.store(300, Ordering::SeqCst);
+    probe.trace.store(true, Ordering::SeqCst);
+    let out = run(&mut rt, 0.25, 40);
+    assert_level(&out[0], 1.0);
+
+    let traces = probe.traces.lock().unwrap().clone();
+    assert_eq!(traces.len(), 4 * 40);
+    let threads: std::collections::HashSet<_> = traces.iter().map(|t| t.0).collect();
+    assert!(threads.len() > 1, "only one thread processed chains");
+    let overlapping = traces
+        .iter()
+        .any(|a| traces.iter().any(|b| a.0 != b.0 && a.1 < b.2 && b.1 < a.2));
+    assert!(overlapping, "no two chains were ever processed at once");
+}
+
+#[test]
+fn a_chain_waits_for_the_chains_it_reads() {
+    let (mut engine, probe) = engine_with_probe();
+    // Slow sources: if the bus did not wait for them it would read a
+    // buffer that is still being written, or last block's.
+    let bus = engine.add_chain("Bus", 1);
+    engine.set_chain_output(bus, Some(0)).unwrap();
+    for name in ["A", "B", "C"] {
+        let chain = engine.add_chain(name, 1);
+        engine.set_chain_input(chain, Some(0)).unwrap();
+        engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+        // Applied after the plugin: a bus reading early would miss it.
+        engine.set_chain_output_gain_db(chain, -6.0).unwrap();
+        engine
+            .add_route(Route::new(
+                Source::Chain { chain, channel: 0 },
+                Dest::Chain {
+                    chain: bus,
+                    channel: 0,
+                },
+            ))
+            .unwrap();
+    }
+    probe.work_micros.store(300, Ordering::SeqCst);
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    rt.start_helpers(3, None);
+    for n in 0..200 {
+        // A different level every block shows a stale read at once.
+        let level = (n % 7) as f32 * 0.1;
+        let hw_in = rt.begin_block(BLOCK);
+        hw_in.channel_mut(0).fill(level);
+        rt.process_block();
+        assert_level(rt.output().channel(0), level * db_to_gain(-6.0) * 3.0);
+    }
+}
+
+#[test]
+fn helpers_follow_edits_and_stop_cleanly() {
+    let mut engine = engine();
+    let mut chains: Vec<ChainId> = (0..4)
+        .map(|i| stereo_chain(&mut engine, &format!("Chain {i}")))
+        .collect();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    rt.start_helpers(3, None);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_audio = stop.clone();
+    let audio = std::thread::spawn(move || {
+        let mut blocks = 0_usize;
+        while !stop_audio.load(Ordering::Relaxed) {
+            let hw_in = rt.begin_block(BLOCK);
+            hw_in.channel_mut(0).fill(0.5);
+            hw_in.channel_mut(1).fill(0.5);
+            rt.process_block();
+            assert!(rt.output().channel(0).iter().all(|s| s.is_finite()));
+            blocks += 1;
+        }
+        // The helpers stop with the processor.
+        drop(rt);
+        blocks
+    });
+
+    let trim = builtin::descriptor("gain").unwrap();
+    for round in 0..150 {
+        let chain = stereo_chain(&mut engine, &format!("Extra {round}"));
+        engine.add_plugin(chain, None, &trim).unwrap();
+        if round % 3 == 0 {
+            engine
+                .add_route(Route::new(
+                    Source::Chain {
+                        chain: chains[0],
+                        channel: 0,
+                    },
+                    Dest::Chain { chain, channel: 1 },
+                ))
+                .unwrap();
+        }
+        chains.push(chain);
+        if chains.len() > 8 {
+            let gone = chains.remove(1);
+            engine.remove_chain(gone).unwrap();
+        }
+        engine.idle();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+    engine.idle();
+    stop.store(true, Ordering::Relaxed);
+    assert!(audio.join().unwrap() > 0);
+    engine.stop().unwrap();
+}
+
+/// Helpers say they are on efficiency cores, the device's thread that it
+/// is on a performance core.
+fn helpers_are_on_efficiency_cores() -> Option<olh_core::CoreKind> {
+    let current = std::thread::current();
+    if current
+        .name()
+        .is_some_and(|name| name.starts_with("olh-audio-helper"))
+    {
+        Some(olh_core::CoreKind::Efficiency)
+    } else {
+        Some(olh_core::CoreKind::Performance)
+    }
+}
+
+#[test]
+fn the_kind_of_core_each_block_ran_on_is_recorded() {
+    let (mut engine, probe) = engine_with_probe();
+    for name in ["A", "B", "C", "D"] {
+        let chain = engine.add_chain(name, 1);
+        engine.set_chain_input(chain, Some(0)).unwrap();
+        engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    }
+    probe.work_micros.store(50, Ordering::SeqCst);
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    rt.set_core_probe(Some(helpers_are_on_efficiency_cores));
+
+    // On one thread: all on a performance core. 75 blocks fill a bucket.
+    run(&mut rt, 0.1, 75);
+    engine.idle();
+    let last = *engine.load_history().points().last().unwrap();
+    assert_eq!(last.efficiency, Some(0.0));
+
+    // With helpers, the blocks they took part in count as efficiency.
+    rt.start_helpers(3, None);
+    run(&mut rt, 0.1, 75);
+    engine.idle();
+    let last = *engine.load_history().points().last().unwrap();
+    assert!(last.efficiency.unwrap() > 0.0, "{last:?}");
+
+    // Without a probe, nothing is known.
+    rt.set_core_probe(None);
+    run(&mut rt, 0.1, 75);
+    engine.idle();
+    let last = *engine.load_history().points().last().unwrap();
+    assert_eq!(last.efficiency, None);
+}
+
+#[test]
+fn a_single_chain_or_a_line_of_chains_never_wakes_a_helper() {
+    let (mut engine, probe) = engine_with_probe();
+    // A line: each chain reads the one before.
+    let mut previous: Option<ChainId> = None;
+    for name in ["A", "B", "C"] {
+        let chain = engine.add_chain(name, 1);
+        engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+        match previous {
+            None => engine.set_chain_input(chain, Some(0)).unwrap(),
+            Some(from) => {
+                engine
+                    .add_route(Route::new(
+                        Source::Chain {
+                            chain: from,
+                            channel: 0,
+                        },
+                        Dest::Chain { chain, channel: 0 },
+                    ))
+                    .unwrap();
+            }
+        }
+        previous = Some(chain);
+    }
+    engine.set_chain_output(previous.unwrap(), Some(0)).unwrap();
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    rt.start_helpers(3, None);
+    probe.trace.store(true, Ordering::SeqCst);
+    let out = run(&mut rt, 0.25, 10);
+    assert_level(&out[0], 0.25);
+    let threads: std::collections::HashSet<_> =
+        probe.traces.lock().unwrap().iter().map(|t| t.0).collect();
+    assert_eq!(threads.len(), 1, "a helper was woken for nothing");
 }

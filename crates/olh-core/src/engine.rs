@@ -6,7 +6,7 @@
 //! method here ever blocks audio, and nothing here is ever blocked by audio.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use crate::graph::{
 };
 use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
+use crate::parallel::Schedule;
 use crate::plugin::{
     ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent,
     PluginInstance, PluginLoader,
@@ -504,6 +505,9 @@ pub struct EngineStats {
     pub processing_time: f32,
     /// Slowest buffer since the last call, in seconds.
     pub processing_peak: f32,
+    /// Threads processing audio: the device's own and its helpers (see
+    /// [`RtProcessor::start_helpers`]).
+    pub threads: usize,
     /// How long one buffer of audio lasts, in seconds: what the processing
     /// time has to stay under. Zero until audio has run.
     pub buffer_time: f32,
@@ -718,6 +722,7 @@ impl Engine {
             processing_time: self.shared.block_time.get(),
             processing_peak: self.shared.block_time_peak.swap(0.0),
             buffer_time: self.shared.block_budget.get(),
+            threads: self.shared.threads.load(Ordering::Relaxed),
             frames_processed: self.shared.sample_pos.load(Ordering::Relaxed),
         }
     }
@@ -2100,13 +2105,15 @@ impl Engine {
                 SourceKey::Chain(_) => None,
             })
             .collect();
+        let schedule = Schedule::new(&chains);
         let graph = Graph {
             chains,
             outputs,
             histories,
             input_histories,
             fade_len: (COMPENSATION_FADE_SECONDS * config.sample_rate).round() as usize,
-            fade_done: std::cell::Cell::new(0),
+            fade_done: AtomicUsize::new(0),
+            schedule,
         };
         graph.validate(config.inputs, config.outputs, config.max_block);
         graph

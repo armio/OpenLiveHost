@@ -13,8 +13,12 @@
 //! that successive graphs share. Two rules make that sound:
 //!
 //! 1. The mutable part of a cell (`rt`) is only ever touched by the thread
-//!    that is currently processing a graph containing it, and only one graph
-//!    is processed at a time.
+//!    that is processing it in the current block, and only one graph is
+//!    processed at a time. A chain's cells (its own, its plugins' and the
+//!    history of its output) belong to the thread that claimed the chain;
+//!    chains that do not feed each other can be processed by different
+//!    threads at once (see [`crate::parallel`]), and a chain is only read
+//!    by the chains after it once it is done.
 //! 2. The control thread only touches `rt` once it holds the *last*
 //!    reference to the cell (`Arc::get_mut`), which proves no graph on the
 //!    audio thread can still reach it.
@@ -23,11 +27,12 @@
 //! other.
 //!
 //! The recent past of a source, kept for latency compensation
-//! ([`History`]), is a cell of the same kind: written and read only by the
-//! thread processing a graph that contains it.
+//! ([`History`]), is a cell of the same kind: written by the thread that
+//! processes its source (the device's thread, for a hardware input), and
+//! read by the chains that read that source, once it is done.
 
-use std::cell::{Cell, UnsafeCell};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,7 +40,8 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::buffer::{add_scaled, apply_gain_ramp, AudioBuffer};
 use crate::delay::DelayLine;
-use crate::load::{LoadMeter, LoadSample};
+use crate::load::{CoreKind, CoreProbe, LoadMeter, LoadSample};
+use crate::parallel::{CoresSeen, HelperSetup, Helpers, Job, Schedule};
 use crate::plugin::{Event, EventQueue, PluginProcessor, ProcessContext, Transport};
 use crate::session::SlotId;
 use crate::util::{AtomicF32, AtomicF64, NoDenormals};
@@ -167,16 +173,15 @@ impl SlotShared {
     }
 
     /// # Safety
-    /// Must only be called by the thread processing `block.graph`, which
-    /// must own this slot (see module documentation), and `key_sources` must
-    /// be the slot's own, as checked by [`Graph::validate`].
+    /// Must only be called by the thread processing this slot's chain in
+    /// `block.graph` (see module documentation), and `key_sources` must be
+    /// the slot's own, as checked by [`Graph::validate`].
     unsafe fn process(
         &self,
         audio: &mut AudioBuffer,
         key_sources: &[Vec<MixSource>],
         chain_bypass: bool,
         block: &Block<'_>,
-        messages: &mut Producer<RtMessage>,
     ) {
         let Block {
             graph,
@@ -295,7 +300,14 @@ impl SlotShared {
             rt.bypass_mix = end;
         }
         self.meter_output(audio);
+    }
 
+    /// Pass on what the plugin reported in this block.
+    ///
+    /// # Safety
+    /// Only by the device's thread, once every chain of the block is done.
+    unsafe fn send_events(&self, messages: &mut Producer<RtMessage>) {
+        let rt = &mut *self.rt.get();
         for event in rt.events_out.iter() {
             // If the control thread is not keeping up these are dropped; they
             // are notifications, not state.
@@ -304,6 +316,7 @@ impl SlotShared {
                 event: *event,
             });
         }
+        rt.events_out.clear();
     }
 }
 
@@ -463,9 +476,12 @@ pub(crate) struct Graph {
     /// Hardware input channels that keep a history, and which.
     pub input_histories: Vec<(usize, usize)>,
     /// How long a change of compensation crossfades, and how far into it
-    /// this graph is. Only the audio thread touches `fade_done`.
+    /// this graph is. Only the device's thread moves `fade_done` on, between
+    /// blocks.
     pub fade_len: usize,
-    pub fade_done: Cell<usize>,
+    pub fade_done: AtomicUsize,
+    /// The order its chains may be processed in, by several threads.
+    pub schedule: Schedule,
 }
 
 impl Graph {
@@ -525,6 +541,16 @@ impl Graph {
             writers[index] += 1;
         }
         assert!(writers.iter().all(|w| *w <= 1));
+        // Each chain and each plugin is in the graph once, so that the
+        // thread processing a chain is the only one touching them.
+        let mut cells = std::collections::HashSet::new();
+        for chain in &self.chains {
+            assert!(cells.insert(Arc::as_ptr(&chain.shared) as usize));
+            for slot in &chain.slots {
+                assert!(cells.insert(Arc::as_ptr(&slot.shared) as usize));
+            }
+        }
+        assert_eq!(self.schedule.len(), self.chains.len());
         for (index, chain) in self.chains.iter().enumerate() {
             assert_eq!(chain.inputs.len(), chain.shared.channels);
             // SAFETY: the graph has not been handed to the audio thread yet
@@ -546,90 +572,57 @@ impl Graph {
             .for_each(|s| check(s, self.chains.len()));
     }
 
+    /// Process one block, with the help of `helpers` if there are any and
+    /// some chains can be processed at the same time. Returns the kind of
+    /// core the work ran on, if `probe` can tell.
+    ///
     /// # Safety
-    /// The caller must be the only thread processing this graph, and no other
-    /// graph sharing cells with it may be processed concurrently.
+    /// Only the device's thread may call this, and no other graph sharing
+    /// cells with this one may be processed concurrently.
     unsafe fn process(
         &self,
         hw_in: &AudioBuffer,
         hw_out: &mut AudioBuffer,
         transport: &Transport,
         messages: &mut Producer<RtMessage>,
-    ) {
+        helpers: Option<&Helpers>,
+        probe: Option<CoreProbe>,
+    ) -> Option<CoreKind> {
         let frames = hw_out.frames();
 
         for (ch, index) in &self.input_histories {
             (*self.histories[*index].rt.get()).push_channel(hw_in.channel(*ch));
         }
 
-        for chain in &self.chains {
-            let shared = &*chain.shared;
-            let rt = &mut *shared.rt.get();
-            rt.buffer.set_frames(frames);
-
-            // The input gain comes before the meter: the meter shows what
-            // the first plugin is given.
-            let input_from = rt.input_gain;
-            let input_to = shared.input_gain.get();
-            rt.input_gain = input_to;
-            for (ch, sources) in chain.inputs.iter().enumerate() {
-                let dst = rt.buffer.channel_mut(ch);
-                dst.fill(0.0);
-                for source in sources {
-                    self.mix(dst, source, hw_in);
-                }
-                apply_gain_ramp(dst, input_from, input_to);
-                shared.input_peaks[ch].raise(crate::buffer::peak(dst));
-            }
-
-            // A chain bypass bypasses each plugin the way its own bypass
-            // would, crossfade included, and leaves its own setting alone.
-            let chain_bypass = shared.bypass.load(Ordering::Relaxed);
-            let block = Block {
-                graph: self,
-                hw_in,
-                transport,
-            };
-            for slot in &chain.slots {
-                slot.shared.process(
-                    &mut rt.buffer,
-                    &slot.sidechain,
-                    chain_bypass,
-                    &block,
-                    messages,
+        // More threads than chains that can be processed at once would only
+        // wait.
+        let wake = helpers.map_or(0, |h| {
+            h.count().min(self.schedule.width().saturating_sub(1))
+        });
+        let mut seen = CoresSeen::default();
+        match helpers {
+            Some(helpers) if wake > 0 => {
+                self.schedule.reset();
+                helpers.open(
+                    Job {
+                        graph: self,
+                        hw_in,
+                        transport,
+                        probe,
+                    },
+                    wake,
                 );
-            }
-
-            let target = if shared.mute.load(Ordering::Relaxed) {
-                0.0
-            } else {
-                shared.output_gain.get()
-            };
-            let from = rt.output_gain;
-            rt.output_gain = target;
-
-            let mut fault = false;
-            for (ch, samples) in rt.buffer.iter_mut().enumerate() {
-                apply_gain_ramp(samples, from, target);
-                let mut peak = 0.0_f32;
-                for s in samples.iter() {
-                    let a = s.abs();
-                    if a > peak {
-                        peak = a;
-                    }
-                    fault |= !a.is_finite();
+                seen = self.help(hw_in, transport, probe);
+                while !self.schedule.all_done() {
+                    std::hint::spin_loop();
                 }
-                if !fault {
-                    shared.output_peaks[ch].raise(peak);
+                seen = seen.merge(helpers.close());
+            }
+            _ => {
+                for chain in &self.chains {
+                    self.process_chain(chain, hw_in, transport);
                 }
-            }
-            if fault {
-                // A plugin produced NaN or infinity. Never pass that on.
-                rt.buffer.clear();
-                shared.faults.fetch_add(1, Ordering::Relaxed);
-            }
-            if let Some(index) = chain.history {
-                (*self.histories[index].rt.get()).push(&rt.buffer);
+                seen.note(probe);
             }
         }
 
@@ -641,10 +634,103 @@ impl Graph {
             }
         }
 
+        for chain in &self.chains {
+            for slot in &chain.slots {
+                slot.shared.send_events(messages);
+            }
+        }
+
         // Every crossfade of compensation in this graph moves on together.
-        let done = self.fade_done.get();
+        let done = self.fade_done.load(Ordering::Relaxed);
         if done < self.fade_len {
-            self.fade_done.set(done + frames);
+            self.fade_done.store(done + frames, Ordering::Relaxed);
+        }
+        seen.kind()
+    }
+
+    /// Claim and process chains of the open block until all are claimed.
+    ///
+    /// # Safety
+    /// The block must be open: the schedule reset, hardware input histories
+    /// written, and the caller the device's thread or a helper inside it.
+    pub(crate) unsafe fn help(
+        &self,
+        hw_in: &AudioBuffer,
+        transport: &Transport,
+        probe: Option<CoreProbe>,
+    ) -> CoresSeen {
+        self.schedule.work(probe, |index| {
+            self.process_chain(&self.chains[index], hw_in, transport)
+        })
+    }
+
+    /// # Safety
+    /// The caller must be the only thread processing `chain` in this block,
+    /// and every chain it reads from must be done.
+    unsafe fn process_chain(&self, chain: &GraphChain, hw_in: &AudioBuffer, transport: &Transport) {
+        let frames = hw_in.frames();
+        let shared = &*chain.shared;
+        let rt = &mut *shared.rt.get();
+        rt.buffer.set_frames(frames);
+
+        // The input gain comes before the meter: the meter shows what the
+        // first plugin is given.
+        let input_from = rt.input_gain;
+        let input_to = shared.input_gain.get();
+        rt.input_gain = input_to;
+        for (ch, sources) in chain.inputs.iter().enumerate() {
+            let dst = rt.buffer.channel_mut(ch);
+            dst.fill(0.0);
+            for source in sources {
+                self.mix(dst, source, hw_in);
+            }
+            apply_gain_ramp(dst, input_from, input_to);
+            shared.input_peaks[ch].raise(crate::buffer::peak(dst));
+        }
+
+        // A chain bypass bypasses each plugin the way its own bypass would,
+        // crossfade included, and leaves its own setting alone.
+        let chain_bypass = shared.bypass.load(Ordering::Relaxed);
+        let block = Block {
+            graph: self,
+            hw_in,
+            transport,
+        };
+        for slot in &chain.slots {
+            slot.shared
+                .process(&mut rt.buffer, &slot.sidechain, chain_bypass, &block);
+        }
+
+        let target = if shared.mute.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            shared.output_gain.get()
+        };
+        let from = rt.output_gain;
+        rt.output_gain = target;
+
+        let mut fault = false;
+        for (ch, samples) in rt.buffer.iter_mut().enumerate() {
+            apply_gain_ramp(samples, from, target);
+            let mut peak = 0.0_f32;
+            for s in samples.iter() {
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
+                }
+                fault |= !a.is_finite();
+            }
+            if !fault {
+                shared.output_peaks[ch].raise(peak);
+            }
+        }
+        if fault {
+            // A plugin produced NaN or infinity. Never pass that on.
+            rt.buffer.clear();
+            shared.faults.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(index) = chain.history {
+            (*self.histories[index].rt.get()).push(&rt.buffer);
         }
     }
 
@@ -663,7 +749,7 @@ impl Graph {
                 MixSourceKind::Hardware(_) => 0,
                 MixSourceKind::Chain { channel, .. } => channel,
             };
-            let done = self.fade_done.get();
+            let done = self.fade_done.load(Ordering::Relaxed);
             if source.from_delay != source.delay && done < self.fade_len {
                 history.add_crossfaded(
                     channel,
@@ -725,6 +811,8 @@ pub struct EngineShared {
     pub(crate) sample_pos: AtomicU64,
     /// True while an [`RtProcessor`] created by the engine is alive.
     pub(crate) rt_alive: AtomicBool,
+    /// Threads processing audio: the device's own and its helpers.
+    pub(crate) threads: AtomicUsize,
 }
 
 impl Default for EngineShared {
@@ -738,6 +826,7 @@ impl Default for EngineShared {
             block_budget: AtomicF32::new(0.0),
             sample_pos: AtomicU64::new(0),
             rt_alive: AtomicBool::new(false),
+            threads: AtomicUsize::new(1),
         }
     }
 }
@@ -757,6 +846,11 @@ pub struct AudioConfig {
 /// [`Engine::start`](crate::engine::Engine::start), move it into the audio
 /// callback and call one of the `process_*` methods for every block.
 pub struct RtProcessor {
+    /// Threads that process chains alongside this one. Declared first so
+    /// they stop before anything they might have touched is dropped.
+    helpers: Option<Helpers>,
+    /// Says which kind of core a thread is on, where the platform can.
+    core_probe: Option<CoreProbe>,
     graph: Box<Graph>,
     /// A replaced graph that could not be sent back yet.
     retiring: Option<Box<Graph>>,
@@ -793,7 +887,10 @@ impl RtProcessor {
         config: AudioConfig,
     ) -> Self {
         shared.rt_alive.store(true, Ordering::Release);
+        shared.threads.store(1, Ordering::Relaxed);
         Self {
+            helpers: None,
+            core_probe: None,
             graph,
             retiring: None,
             commands,
@@ -813,6 +910,32 @@ impl RtProcessor {
 
     pub fn config(&self) -> &AudioConfig {
         &self.config
+    }
+
+    /// Process chains that do not feed each other at the same time, on
+    /// `count` helper threads besides the one calling `process_*` (at most
+    /// [`MAX_HELPERS`](crate::parallel::MAX_HELPERS); 0 processes every
+    /// chain on the calling thread). `setup` prepares each helper before it
+    /// starts. Call it before the processor is moved to the audio thread.
+    pub fn start_helpers(&mut self, count: usize, setup: Option<HelperSetup>) {
+        self.helpers = None;
+        if count > 0 {
+            self.helpers = Some(Helpers::start(count, setup));
+        }
+        self.shared
+            .threads
+            .store(1 + self.helpers(), Ordering::Relaxed);
+    }
+
+    /// Helper threads running.
+    pub fn helpers(&self) -> usize {
+        self.helpers.as_ref().map_or(0, Helpers::count)
+    }
+
+    /// Record which kind of core every block ran on, as `probe` tells. It
+    /// is called on the audio threads, so it must not block or allocate.
+    pub fn set_core_probe(&mut self, probe: Option<CoreProbe>) {
+        self.core_probe = probe;
     }
 
     /// Begin a block of `frames` (≤ `max_block`) and return the hardware
@@ -836,14 +959,16 @@ impl RtProcessor {
         self.transport.tempo_bpm = self.shared.tempo_bpm.get();
         // SAFETY: this processor is the unique owner of `graph`, and
         // `&mut self` guarantees a single processing thread.
-        unsafe {
+        let core = unsafe {
             self.graph.process(
                 &self.hw_in,
                 &mut self.hw_out,
                 &self.transport,
                 &mut self.messages,
-            );
-        }
+                self.helpers.as_ref(),
+                self.core_probe,
+            )
+        };
         self.transport.sample_pos += frames as u64;
         self.shared
             .sample_pos
@@ -867,7 +992,7 @@ impl RtProcessor {
                 .set(smoothed + (busy as f32 - smoothed) * weight);
             shared.block_time_peak.raise(busy as f32);
             shared.block_budget.set(budget as f32);
-            self.load.record(busy, budget, started + elapsed);
+            self.load.record(busy, budget, started + elapsed, core);
         }
     }
 
