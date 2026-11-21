@@ -221,8 +221,23 @@ pub fn gain_module(ui: &mut Ui, module: GainModule<'_>) -> GainResponse {
         }
     }
 
-    // The keyboard, while the figure has it.
+    // The keyboard, while the figure has it: pressing the figure gives it
+    // the keyboard, and so does Tab. The arrow keys belong to the gain then,
+    // not to moving the focus on to the next control.
+    if value.clicked() {
+        value.request_focus();
+    }
     if value.has_focus() {
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                value.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
         let (up, down, home, fine) = ui.input(|i| {
             (
                 i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowRight),
