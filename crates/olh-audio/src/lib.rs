@@ -2,10 +2,12 @@
 //!
 //! Audio device and MIDI I/O for OpenLiveHost.
 //!
-//! * macOS: a native CoreAudio backend that runs input and output of one
-//!   device in a **single** HAL IOProc. Duplex in one callback means no
-//!   intermediate buffering between capture and playback — the lowest
-//!   round-trip latency the hardware offers.
+//! * macOS: a native CoreAudio backend that runs input and output in a
+//!   **single** HAL IOProc. Duplex in one callback means no intermediate
+//!   buffering between capture and playback — the lowest round-trip latency
+//!   the hardware offers. Input and output can be different devices: they
+//!   are then combined in a private aggregate device, clocked by the output,
+//!   and still run in one callback.
 //! * everywhere: a null driver that runs the engine against a clock, so
 //!   sessions can be built and plugins edited without an interface.
 //!
@@ -30,6 +32,7 @@ use olh_core::{AudioConfig, RtProcessor};
 
 #[cfg(target_os = "macos")]
 mod coreaudio;
+pub mod cores;
 pub mod midi;
 mod null;
 
@@ -64,33 +67,121 @@ pub struct DeviceInfo {
     pub buffer_size: u32,
     pub is_default_input: bool,
     pub is_default_output: bool,
+    /// What the driver reports for each direction at the current buffer
+    /// size; see [`Latency::with_buffer`] for another.
+    pub input_latency: Latency,
+    pub output_latency: Latency,
+}
+
+/// How late one direction of an audio interface is, in frames, as its
+/// driver reports it. The parts add up: a signal is `total()` frames late
+/// between the converter and the engine, or the engine and the converter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Latency {
+    /// The converters and anything else the driver puts in the stream.
+    pub converter: u32,
+    /// The device itself: its transport, its own buffering.
+    pub device: u32,
+    /// The margin the driver keeps between its position and the engine's.
+    pub safety_offset: u32,
+    /// The buffer the engine fills or empties in one go.
+    pub buffer: u32,
+}
+
+impl Latency {
+    pub fn total(&self) -> u32 {
+        self.converter + self.device + self.safety_offset + self.buffer
+    }
+
+    pub fn ms(&self, sample_rate: f64) -> f64 {
+        if sample_rate > 0.0 {
+            f64::from(self.total()) / sample_rate * 1000.0
+        } else {
+            0.0
+        }
+    }
+
+    /// The same interface at another buffer size: only the buffer changes.
+    pub fn with_buffer(self, buffer: u32) -> Self {
+        Self { buffer, ..self }
+    }
 }
 
 /// What to open and how.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamRequest {
-    /// Device id from [`devices`]; `None` picks the system default output
-    /// device (or the null driver if there is none).
-    pub device: Option<String>,
+    /// The device the inputs come from: an id from [`devices`],
+    /// [`NULL_DEVICE_ID`] for no inputs, or `None` for the system's default
+    /// input.
+    pub input: Option<String>,
+    /// The device the outputs go to, the same way: [`NULL_DEVICE_ID`] for no
+    /// outputs, `None` for the system's default output. With neither a
+    /// device, the null driver runs the session against a clock.
+    pub output: Option<String>,
     /// `None` keeps the device's current rate.
     pub sample_rate: Option<f64>,
     /// `None` keeps the device's current buffer size.
     pub buffer_size: Option<u32>,
+    /// Threads to process audio on, the device's own included: chains that
+    /// do not feed each other run on separate cores. `None` for automatic
+    /// (see [`cores::automatic_threads`]).
+    pub threads: Option<usize>,
+}
+
+impl StreamRequest {
+    /// One device for both directions.
+    pub fn device(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            input: Some(id.clone()),
+            output: Some(id),
+            ..Self::default()
+        }
+    }
+
+    /// Neither direction has a device: the null driver.
+    pub fn is_null(&self) -> bool {
+        self.input.as_deref() == Some(NULL_DEVICE_ID)
+            && self.output.as_deref() == Some(NULL_DEVICE_ID)
+    }
+
+    /// Whether a particular device was asked for, rather than the system's
+    /// defaults.
+    pub fn names_a_device(&self) -> bool {
+        [&self.input, &self.output]
+            .into_iter()
+            .any(|d| d.as_deref().is_some_and(|id| id != NULL_DEVICE_ID))
+    }
+}
+
+/// One of the devices a stream uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceRef {
+    pub id: String,
+    pub name: String,
 }
 
 /// The configuration a stream actually runs with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamInfo {
+    /// What runs: one device's id, or both ids for two devices.
     pub device_id: String,
+    /// What runs, in words: a device's name, or `Input → Output`.
     pub device_name: String,
+    /// The device each direction uses, if any.
+    pub input_device: Option<DeviceRef>,
+    pub output_device: Option<DeviceRef>,
     pub sample_rate: f64,
     /// Frames per device callback.
     pub buffer_size: u32,
     pub inputs: usize,
     pub outputs: usize,
-    /// Reported device latencies in frames, including the buffer itself.
-    pub input_latency: u32,
-    pub output_latency: u32,
+    /// What the driver reports for each direction, the buffer included.
+    /// Zero frames in a direction the stream does not use.
+    pub input_latency: Latency,
+    pub output_latency: Latency,
+    /// Threads processing audio: the device's own and its helpers.
+    pub threads: usize,
 }
 
 impl StreamInfo {
@@ -104,9 +195,16 @@ impl StreamInfo {
         }
     }
 
-    /// Hardware round-trip latency in milliseconds (plugins not included).
+    /// Hardware round-trip latency in milliseconds (plugins not included):
+    /// from a signal reaching the input converter to it leaving the output
+    /// converter, through an engine that adds nothing.
     pub fn round_trip_ms(&self) -> f64 {
-        (self.input_latency + self.output_latency) as f64 / self.sample_rate * 1000.0
+        self.input_latency.ms(self.sample_rate) + self.output_latency.ms(self.sample_rate)
+    }
+
+    /// Hardware round-trip latency in frames.
+    pub fn round_trip(&self) -> u32 {
+        self.input_latency.total() + self.output_latency.total()
     }
 }
 
@@ -173,7 +271,7 @@ fn hardware_devices() -> Vec<DeviceInfo> {
 
 /// Configure a device for the request. Nothing is running yet.
 pub fn prepare(request: &StreamRequest) -> Result<PreparedStream, AudioError> {
-    if request.device.as_deref() == Some(NULL_DEVICE_ID) {
+    if request.is_null() {
         return Ok(prepare_null(request));
     }
     #[cfg(target_os = "macos")]
@@ -184,7 +282,7 @@ pub fn prepare(request: &StreamRequest) -> Result<PreparedStream, AudioError> {
                 kind: PreparedKind::CoreAudio(prepared),
             }),
             // No default device at all (a headless machine): run on the clock.
-            Err(AudioError::DeviceNotFound(_)) if request.device.is_none() => {
+            Err(AudioError::DeviceNotFound(_)) if !request.names_a_device() => {
                 Ok(prepare_null(request))
             }
             Err(err) => Err(err),
@@ -192,7 +290,11 @@ pub fn prepare(request: &StreamRequest) -> Result<PreparedStream, AudioError> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        match &request.device {
+        let named = [&request.input, &request.output]
+            .into_iter()
+            .flatten()
+            .find(|id| id.as_str() != NULL_DEVICE_ID);
+        match named {
             None => Ok(prepare_null(request)),
             Some(id) => Err(AudioError::DeviceNotFound(id.clone())),
         }
@@ -204,5 +306,92 @@ fn prepare_null(request: &StreamRequest) -> PreparedStream {
     PreparedStream {
         info,
         kind: PreparedKind::Null(prepared),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interfaces_latency_is_the_sum_of_its_parts() {
+        let input = Latency {
+            converter: 32,
+            device: 24,
+            safety_offset: 16,
+            buffer: 128,
+        };
+        assert_eq!(input.total(), 200);
+        assert!((input.ms(48_000.0) - 4.1667).abs() < 1e-3);
+        assert_eq!(input.ms(0.0), 0.0);
+        // Another buffer size changes only the buffer.
+        let smaller = input.with_buffer(64);
+        assert_eq!(smaller.total(), 136);
+        assert_eq!(smaller.converter, 32);
+
+        let info = StreamInfo {
+            device_id: "x".into(),
+            device_name: "X".into(),
+            input_device: None,
+            output_device: None,
+            sample_rate: 48_000.0,
+            buffer_size: 128,
+            inputs: 2,
+            outputs: 2,
+            input_latency: input,
+            output_latency: Latency {
+                converter: 40,
+                buffer: 128,
+                ..Latency::default()
+            },
+            threads: 1,
+        };
+        assert_eq!(info.round_trip(), 368);
+        assert!((info.round_trip_ms() - 368.0 / 48.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_request_says_which_device_each_way() {
+        let both = StreamRequest::device("scarlett");
+        assert_eq!(both.input.as_deref(), Some("scarlett"));
+        assert_eq!(both.output.as_deref(), Some("scarlett"));
+        assert!(both.names_a_device());
+        // Neither: the null driver.
+        let none = StreamRequest::device(NULL_DEVICE_ID);
+        assert!(none.is_null() && !none.names_a_device());
+        // The system's defaults name no device, and are not the null driver.
+        let defaults = StreamRequest::default();
+        assert!(!defaults.is_null() && !defaults.names_a_device());
+        // An input and no output.
+        let input_only = StreamRequest {
+            input: Some("mic".into()),
+            output: Some(NULL_DEVICE_ID.into()),
+            ..StreamRequest::default()
+        };
+        assert!(!input_only.is_null() && input_only.names_a_device());
+    }
+
+    #[test]
+    fn the_null_driver_is_what_runs_with_no_device_either_way() {
+        let prepared = prepare(&StreamRequest::device(NULL_DEVICE_ID)).unwrap();
+        assert_eq!(prepared.info().device_id, NULL_DEVICE_ID);
+        // Off macOS there is nothing else to open; a named device is an
+        // error rather than a silent fallback.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let missing = StreamRequest {
+                input: Some(NULL_DEVICE_ID.into()),
+                output: Some("scarlett".into()),
+                ..StreamRequest::default()
+            };
+            assert!(matches!(
+                prepare(&missing),
+                Err(AudioError::DeviceNotFound(id)) if id == "scarlett"
+            ));
+            assert_eq!(
+                prepare(&StreamRequest::default()).unwrap().info().device_id,
+                NULL_DEVICE_ID
+            );
+        }
     }
 }

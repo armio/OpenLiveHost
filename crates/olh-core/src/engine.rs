@@ -6,18 +6,19 @@
 //! method here ever blocks audio, and nothing here is ever blocked by audio.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::graph::{
-    AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphSlot, MixSource, MixSourceKind,
-    RtCommand, RtMessage, RtProcessor, SlotShared,
+    AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphSlot, History, MixSource,
+    MixSourceKind, RtCommand, RtMessage, RtProcessor, SlotLayout, SlotShared,
 };
 use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
+use crate::parallel::Schedule;
 use crate::plugin::{
     ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent,
     PluginInstance, PluginLoader,
@@ -253,16 +254,18 @@ impl Slot {
         });
         match result {
             Ok(processor) => {
+                self.latency = instance.latency_samples();
                 let (shared, tx) = SlotShared::new(
                     self.id,
                     processor,
-                    channels,
-                    sidechain,
-                    config.max_block,
-                    config.sample_rate,
+                    SlotLayout {
+                        channels,
+                        sidechain,
+                        latency: self.latency as usize,
+                    },
+                    config,
                     self.bypass,
                 );
-                self.latency = instance.latency_samples();
                 self.shared = Some(shared);
                 self.param_tx = Some(tx);
                 self.pending.clear();
@@ -353,16 +356,13 @@ impl Chain {
         &self.slots
     }
 
-    /// Sum of the latencies of all active, non-bypassed plugins, in samples.
-    /// Nothing while the chain is bypassed: bypass passes the signal on
-    /// without delaying it.
+    /// Sum of the latencies of the plugins that are running, in samples.
+    /// A bypassed plugin, or a bypassed chain, keeps its latency: bypass
+    /// delays the signal it passes on by as much, so the timing never jumps.
     pub fn latency(&self) -> u32 {
-        if self.bypass {
-            return 0;
-        }
         self.slots
             .iter()
-            .filter(|s| s.is_active() && !s.bypass)
+            .filter(|s| s.is_active())
             .map(|s| s.latency)
             .sum()
     }
@@ -378,6 +378,66 @@ impl Chain {
         ));
     }
 }
+
+/// When signals pass each point of the session, in samples after the
+/// hardware inputs, and what latency compensation delays each route by.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timing {
+    chains: HashMap<ChainId, ChainTiming>,
+    routes: HashMap<(Source, Dest), u32>,
+}
+
+/// When a chain's signal passes its input and its output, in samples after
+/// the hardware inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainTiming {
+    /// When what reaches its first plugin left the hardware inputs: the
+    /// latest of its sources, which compensation lines the others up with.
+    pub input: u32,
+    /// When its output leaves: its input plus its own plugins' latency.
+    pub output: u32,
+}
+
+impl Timing {
+    pub fn chain(&self, id: ChainId) -> ChainTiming {
+        self.chains.get(&id).copied().unwrap_or_default()
+    }
+
+    /// The delay a route is given so it arrives together with the others it
+    /// meets. Zero with compensation off.
+    pub fn route_delay(&self, from: Source, to: Dest) -> u32 {
+        self.routes.get(&(from, to)).copied().unwrap_or(0)
+    }
+
+    /// The longest delay given to any route into a chain.
+    pub fn input_delay(&self, chain: ChainId) -> u32 {
+        self.routes
+            .iter()
+            .filter(|((_, to), _)| matches!(to, Dest::Chain { chain: c, .. } if *c == chain))
+            .map(|(_, delay)| *delay)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// A source whose history is kept for compensated routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SourceKey {
+    Hardware(u32),
+    Chain(ChainId),
+}
+
+impl SourceKey {
+    fn of(source: Source) -> Self {
+        match source {
+            Source::Hardware { channel } => Self::Hardware(channel),
+            Source::Chain { chain, .. } => Self::Chain(chain),
+        }
+    }
+}
+
+/// How long a change of compensation crossfades.
+const COMPENSATION_FADE_SECONDS: f64 = 0.010;
 
 /// Peak levels of a chain since they were last read. Linear, per channel.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -445,6 +505,9 @@ pub struct EngineStats {
     pub processing_time: f32,
     /// Slowest buffer since the last call, in seconds.
     pub processing_peak: f32,
+    /// Threads processing audio: the device's own and its helpers (see
+    /// [`RtProcessor::start_helpers`]).
+    pub threads: usize,
     /// How long one buffer of audio lasts, in seconds: what the processing
     /// time has to stay under. Zero until audio has run.
     pub buffer_time: f32,
@@ -502,6 +565,12 @@ pub struct Engine {
     mappings: Vec<MidiMapping>,
     learn: Option<ControlTarget>,
     recall_mode: RecallMode,
+    latency_compensation: bool,
+    /// The histories the graph on the audio thread reads compensated routes
+    /// from, and the delay each route was last given, so a change can be
+    /// crossfaded and a history carried on.
+    histories: HashMap<SourceKey, Arc<History>>,
+    route_delays: HashMap<(Source, Dest), usize>,
     next_id: u64,
     config: Option<AudioConfig>,
     link: Option<Link>,
@@ -531,6 +600,9 @@ impl Engine {
             mappings: Vec::new(),
             learn: None,
             recall_mode: RecallMode::default(),
+            latency_compensation: true,
+            histories: HashMap::new(),
+            route_delays: HashMap::new(),
             next_id: 1,
             config: None,
             link: None,
@@ -616,6 +688,8 @@ impl Engine {
         // from here on the control thread holds the only references.
         self.link = None;
         self.finish_retired(false);
+        self.histories.clear();
+        self.route_delays.clear();
         for chain in &mut self.chains {
             chain.shared = None;
             for slot in &mut chain.slots {
@@ -648,6 +722,7 @@ impl Engine {
             processing_time: self.shared.block_time.get(),
             processing_peak: self.shared.block_time_peak.swap(0.0),
             buffer_time: self.shared.block_budget.get(),
+            threads: self.shared.threads.load(Ordering::Relaxed),
             frames_processed: self.shared.sample_pos.load(Ordering::Relaxed),
         }
     }
@@ -804,6 +879,93 @@ impl Engine {
 
     pub fn recall_mode(&self) -> RecallMode {
         self.recall_mode
+    }
+
+    /// Whether signals that meet are lined up: see [`Engine::timing`].
+    pub fn latency_compensation(&self) -> bool {
+        self.latency_compensation
+    }
+
+    pub fn set_latency_compensation(&mut self, on: bool) {
+        if self.latency_compensation != on {
+            self.latency_compensation = on;
+            self.modified = true;
+            self.commit();
+        }
+    }
+
+    /// When signals pass each point of the session, and what latency
+    /// compensation delays each route by.
+    ///
+    /// Wherever signals meet (a chain's input, a hardware output, a plugin's
+    /// sidechain), the ones that went through less plugin latency are
+    /// delayed to arrive with the latest, so parallel chains sum without
+    /// comb filtering. Nothing is made later than it has to be: the slowest
+    /// path into each point gets no delay, and a sidechain key is only ever
+    /// delayed, never made to hold up its chain.
+    pub fn timing(&self) -> Timing {
+        let mut timing = Timing::default();
+        let output_of = |source: Source, timing: &Timing| -> Option<u32> {
+            match source {
+                Source::Hardware { .. } => Some(0),
+                Source::Chain { chain, .. } => timing.chains.get(&chain).map(|t| t.output),
+            }
+        };
+        let mut delays: Vec<((Source, Dest), u32)> = Vec::new();
+        for ci in self.processing_order() {
+            let chain = &self.chains[ci];
+            let into: Vec<(Route, u32)> = self
+                .routes
+                .iter()
+                .filter(|r| matches!(r.to, Dest::Chain { chain: c, .. } if c == chain.id))
+                .filter_map(|r| Some((*r, output_of(r.from, &timing)?)))
+                .collect();
+            let input = into.iter().map(|(_, at)| *at).max().unwrap_or(0);
+            for (route, at) in &into {
+                delays.push(((route.from, route.to), input - at));
+            }
+            // A key lines up with the signal at the plugin it keys.
+            let mut at_slot = input;
+            for slot in &chain.slots {
+                for route in self
+                    .routes
+                    .iter()
+                    .filter(|r| matches!(r.to, Dest::Sidechain { slot: s, .. } if s == slot.id))
+                {
+                    if let Some(at) = output_of(route.from, &timing) {
+                        delays.push(((route.from, route.to), at_slot.saturating_sub(at)));
+                    }
+                }
+                if slot.is_active() {
+                    at_slot += slot.latency;
+                }
+            }
+            timing.chains.insert(
+                chain.id,
+                ChainTiming {
+                    input,
+                    output: input + chain.latency(),
+                },
+            );
+        }
+        let mut outputs: HashMap<u32, Vec<(Route, u32)>> = HashMap::new();
+        for route in &self.routes {
+            if let Dest::Hardware { channel } = route.to {
+                if let Some(at) = output_of(route.from, &timing) {
+                    outputs.entry(channel).or_default().push((*route, at));
+                }
+            }
+        }
+        for into in outputs.values() {
+            let latest = into.iter().map(|(_, at)| *at).max().unwrap_or(0);
+            for (route, at) in into {
+                delays.push(((route.from, route.to), latest - at));
+            }
+        }
+        if self.latency_compensation {
+            timing.routes = delays.into_iter().collect();
+        }
+        timing
     }
 
     pub fn set_recall_mode(&mut self, mode: RecallMode) {
@@ -1780,10 +1942,81 @@ impl Engine {
         order
     }
 
-    fn build_graph(&self) -> Graph {
+    fn build_graph(&mut self) -> Graph {
         let config = self.config.expect("build_graph requires a configuration");
         let mut position: HashMap<ChainId, usize> = HashMap::new();
         let mut chains: Vec<GraphChain> = Vec::with_capacity(self.chains.len());
+
+        // Latency compensation: every route's delay now and the one it had
+        // in the previous graph, which it crossfades from. A source read
+        // late by any route keeps a history; one kept already is carried
+        // on, so its routes read on without a gap.
+        let timing = self.timing();
+        let delays: HashMap<(Source, Dest), (usize, usize)> = self
+            .routes
+            .iter()
+            .map(|r| {
+                let key = (r.from, r.to);
+                let delay = timing.route_delay(r.from, r.to) as usize;
+                let from = self.route_delays.get(&key).copied().unwrap_or(delay);
+                (key, (delay, from))
+            })
+            .collect();
+        let mut needed: HashMap<SourceKey, usize> = HashMap::new();
+        for route in &self.routes {
+            let (delay, from) = delays[&(route.from, route.to)];
+            if delay.max(from) > 0 {
+                let longest = needed.entry(SourceKey::of(route.from)).or_default();
+                *longest = (*longest).max(delay.max(from));
+            }
+        }
+        let mut histories: Vec<Arc<History>> = Vec::new();
+        let mut history_index: HashMap<SourceKey, usize> = HashMap::new();
+        let mut kept: HashMap<SourceKey, Arc<History>> = HashMap::new();
+        for (key, longest) in needed {
+            let channels = match key {
+                SourceKey::Hardware(channel) => {
+                    if channel as usize >= config.inputs {
+                        continue;
+                    }
+                    1
+                }
+                SourceKey::Chain(id) => match self.chain(id) {
+                    Some(chain) => chain.channels,
+                    None => continue,
+                },
+            };
+            let history = match self.histories.get(&key) {
+                Some(h) if h.channels() == channels && h.max_delay() >= longest => h.clone(),
+                // A new or wider one starts from silence.
+                _ => History::new(
+                    channels,
+                    longest.max(crate::delay::MIN_CAPACITY),
+                    config.max_block,
+                ),
+            };
+            history_index.insert(key, histories.len());
+            histories.push(history.clone());
+            kept.insert(key, history);
+        }
+        // Histories no longer read are dropped, so a later one starts from
+        // silence rather than from what it held back then.
+        self.histories = kept;
+        self.route_delays = delays.iter().map(|(k, (delay, _))| (*k, *delay)).collect();
+        let source_for = |route: &Route, kind: MixSourceKind| -> MixSource {
+            let (delay, from) = delays[&(route.from, route.to)];
+            let history = history_index.get(&SourceKey::of(route.from)).copied();
+            match history {
+                Some(history) if delay.max(from) > 0 => MixSource {
+                    kind,
+                    gain: db_to_gain(route.gain_db),
+                    delay,
+                    from_delay: from,
+                    history: Some(history),
+                },
+                _ => MixSource::direct(kind, db_to_gain(route.gain_db)),
+            }
+        };
 
         let resolve = |from: Source,
                        position: &HashMap<ChainId, usize>,
@@ -1818,10 +2051,7 @@ impl Engine {
                     continue;
                 }
                 if let Some(kind) = resolve(route.from, &position, &chains) {
-                    inputs[channel as usize].push(MixSource {
-                        kind,
-                        gain: db_to_gain(route.gain_db),
-                    });
+                    inputs[channel as usize].push(source_for(route, kind));
                 }
             }
             // Sidechains are resolved before this chain gets a position, so
@@ -1840,10 +2070,7 @@ impl Engine {
                             continue;
                         }
                         if let Some(kind) = resolve(route.from, &position, &chains) {
-                            sidechain[channel as usize].push(MixSource {
-                                kind,
-                                gain: db_to_gain(route.gain_db),
-                            });
+                            sidechain[channel as usize].push(source_for(route, kind));
                         }
                     }
                     Some(GraphSlot { shared, sidechain })
@@ -1854,6 +2081,7 @@ impl Engine {
                 shared,
                 slots,
                 inputs,
+                history: history_index.get(&SourceKey::Chain(chain.id)).copied(),
             });
         }
 
@@ -1866,14 +2094,27 @@ impl Engine {
                 continue;
             }
             if let Some(kind) = resolve(route.from, &position, &chains) {
-                outputs[channel as usize].push(MixSource {
-                    kind,
-                    gain: db_to_gain(route.gain_db),
-                });
+                outputs[channel as usize].push(source_for(route, kind));
             }
         }
 
-        let graph = Graph { chains, outputs };
+        let input_histories = history_index
+            .iter()
+            .filter_map(|(key, index)| match key {
+                SourceKey::Hardware(channel) => Some((*channel as usize, *index)),
+                SourceKey::Chain(_) => None,
+            })
+            .collect();
+        let schedule = Schedule::new(&chains);
+        let graph = Graph {
+            chains,
+            outputs,
+            histories,
+            input_histories,
+            fade_len: (COMPENSATION_FADE_SECONDS * config.sample_rate).round() as usize,
+            fade_done: AtomicUsize::new(0),
+            schedule,
+        };
         graph.validate(config.inputs, config.outputs, config.max_block);
         graph
     }
@@ -2341,49 +2582,52 @@ impl Engine {
     // --- sessions -------------------------------------------------------------
 
     /// Capture the complete session, including the state of every plugin.
+    /// A chain as a session stores it: its settings, and each plugin with
+    /// its complete state.
+    fn chain_state(chain: &mut Chain) -> ChainState {
+        ChainState {
+            id: chain.id,
+            name: chain.name.clone(),
+            channels: chain.channels as u32,
+            input_gain_db: chain.input_gain_db,
+            output_gain_db: chain.output_gain_db,
+            mute: chain.mute,
+            bypass: chain.bypass,
+            snapshot_safe: chain.snapshot_safe,
+            slots: chain
+                .slots
+                .iter_mut()
+                .map(|slot| {
+                    let state = match slot.instance.as_mut() {
+                        Some(instance) => match instance.save_state() {
+                            Ok(data) => Some(data),
+                            Err(err) => {
+                                log::warn!("{}: state not saved: {err}", slot.descriptor.name);
+                                slot.saved_state.clone()
+                            }
+                        },
+                        None => slot.saved_state.clone(),
+                    };
+                    SlotState {
+                        id: slot.id,
+                        plugin: slot.descriptor.clone(),
+                        bypass: slot.bypass,
+                        snapshot_safe: slot.snapshot_safe,
+                        state: state.map(Blob),
+                    }
+                })
+                .collect(),
+        }
+    }
+
     pub fn to_session(&mut self) -> Session {
-        let chains = self
-            .chains
-            .iter_mut()
-            .map(|chain| ChainState {
-                id: chain.id,
-                name: chain.name.clone(),
-                channels: chain.channels as u32,
-                input_gain_db: chain.input_gain_db,
-                output_gain_db: chain.output_gain_db,
-                mute: chain.mute,
-                bypass: chain.bypass,
-                snapshot_safe: chain.snapshot_safe,
-                slots: chain
-                    .slots
-                    .iter_mut()
-                    .map(|slot| {
-                        let state = match slot.instance.as_mut() {
-                            Some(instance) => match instance.save_state() {
-                                Ok(data) => Some(data),
-                                Err(err) => {
-                                    log::warn!("{}: state not saved: {err}", slot.descriptor.name);
-                                    slot.saved_state.clone()
-                                }
-                            },
-                            None => slot.saved_state.clone(),
-                        };
-                        SlotState {
-                            id: slot.id,
-                            plugin: slot.descriptor.clone(),
-                            bypass: slot.bypass,
-                            snapshot_safe: slot.snapshot_safe,
-                            state: state.map(Blob),
-                        }
-                    })
-                    .collect(),
-            })
-            .collect();
+        let chains = self.chains.iter_mut().map(Self::chain_state).collect();
         Session {
             version: SESSION_VERSION,
             name: self.name.clone(),
             tempo_bpm: self.tempo(),
             recall_mode: self.recall_mode,
+            latency_compensation: self.latency_compensation,
             chains,
             routes: self.routes.clone(),
             snapshots: self.snapshots.clone(),
@@ -2391,6 +2635,165 @@ impl Engine {
             midi_mappings: self.mappings.clone(),
             next_id: self.next_id,
         }
+    }
+
+    /// Make a chain from its stored state: its plugins are instantiated,
+    /// given their saved state and, while audio runs, activated (with their
+    /// sidechain if `keyed` lists them). A plugin that cannot be loaded keeps
+    /// its saved state for when it can.
+    fn build_chain(
+        &mut self,
+        cs: ChainState,
+        keyed: &HashSet<SlotId>,
+        warnings: &mut Vec<String>,
+    ) -> Chain {
+        let mut chain = Chain {
+            id: cs.id,
+            name: cs.name,
+            channels: (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS),
+            input_gain_db: if cs.input_gain_db.is_finite() {
+                clamp_gain_db(cs.input_gain_db)
+            } else {
+                0.0
+            },
+            output_gain_db: if cs.output_gain_db.is_finite() {
+                clamp_gain_db(cs.output_gain_db)
+            } else {
+                0.0
+            },
+            mute: cs.mute,
+            bypass: cs.bypass,
+            snapshot_safe: cs.snapshot_safe,
+            slots: Vec::with_capacity(cs.slots.len()),
+            shared: None,
+        };
+        if let Some(config) = self.config {
+            chain.make_shared(&config);
+        }
+        for ss in cs.slots {
+            let mut slot = Slot::new(ss.id, ss.plugin.clone());
+            slot.bypass = ss.bypass;
+            slot.snapshot_safe = ss.snapshot_safe;
+            match self.loader.instantiate(&ss.plugin) {
+                Ok(mut instance) => {
+                    if let Some(state) = &ss.state {
+                        if let Err(err) = instance.load_state(&state.0) {
+                            warnings.push(format!(
+                                "{}: saved settings could not be restored ({err})",
+                                ss.plugin.name
+                            ));
+                        }
+                    }
+                    slot.instance = Some(instance);
+                    slot.probe_sidechain(chain.channels);
+                    if let Some(config) = self.config {
+                        slot.activate(chain.channels, &config, keyed.contains(&slot.id));
+                        if let Some(err) = &slot.error {
+                            warnings.push(format!("{}: {err}", ss.plugin.name));
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!("{}: {err}", ss.plugin.name));
+                    slot.error = Some(err.to_string());
+                    slot.saved_state = ss.state.map(|b| b.0);
+                }
+            }
+            chain.slots.push(slot);
+        }
+        chain
+    }
+
+    /// Make a copy of a chain, right after it: the same width, gains and
+    /// bypass, the same plugins with their complete state, fed from the same
+    /// places and playing to the same places, its plugins keyed from the same
+    /// sources. The copy starts **muted**, so making one never changes what
+    /// is heard. Snapshots and MIDI controls leave it alone until they are
+    /// told about it. Returns the copy and anything that did not copy
+    /// cleanly.
+    pub fn duplicate_chain(&mut self, id: ChainId) -> Result<(ChainId, Vec<String>), EngineError> {
+        let index = self.chain_index(id)?;
+        let mut state = Self::chain_state(&mut self.chains[index]);
+        let copy = ChainId(self.alloc_id());
+        state.id = copy;
+        state.name = self.copy_name(&state.name);
+        state.mute = true;
+        let mut slots: HashMap<SlotId, SlotId> = HashMap::new();
+        for slot in &mut state.slots {
+            let new = SlotId(self.alloc_id());
+            slots.insert(slot.id, new);
+            slot.id = new;
+        }
+
+        // Every route that touches the chain, or one of its plugins'
+        // sidechains, again for the copy; but not the original keying
+        // plugins elsewhere.
+        let routes: Vec<Route> = self
+            .routes
+            .iter()
+            .filter_map(|r| {
+                let from = match r.from {
+                    Source::Chain { chain, channel } if chain == id => Source::Chain {
+                        chain: copy,
+                        channel,
+                    },
+                    other => other,
+                };
+                let to = match r.to {
+                    Dest::Chain { chain, channel } if chain == id => Dest::Chain {
+                        chain: copy,
+                        channel,
+                    },
+                    Dest::Sidechain { slot, channel } => match slots.get(&slot) {
+                        Some(new) => Dest::Sidechain {
+                            slot: *new,
+                            channel,
+                        },
+                        // The original keying a plugin elsewhere: that
+                        // plugin keeps its one key.
+                        None => return None,
+                    },
+                    other => other,
+                };
+                ((from, to) != (r.from, r.to)).then_some(Route { from, to, ..*r })
+            })
+            .collect();
+        let keyed: HashSet<SlotId> = routes
+            .iter()
+            .filter_map(|r| match r.to {
+                Dest::Sidechain { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect();
+
+        self.begin_batch();
+        let mut warnings = Vec::new();
+        let chain = self.build_chain(state, &keyed, &mut warnings);
+        self.chains.insert(index + 1, chain);
+        for route in routes {
+            match self.validate_route(&route) {
+                Ok(()) => self.routes.push(route),
+                Err(err) => warnings.push(format!("a connection was not copied: {err}")),
+            }
+        }
+        self.sync_sidechains();
+        self.modified = true;
+        self.commit_needed = true;
+        self.end_batch();
+        Ok((copy, warnings))
+    }
+
+    /// `Lead Vox copy`, or `Lead Vox copy 2` if that is taken.
+    fn copy_name(&self, name: &str) -> String {
+        let taken = |candidate: &str| self.chains.iter().any(|c| c.name == candidate);
+        let first = format!("{name} copy");
+        if !taken(&first) {
+            return first;
+        }
+        (2..)
+            .map(|n| format!("{name} copy {n}"))
+            .find(|candidate| !taken(candidate))
+            .unwrap_or(first)
     }
 
     /// Remove everything and start an empty session.
@@ -2422,6 +2825,7 @@ impl Engine {
             .tempo_bpm
             .set(session.tempo_bpm.clamp(20.0, 400.0));
         self.recall_mode = session.recall_mode;
+        self.latency_compensation = session.latency_compensation;
 
         // Plugins with a sidechain connection in the file are activated with
         // their sidechain from the start.
@@ -2435,60 +2839,7 @@ impl Engine {
             .collect();
 
         for cs in session.chains {
-            let mut chain = Chain {
-                id: cs.id,
-                name: cs.name,
-                channels: (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS),
-                input_gain_db: if cs.input_gain_db.is_finite() {
-                    clamp_gain_db(cs.input_gain_db)
-                } else {
-                    0.0
-                },
-                output_gain_db: if cs.output_gain_db.is_finite() {
-                    clamp_gain_db(cs.output_gain_db)
-                } else {
-                    0.0
-                },
-                mute: cs.mute,
-                bypass: cs.bypass,
-                snapshot_safe: cs.snapshot_safe,
-                slots: Vec::with_capacity(cs.slots.len()),
-                shared: None,
-            };
-            if let Some(config) = self.config {
-                chain.make_shared(&config);
-            }
-            for ss in cs.slots {
-                let mut slot = Slot::new(ss.id, ss.plugin.clone());
-                slot.bypass = ss.bypass;
-                slot.snapshot_safe = ss.snapshot_safe;
-                match self.loader.instantiate(&ss.plugin) {
-                    Ok(mut instance) => {
-                        if let Some(state) = &ss.state {
-                            if let Err(err) = instance.load_state(&state.0) {
-                                warnings.push(format!(
-                                    "{}: saved settings could not be restored ({err})",
-                                    ss.plugin.name
-                                ));
-                            }
-                        }
-                        slot.instance = Some(instance);
-                        slot.probe_sidechain(chain.channels);
-                        if let Some(config) = self.config {
-                            slot.activate(chain.channels, &config, keyed.contains(&slot.id));
-                            if let Some(err) = &slot.error {
-                                warnings.push(format!("{}: {err}", ss.plugin.name));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warnings.push(format!("{}: {err}", ss.plugin.name));
-                        slot.error = Some(err.to_string());
-                        slot.saved_state = ss.state.map(|b| b.0);
-                    }
-                }
-                chain.slots.push(slot);
-            }
+            let chain = self.build_chain(cs, &keyed, &mut warnings);
             self.chains.push(chain);
         }
 

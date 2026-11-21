@@ -9,7 +9,7 @@ use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
 use olh_audio::midi::MidiInputs;
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
-use olh_core::session::{Route, Session, SESSION_EXTENSION};
+use olh_core::session::{Dest, Route, Session, Source, SESSION_EXTENSION};
 use olh_core::{
     ChainId, Engine, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat, SidechainSource,
     SlotId,
@@ -52,6 +52,8 @@ struct Status {
 }
 
 pub struct App {
+    /// Keeps macOS from napping the app or sleeping while a show runs.
+    _show: olh_audio::cores::ShowActivity,
     engine: Engine,
     audio: AudioManager,
     midi: MidiInputs,
@@ -82,15 +84,14 @@ impl App {
 
         let settings = AppSettings::load();
         let request = if options.null_audio {
-            StreamRequest {
-                device: Some(NULL_DEVICE_ID.to_string()),
-                ..StreamRequest::default()
-            }
+            StreamRequest::device(NULL_DEVICE_ID)
         } else {
             StreamRequest {
-                device: settings.device.clone(),
+                input: settings.input_device.clone(),
+                output: settings.output_device.clone(),
                 sample_rate: settings.sample_rate,
                 buffer_size: settings.buffer_size,
+                threads: settings.processing_threads,
             }
         };
 
@@ -100,6 +101,7 @@ impl App {
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
         let mut app = Self {
+            _show: olh_audio::cores::ShowActivity::begin(),
             engine: Engine::new(Box::new(HostLoader::new())),
             audio: AudioManager::new(request.clone()),
             midi,
@@ -162,16 +164,25 @@ impl App {
 
     fn hardware(&self) -> HardwareView {
         match self.audio.info() {
-            Some(info) => HardwareView {
-                inputs: info.inputs,
-                outputs: info.outputs,
-                sample_rate: info.sample_rate,
-                round_trip_ms: if info.device_id == NULL_DEVICE_ID {
-                    0.0
-                } else {
-                    info.round_trip_ms()
-                },
-            },
+            Some(info) => {
+                let real = info.device_id != NULL_DEVICE_ID;
+                HardwareView {
+                    inputs: info.inputs,
+                    outputs: info.outputs,
+                    sample_rate: info.sample_rate,
+                    round_trip_ms: if real { info.round_trip_ms() } else { 0.0 },
+                    input_ms: if real {
+                        info.input_latency.ms(info.sample_rate)
+                    } else {
+                        0.0
+                    },
+                    output_ms: if real {
+                        info.output_latency.ms(info.sample_rate)
+                    } else {
+                        0.0
+                    },
+                }
+            }
             None => HardwareView::default(),
         }
     }
@@ -281,7 +292,6 @@ impl App {
         // Vox and keys feed the main bus; vox also feeds the reverb, which
         // returns to the main bus. Only the main bus reaches the outputs,
         // and it starts muted so the demo never makes noise unasked.
-        use olh_core::session::{Dest, Source};
         let link = |from: ChainId, from_ch: u32, to: ChainId, to_ch: u32| {
             Route::new(
                 Source::Chain {
@@ -419,6 +429,30 @@ impl App {
                 self.state.meters.remove(&id);
                 done(self.engine.remove_chain(id))
             }
+            Action::DuplicateChain(id) => {
+                let name = self
+                    .engine
+                    .chain(id)
+                    .map_or_else(String::new, |c| c.name().to_string());
+                match self.engine.duplicate_chain(id) {
+                    Ok((copy, warnings)) => {
+                        self.state.selected_chain = Some(copy);
+                        for warning in &warnings {
+                            log::warn!("duplicating {name}: {warning}");
+                        }
+                        Ok(Some(if warnings.is_empty() {
+                            format!("Duplicated {name}: the copy is muted until you unmute it")
+                        } else {
+                            format!(
+                                "Duplicated {name}, muted; {} did not copy cleanly: {}",
+                                warnings.len(),
+                                warnings.join("; ")
+                            )
+                        }))
+                    }
+                    Err(err) => Err(format!("{name}: {err}")),
+                }
+            }
             Action::RenameChain(id, name) => done(self.engine.rename_chain(id, name)),
             Action::SetChainChannels(id, channels) => {
                 done(self.engine.set_chain_channels(id, channels))
@@ -433,10 +467,19 @@ impl App {
                     None => Ok(None),
                 }
             }
+            Action::MoveChainTo(id, index) => done(self.engine.move_chain(id, index)),
             Action::SetInputGain(id, db) => done(self.engine.set_chain_input_gain_db(id, db)),
             Action::SetOutputGain(id, db) => done(self.engine.set_chain_output_gain_db(id, db)),
             Action::SetMute(id, mute) => done(self.engine.set_chain_mute(id, mute)),
             Action::SetChainBypass(id, bypass) => done(self.engine.set_chain_bypass(id, bypass)),
+            Action::SetLatencyCompensation(on) => {
+                self.engine.set_latency_compensation(on);
+                Ok(Some(if on {
+                    "Latency compensation on: parallel chains are lined up".to_string()
+                } else {
+                    "Latency compensation off".to_string()
+                }))
+            }
             Action::SetChainSafe(id, safe) => done(self.engine.set_chain_snapshot_safe(id, safe)),
             Action::SetChainInput(id, first) => done(self.engine.set_chain_input(id, first)),
             Action::SetChainOutput(id, first) => done(self.engine.set_chain_output(id, first)),
@@ -537,9 +580,11 @@ impl App {
                 }
             }
             Action::ApplyAudioSettings(request) => {
-                self.settings.device = request.device.clone();
+                self.settings.input_device = request.input.clone();
+                self.settings.output_device = request.output.clone();
                 self.settings.sample_rate = request.sample_rate;
                 self.settings.buffer_size = request.buffer_size;
+                self.settings.processing_threads = request.threads;
                 self.settings.save();
                 self.state.audio_draft = Default::default();
                 self.audio
@@ -753,8 +798,32 @@ impl App {
 
     fn build_views(&mut self, dt: f32) -> Vec<ChainView> {
         let mut views = Vec::with_capacity(self.engine.chains().len());
+        let timing = self.engine.timing();
+        let name_of = |id: ChainId| {
+            self.engine
+                .chain(id)
+                .map_or_else(String::new, |c| c.name().to_string())
+        };
         for chain in self.engine.chains() {
             let id = chain.id();
+            let mut delayed_into: Vec<(String, u32)> = Vec::new();
+            for route in self.engine.routes() {
+                if !matches!(route.from, Source::Chain { chain, .. } if chain == id) {
+                    continue;
+                }
+                let delay = timing.route_delay(route.from, route.to);
+                let into = match route.to {
+                    Dest::Chain { chain, .. } => name_of(chain),
+                    Dest::Hardware { channel } => format!("Out {}", channel + 1),
+                    Dest::Sidechain { slot, .. } => self
+                        .engine
+                        .slot(slot)
+                        .map_or_else(String::new, |s| format!("{} key", s.descriptor().name)),
+                };
+                if delay > 0 && !delayed_into.iter().any(|(name, _)| *name == into) {
+                    delayed_into.push((into, delay));
+                }
+            }
             if let Some(meters) = self.engine.take_meters(id) {
                 self.state.meters.entry(id).or_default().update(&meters, dt);
             }
@@ -771,6 +840,9 @@ impl App {
                     .map(|other| other.id())
                     .filter(|other| self.engine.can_key(id, *other))
                     .collect(),
+                timing: timing.chain(id),
+                input_delay: timing.input_delay(id),
+                delayed_into,
                 mute: chain.mute(),
                 bypass: chain.bypass(),
                 snapshot_safe: chain.snapshot_safe(),
@@ -915,6 +987,7 @@ impl eframe::App for App {
             tempo: self.engine.tempo(),
             learning: learning.clone(),
             midi_ports: midi_ports.len(),
+            latency_compensation: self.engine.latency_compensation(),
         };
 
         // Every panel is ground with cards on it; the cards carry the edges.
@@ -1050,10 +1123,12 @@ impl eframe::App for App {
             &mut self.state,
             &mut actions,
         );
+        let timing = self.engine.timing();
         windows::routing_window(
             &ctx,
             &chains,
             self.engine.routes(),
+            &timing,
             hardware,
             &mut self.state,
             &mut actions,

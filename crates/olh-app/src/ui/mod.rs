@@ -14,12 +14,13 @@ use std::collections::HashMap;
 use olh_audio::StreamRequest;
 use olh_core::session::{CueId, Dest, RecallMode, SnapshotId, Source};
 use olh_core::{
-    ChainId, ChainMeters, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor, PluginFormat,
-    SidechainPatch, SidechainSource, SlotId,
+    ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
+    PluginFormat, SidechainPatch, SidechainSource, SlotId,
 };
 
 pub mod browser;
 pub mod chains;
+pub mod drag;
 pub mod kit;
 pub mod processing;
 pub mod questions;
@@ -72,6 +73,14 @@ pub struct ChainView {
     /// The chains a plugin on this one could be keyed from: every other
     /// chain that this one does not already feed.
     pub key_sources: Vec<ChainId>,
+    /// When its signal passes its input and its output, in samples after
+    /// the hardware inputs.
+    pub timing: ChainTiming,
+    /// The longest delay latency compensation gives a signal coming in.
+    pub input_delay: u32,
+    /// Where its signal is delayed on the way out to line up, and by how
+    /// much: a chain's name or an output's.
+    pub delayed_into: Vec<(String, u32)>,
     pub slots: Vec<SlotView>,
 }
 
@@ -102,9 +111,11 @@ pub struct HardwareView {
     pub inputs: usize,
     pub outputs: usize,
     pub sample_rate: f64,
-    /// Through the audio device and back, in milliseconds; zero when no
-    /// real device is open.
+    /// Through the audio device and back, in milliseconds, and each way;
+    /// zero when no real device is open.
     pub round_trip_ms: f64,
+    pub input_ms: f64,
+    pub output_ms: f64,
 }
 
 /// Meter ballistics for one point in a chain: fast attack, smooth release,
@@ -188,9 +199,14 @@ pub struct ParamWindow {
 /// Pending edits in the audio settings window.
 #[derive(Default)]
 pub struct AudioSettingsDraft {
-    pub device: Option<String>,
+    /// The device chosen for the inputs and for the outputs: an id, or the
+    /// null id for none. `None` until the dialog has read the current setup.
+    pub input: Option<String>,
+    pub output: Option<String>,
     pub sample_rate: Option<f64>,
     pub buffer_size: Option<u32>,
+    /// Cores to process audio on; `None` for automatic.
+    pub threads: Option<usize>,
 }
 
 /// UI state that is not part of the session.
@@ -207,6 +223,8 @@ pub struct UiState {
     pub new_snapshot_name: String,
     /// Chain being renamed and the text typed so far.
     pub renaming_chain: Option<(ChainId, String)>,
+    /// Where what is being dragged would land if it were let go now.
+    pub drop_target: Option<drag::DropTarget>,
     pub renaming_snapshot: Option<(SnapshotId, String)>,
     pub meters: HashMap<ChainId, MeterState>,
     pub param_windows: Vec<ParamWindow>,
@@ -235,13 +253,18 @@ pub enum Action {
     },
     RemoveChain(ChainId),
     RenameChain(ChainId, String),
+    /// Make a muted copy of a chain, right after it.
+    DuplicateChain(ChainId),
     SetChainChannels(ChainId, usize),
     /// Move a chain one place left (-1) or right (+1).
     MoveChain(ChainId, isize),
+    /// Move a chain to this index, counted once it has been taken out.
+    MoveChainTo(ChainId, usize),
     SetInputGain(ChainId, f32),
     SetOutputGain(ChainId, f32),
     SetMute(ChainId, bool),
     SetChainBypass(ChainId, bool),
+    SetLatencyCompensation(bool),
     SetChainSafe(ChainId, bool),
     SetChainInput(ChainId, Option<u32>),
     SetChainOutput(ChainId, Option<u32>),

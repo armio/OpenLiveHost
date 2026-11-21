@@ -24,8 +24,8 @@ below follows from that.
 (chains, routes, snapshots, cues, MIDI mappings) and every plugin instance.
 
 `RtProcessor` is created by `Engine::start` and moved into the audio
-callback. It owns exactly one compiled `Graph` at a time and is the only
-thing that touches audio buffers.
+callback. It owns exactly one compiled `Graph` at a time; it and the helper
+threads it starts are the only things that touch audio buffers.
 
 They talk through two lock-free ring buffers and a handful of atomics:
 
@@ -45,8 +45,10 @@ Chains and plugin slots outlive individual graphs, so their real-time state
 (buffers, the plugin's processor, ramp positions) lives in reference-counted
 cells that successive graphs share. Two rules keep that sound without locks:
 
-1. The mutable part of a cell is only touched by the thread processing a
-   graph that contains it — and only one graph is processed at a time.
+1. The mutable part of a cell is only touched by the thread processing it
+   in the current block — and only one graph is processed at a time. A
+   chain's cells (its own, its plugins', the history of its output) belong
+   to whichever thread claimed the chain this block (see *Several cores*).
 2. The main thread only touches it once it holds the *last* reference
    (`Arc::get_mut`), which proves no graph on the audio thread can reach it.
 
@@ -79,13 +81,93 @@ Every meter is a peak per channel, kept in an atomic that the audio thread
 raises and the interface reads and resets a few times a second
 (`Engine::take_meters`, which returns the chain's and its plugins' at once).
 
-A chain's latency is the sum of what its plugins report while they are in
-the signal path. Bypass passes the dry signal on without delaying it, so a
-bypassed plugin's latency is left out; the interface shows it struck
-through.
+A chain's latency is the sum of what its running plugins report. A
+bypassed plugin keeps its latency: its dry signal is passed through a delay
+line as long as that latency, so bypassing never shifts the timing and the
+bypass crossfade blends two signals that line up. A plugin skipped while
+fully bypassed still holds what it had; coming back, it is fed for as long
+as its latency before it is faded in, so none of that is heard.
 
 A gain runs from silence (−60 dB and below) to +24 dB. Sessions written
 before chains had two gains open with their one level as the output gain.
+
+### Several cores
+
+Chains that do not feed each other do not have to wait for each other, so
+a block can be spread over several cores (`olh_core::parallel`). The thread
+the device calls processes chains itself, and is joined for each block by
+*helper* threads that sleep in between (`RtProcessor::start_helpers`).
+
+Each graph carries a `Schedule`, worked out when the graph is compiled: for
+each chain, how many chains it reads from (its inputs and its plugins'
+sidechains) and which chains read from it. A block goes like this:
+
+1. The device's thread writes the hardware inputs' histories, resets the
+   schedule, opens the block and wakes as many helpers as can be useful:
+   one fewer than the most chains that can run at once. A single chain, or
+   a line of chains each feeding the next, wakes none.
+2. Every thread claims a chain whose sources are done (a compare-and-swap
+   on its counter), processes it, and counts down the chains that read it.
+   A chain's last write happens before the count-down (release), and the
+   claim reads it (acquire), so a chain only ever reads finished chains.
+3. Once every chain is claimed, the device's thread waits for the last ones,
+   closes the block, and waits until every helper has left it; then it
+   mixes the hardware outputs and passes on what the plugins reported.
+
+Nothing locks or allocates: counters, spinning while a source finishes,
+and a park token to wake a helper. A helper only touches a graph while it
+is inside an open block, and the device's thread never ends a block, swaps
+or retires a graph while a helper is inside (a `SeqCst` store of *closed*
+then load of *inside*, against the helper's increment of *inside* then load
+of *open*: one of the two always sees the other). Each chain does the same
+sums in the same order whichever thread does them, so the output is bit for
+bit what one thread would produce; `tests/engine.rs` checks exactly that,
+with every kind of dependency, and that a chain waits for what it reads.
+
+On macOS each helper is made a real-time thread with the device's cycle
+and joins the device's **audio workgroup** (`olh_audio::cores`). CoreAudio's
+own I/O thread is already both. That is what lets the scheduler keep the
+work on **performance cores** of Apple silicon and raise their clock before
+a deadline is missed; an application cannot pin a thread to a core.
+Automatically there are as many audio threads as performance cores, capped
+by what the workgroup says can usefully run at once, so each can have a
+performance core to itself. Audio Units rendered on any of these threads
+learn the workgroup from the system, so their own worker threads can join
+it too. The application also holds a *latency critical* activity while it
+runs (`ShowActivity`): macOS never naps it (a napped app has its threads
+held to efficiency cores and its timers coalesced) and the Mac does not
+sleep while idle.
+
+To check, every block records which kind of core it ran on: the device's
+thread, and each helper after each chain, ask the core number they are on
+(`pthread_cpu_number_np`) and look it up in a table read once from the
+device tree (each core's `logical-cpu-id` and its cluster's `cluster-type`,
+P or E). A block that touched an efficiency core at all counts as one. The
+load timeline keeps the share per bucket.
+
+### Latency compensation
+
+Every point where signals meet (a chain's input, a hardware output, a
+plugin's sidechain) is lined up. `Engine::timing` walks the chains in
+processing order: a chain's input arrives at the latest of its sources, and
+its output that much plus its plugins' latency. Each route into a point is
+then delayed by the difference between the latest arrival there and its
+own, so they meet together; the latest gets no delay, so nothing is made
+later than it has to be. A sidechain key is lined up with the signal at
+the plugin it keys, and only ever delayed: a key that arrives late does not
+hold its chain up.
+
+On the audio thread, a source that any route reads late keeps a
+**history**: a delay line its signal is written to once a block (hardware
+inputs at the start, a chain as soon as it is done), and each compensated
+route reads it at its own delay. Histories are shared by successive graphs
+like the other cells, so an edit elsewhere does not interrupt them. When an
+edit changes a route's delay, the new graph crossfades that route from the
+old delay to the new one over 10 ms instead of jumping.
+
+Compensation can be switched off for a session (`set_latency_compensation`);
+the timing is still worked out, so the interface can say how late each
+chain is.
 
 ### Sidechains
 
@@ -188,7 +270,9 @@ time over total audio time, plus the worst single block — and pushes one
 sample per bucket into a lock-free queue. `Engine::idle` drains the queue
 into `LoadHistory`, which places the samples on the wall clock and keeps the
 last twelve hours along with markers for audio starts, dropouts, snapshot
-recalls and cues.
+recalls and cues. Where the processor has two kinds of core, each bucket
+also says how much of its audio was processed, in part or entirely, on an
+efficiency core.
 
 Recording on the audio thread rather than sampling from the interface is
 deliberate: the interface is busy (a file dialog, a plugin scan) at exactly
@@ -216,9 +300,34 @@ values in between.
 
 The CoreAudio backend registers a single HAL IOProc on the device. Input and
 output buffers of one I/O cycle arrive in the same call, are de-interleaved
-straight into the engine's buffers and written straight back. The null
+straight into the engine's buffers and written straight back.
+
+A stream has a device for its inputs and one for its outputs (or none for
+either). When they are two devices, the backend creates a private aggregate
+device of the two for as long as the stream runs: the input device first,
+the output device as its clock, drift correction on the input. The IOProc
+runs on the aggregate, which lists both devices' channels each way; a
+`ChannelMap` says which of them are the engine's, so the input device's
+inputs reach the engine and only the output device's outputs are written.
+The aggregate is destroyed after the IOProc when the stream is dropped, and
+its sub-devices are watched as well, so unplugging either ends the stream.
+Each direction's latency is reported from its own device. The null
 driver runs the same engine on a timer thread so that everything works on a
 machine without an interface.
+
+A stream is asked for a number of threads (`StreamRequest::threads`, `None`
+for automatic) and says how many it runs on (`StreamInfo::threads`). The
+CoreAudio backend reads the device's I/O workgroup
+(`kAudioDevicePropertyIOThreadOSWorkgroup`, the aggregate's for two
+devices) when it prepares the stream, and starts the helpers in it.
+
+An interface's latency is reported each way as the driver gives it
+(`Latency`): the stream latency (where converters are reported), the
+device's own latency, its safety offset, and the buffer. Their sum is
+Apple's own reckoning of how late a sample is between the converter and
+the engine; the round trip is the two directions added. Each device in the
+list carries its figures at its current buffer size, so the interface can
+work out another buffer size before it is applied (`Latency::with_buffer`).
 
 ## The application
 

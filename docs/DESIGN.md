@@ -17,12 +17,14 @@ controls large enough to hit with a finger without looking twice.
 
 Someone running sound for a show: in a dim room, often an arm's length from
 a touch screen, with their attention on the stage. They glance, they do not
-read. Four things follow.
+read. Five things follow.
 
 - **State before decoration.** What is live, what is muted and what is wrong
   must be readable in a glance. Everything else is quiet.
 - **Nothing that cannot be undone happens on one click.** Removing a chain or
   a plugin, deleting a snapshot and discarding unsaved changes ask first.
+- **A copy is never heard twice by surprise.** A duplicated chain starts
+  muted, and the status bar says so, so making one never doubles a sound.
 - **It holds still.** Figures that change are set in fixed-width digits and
   refresh a few times a second. Nothing bounces, slides or blinks off.
 - **A finger is enough.** Everything that is pressed is a fingertip across,
@@ -49,8 +51,9 @@ a meter, keyboard focus. There is one lit *button* on screen at a time. A
 button that cannot be used yet is unlit glass, never a dimmed green.
 
 **Amber and red are for trouble.** A level near the top, a busy processor, a
-dropout, a plugin fault, a chain that is bypassed (amber), a mute that is
-engaged (red). A screen with nothing wrong has no amber or red on it apart
+dropout, a plugin fault, audio that ran on an efficiency core (amber marks
+along the floor of the CPU timeline), a chain that is bypassed (amber), a
+mute that is engaged (red). A screen with nothing wrong has no amber or red on it apart
 from those two switches, which is why they are seen when they appear.
 
 **Red is a light and a fill, never a word.** It does not reach the contrast
@@ -113,7 +116,13 @@ platform guidelines does not compile.
   rename a chain (its menu).
 - **A drag has a way around it.** A gain is dragged, and can also be stepped
   with buttons or the arrow keys; the timeline is dragged, and has range
-  buttons.
+  buttons; chains and plugins are dragged by their names to rearrange them,
+  and their menus move them too. Picked up, a thing dims where it was, its
+  name follows the finger, and a white bar shows where it will land.
+  Letting go anywhere else, or Escape, puts it back.
+- **A swipe is not a drag.** On a touch screen, something that can be moved
+  is only picked up once a finger has rested on it for a moment
+  (`drag::HOLD_SECONDS`), so a swipe to scroll never rearranges a show.
 - **A press is answered at once.** What is pressed darkens or lifts while
   the finger is on it, without moving anything around it. Nothing acts until
   the finger is lifted, so a press that turns into a scroll does nothing.
@@ -163,8 +172,9 @@ A fingertip-high line that is pressed, over a line that is read.
   on the same scale and colours as every other meter. Side by side, so gain
   reduction or a drop in level reads at a glance.
 - **The latency** it adds, right-aligned in a column: faint when it is
-  nothing, struck through when the plugin is out of the signal path and so
-  adds nothing.
+  nothing, struck through only when the plugin is not running. A bypassed
+  plugin keeps its latency (bypass delays what it passes on by as much), so
+  its figure still counts.
 
 While the whole chain is bypassed, every row says *Chain bypassed* and its
 power button is shown as a ghost that cannot be pressed: the chain's bypass
@@ -178,10 +188,22 @@ the bypass is an amber fill (*Bypassed*) and the mute a red one (*Muted*);
 the chain's name also gets an amber light and *Bypassed* beside its width,
 so a bypassed chain reads from the top of the strip too.
 
-Under the last plugin, a rule and the chain's **plugin latency**: the sum of
-that column, in the same place on every strip. Milliseconds, with
-hundredths below 10 ms where a fraction of a millisecond is what an
-alignment is made of; samples are in the tooltip.
+Under the last plugin, a rule and two figures in the same place on every
+strip: the chain's **plugin latency**, the sum of that column, and **from
+the input**, how late the chain's output is after the hardware inputs:
+what feeds it, any delay latency compensation adds at its input, and its own
+plugins. Milliseconds, with hundredths below 10 ms where a fraction of a
+millisecond is what an alignment is made of; samples, and where the chain
+is held back to line up, are in the tooltip.
+
+In the routing matrix, a route that latency compensation holds back has the
+delay written under its light, in milliseconds (`+0.35`).
+
+The audio interface's own latency is a readout in the header, **Latency**,
+beside the audio device: its round trip in milliseconds, or *None* with no
+device open. Its tooltip and the audio settings break it down each way in a
+table of figures (as tall as their text, not as tall as controls); the
+settings work it out for the buffer size chosen before it is applied.
 
 ### The gain module
 

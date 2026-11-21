@@ -30,6 +30,18 @@ pub const DEFAULT_CAPACITY: usize = 12 * 60 * 60 * 10;
 /// Markers kept by default.
 const MARKER_CAPACITY: usize = 20_000;
 
+/// The two kinds of core of a processor like Apple silicon's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreKind {
+    Performance,
+    Efficiency,
+}
+
+/// Says which kind of core the calling thread is on right now, or `None`
+/// where the processor has one kind or the platform does not say. Called on
+/// audio threads: it must not block or allocate.
+pub type CoreProbe = fn() -> Option<CoreKind>;
+
 /// One bucket as measured on the audio thread.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LoadSample {
@@ -37,6 +49,7 @@ pub(crate) struct LoadSample {
     pub at: Instant,
     pub average: f32,
     pub peak: f32,
+    pub efficiency: Option<f32>,
 }
 
 /// Accumulates block timings on the audio thread.
@@ -46,6 +59,10 @@ pub(crate) struct LoadMeter {
     /// Audio time accumulated in the current bucket, in seconds.
     audio: f64,
     peak: f32,
+    /// Audio time processed on a known kind of core, and on an efficiency
+    /// core (in part or entirely).
+    known: f64,
+    efficiency: f64,
     samples: Producer<LoadSample>,
 }
 
@@ -55,25 +72,36 @@ impl LoadMeter {
             busy: 0.0,
             audio: 0.0,
             peak: 0.0,
+            known: 0.0,
+            efficiency: 0.0,
             samples,
         }
     }
 
     /// Record one processed block: it took `busy` seconds to produce
-    /// `duration` seconds of audio, finishing at `now`.
+    /// `duration` seconds of audio, finishing at `now`, on `core`.
     #[inline]
-    pub fn record(&mut self, busy: f64, duration: f64, now: Instant) {
+    pub fn record(&mut self, busy: f64, duration: f64, now: Instant, core: Option<CoreKind>) {
         if duration <= 0.0 {
             return;
         }
         self.busy += busy;
         self.audio += duration;
         self.peak = self.peak.max((busy / duration) as f32);
+        match core {
+            Some(CoreKind::Efficiency) => {
+                self.known += duration;
+                self.efficiency += duration;
+            }
+            Some(CoreKind::Performance) => self.known += duration,
+            None => {}
+        }
         if self.audio >= BUCKET_SECONDS {
             let sample = LoadSample {
                 at: now,
                 average: (self.busy / self.audio) as f32,
                 peak: self.peak,
+                efficiency: (self.known > 0.0).then(|| (self.efficiency / self.known) as f32),
             };
             // If the control thread is not draining the queue, keep
             // accumulating: the next sample then covers the whole stretch,
@@ -82,6 +110,8 @@ impl LoadMeter {
                 self.busy = 0.0;
                 self.audio = 0.0;
                 self.peak = 0.0;
+                self.known = 0.0;
+                self.efficiency = 0.0;
             }
         }
     }
@@ -96,6 +126,10 @@ pub struct LoadPoint {
     pub average: f32,
     /// The worst single block in the bucket.
     pub peak: f32,
+    /// Share of the bucket's audio that was processed, in part or entirely,
+    /// on an efficiency core. `None` where the processor has one kind of
+    /// core or the platform does not say.
+    pub efficiency: Option<f32>,
 }
 
 /// What a marker on the timeline stands for.
@@ -129,6 +163,9 @@ pub struct LoadSummary {
     pub peak_time: f64,
     /// Number of dropout markers in the stretch.
     pub dropouts: usize,
+    /// Share of the audio processed, in part or entirely, on an efficiency
+    /// core, where that is known.
+    pub efficiency: Option<f32>,
 }
 
 /// The recorded timeline.
@@ -179,6 +216,7 @@ impl LoadHistory {
             time,
             average: sample.average,
             peak: sample.peak,
+            efficiency: sample.efficiency,
         });
     }
 
@@ -246,12 +284,17 @@ impl LoadHistory {
         let mut sum = 0.0_f64;
         let mut peak = f32::MIN;
         let mut peak_time = from;
+        let (mut known, mut efficiency) = (0_usize, 0.0_f64);
         for point in self.range(from, to) {
             count += 1;
             sum += point.average as f64;
             if point.peak > peak {
                 peak = point.peak;
                 peak_time = point.time;
+            }
+            if let Some(share) = point.efficiency {
+                known += 1;
+                efficiency += share as f64;
             }
         }
         (count > 0).then(|| LoadSummary {
@@ -262,6 +305,7 @@ impl LoadHistory {
                 .markers_in(from, to)
                 .filter(|m| m.kind == MarkerKind::Dropout)
                 .count(),
+            efficiency: (known > 0).then(|| (efficiency / known as f64) as f32),
         })
     }
 
@@ -285,6 +329,7 @@ mod tests {
             time,
             average,
             peak,
+            efficiency: None,
         }
     }
 
@@ -297,10 +342,10 @@ mod tests {
         let block = 64.0 / 48_000.0;
         for i in 0..74 {
             let busy = if i == 30 { block * 0.9 } else { block * 0.1 };
-            meter.record(busy, block, start + Duration::from_millis(i));
+            meter.record(busy, block, start + Duration::from_millis(i), None);
             assert!(rx.pop().is_err(), "no sample before the bucket is full");
         }
-        meter.record(block * 0.1, block, start + Duration::from_millis(100));
+        meter.record(block * 0.1, block, start + Duration::from_millis(100), None);
         let sample = rx.pop().expect("one sample per bucket");
         // 74 blocks at 10 % and one at 90 %.
         let expected = (74.0 * 0.1 + 0.9) / 75.0;
@@ -314,7 +359,12 @@ mod tests {
 
         // The next bucket starts from scratch.
         for i in 0..75 {
-            meter.record(block * 0.2, block, start + Duration::from_millis(101 + i));
+            meter.record(
+                block * 0.2,
+                block,
+                start + Duration::from_millis(101 + i),
+                None,
+            );
         }
         let sample = rx.pop().unwrap();
         assert!((sample.average - 0.2).abs() < 1e-4);
@@ -326,12 +376,12 @@ mod tests {
         let (tx, mut rx) = RingBuffer::new(1);
         let mut meter = LoadMeter::new(tx);
         let now = Instant::now();
-        meter.record(0.01, 0.1, now); // fills the queue
-        meter.record(0.08, 0.1, now); // the spike: queue full, kept
-        meter.record(0.01, 0.1, now); // still full
+        meter.record(0.01, 0.1, now, None); // fills the queue
+        meter.record(0.08, 0.1, now, None); // the spike: queue full, kept
+        meter.record(0.01, 0.1, now, None); // still full
         assert!((rx.pop().unwrap().peak - 0.1).abs() < 1e-6);
         // With room again, the next sample covers the whole stalled stretch.
-        meter.record(0.01, 0.1, now);
+        meter.record(0.01, 0.1, now, None);
         let merged = rx.pop().unwrap();
         assert!((merged.peak - 0.8).abs() < 1e-6, "{merged:?}");
         assert!(
@@ -341,11 +391,47 @@ mod tests {
     }
 
     #[test]
+    fn the_meter_says_how_much_ran_on_efficiency_cores() {
+        let (tx, mut rx) = RingBuffer::new(8);
+        let mut meter = LoadMeter::new(tx);
+        let now = Instant::now();
+        // Where the platform cannot tell, it says nothing.
+        meter.record(0.01, 0.1, now, None);
+        assert_eq!(rx.pop().unwrap().efficiency, None);
+        // One block in four on an efficiency core, one not known.
+        meter.record(0.001, 0.02, now, Some(CoreKind::Performance));
+        meter.record(0.001, 0.02, now, Some(CoreKind::Efficiency));
+        meter.record(0.001, 0.02, now, Some(CoreKind::Performance));
+        meter.record(0.001, 0.02, now, None);
+        meter.record(0.001, 0.02, now, Some(CoreKind::Performance));
+        let sample = rx.pop().unwrap();
+        assert_eq!(sample.efficiency, Some(0.25));
+        // The next bucket starts from scratch.
+        meter.record(0.01, 0.1, now, Some(CoreKind::Performance));
+        assert_eq!(rx.pop().unwrap().efficiency, Some(0.0));
+    }
+
+    #[test]
+    fn a_summary_averages_efficiency_where_it_is_known() {
+        let mut history = LoadHistory::new(10);
+        for (time, efficiency) in [(1.0, None), (2.0, Some(0.5)), (3.0, Some(0.0))] {
+            history.push_point(LoadPoint {
+                time,
+                average: 0.1,
+                peak: 0.1,
+                efficiency,
+            });
+        }
+        assert_eq!(history.summary(0.0, 4.0).unwrap().efficiency, Some(0.25));
+        assert_eq!(history.summary(0.0, 1.5).unwrap().efficiency, None);
+    }
+
+    #[test]
     fn zero_length_blocks_are_ignored() {
         let (tx, mut rx) = RingBuffer::new(4);
         let mut meter = LoadMeter::new(tx);
-        meter.record(1.0, 0.0, Instant::now());
-        meter.record(0.0, -1.0, Instant::now());
+        meter.record(1.0, 0.0, Instant::now(), None);
+        meter.record(0.0, -1.0, Instant::now(), None);
         assert!(rx.pop().is_err());
     }
 
@@ -357,6 +443,7 @@ mod tests {
             at: Instant::now(),
             average: 0.25,
             peak: 0.5,
+            efficiency: Some(0.0),
         });
         let after = history.now();
         let recorded = history.points().next().unwrap();

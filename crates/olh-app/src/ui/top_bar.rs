@@ -2,7 +2,7 @@
 //! under it, and the status bar at the bottom of the window.
 
 use eframe::egui::{self, Align, DragValue, Label, Layout, Margin, RichText, Ui};
-use olh_audio::{StreamInfo, NULL_DEVICE_ID};
+use olh_audio::{Latency, StreamInfo, NULL_DEVICE_ID};
 use olh_core::{ControlTarget, EngineStats};
 
 use super::kit::{self, Led, Pill};
@@ -21,6 +21,7 @@ pub struct TopBarInfo<'a> {
     /// Description of the target waiting for a MIDI message, if any.
     pub learning: Option<String>,
     pub midi_ports: usize,
+    pub latency_compensation: bool,
 }
 
 /// The state of the audio device, as a light and a word.
@@ -80,11 +81,12 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                     divider.y_range(),
                     egui::Stroke::new(1.0, theme::HAIRLINE),
                 );
-                menus(ui, state, actions);
+                menus(ui, info, state, actions);
 
                 kit::right_aligned(ui, "status", |ui| {
                     ui.spacing_mut().item_spacing.x = 22.0;
                     audio_block(ui, info, state);
+                    latency_block(ui, info, state);
                     cpu_light_block(ui, info, state);
                     dropouts_light(ui, info, actions);
                     if roomy {
@@ -125,7 +127,7 @@ fn session_title(ui: &mut Ui, info: &TopBarInfo<'_>, max_width: f32) {
     );
 }
 
-fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
+fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
     // Not a `MenuBar`: that takes the rest of the row, and the status lights
     // need it.
     ui.scope(|ui| {
@@ -168,6 +170,22 @@ fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
                     ui.close();
                 }
             }
+            ui.separator();
+            let selected = state.selected_chain;
+            if ui
+                .add_enabled(
+                    selected.is_some(),
+                    egui::Button::new("Duplicate selected chain"),
+                )
+                .on_hover_text("A muted copy, right after it")
+                .on_disabled_hover_text("Select a chain first")
+                .clicked()
+            {
+                if let Some(id) = selected {
+                    actions.push(Action::DuplicateChain(id));
+                }
+                ui.close();
+            }
         });
         ui.menu_button(label("Setup"), |ui| {
             kit::menu_spacing(ui);
@@ -181,6 +199,20 @@ fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
             }
             if ui.button("MIDI control…").clicked() {
                 state.show_mappings = true;
+                ui.close();
+            }
+            ui.separator();
+            let mut compensate = info.latency_compensation;
+            if kit::check(ui, &mut compensate, "Latency compensation")
+                .on_hover_text(
+                    "Where chains meet, delay the ones with less plugin latency so they \
+                     arrive together with the slowest: no comb filtering between \
+                     parallel chains. The slowest path is never made later. Saved with \
+                     the session.",
+                )
+                .clicked()
+            {
+                actions.push(Action::SetLatencyCompensation(compensate));
                 ui.close();
             }
             ui.separator();
@@ -245,6 +277,111 @@ fn audio_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
     }
 }
 
+/// The audio interface's round trip, as its driver reports it. Plugins add
+/// to it; each chain says by how much.
+fn latency_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
+    let stream = info
+        .stream
+        .filter(|s| info.stats.running && s.device_id != NULL_DEVICE_ID);
+    let word = match stream {
+        Some(stream) => format!("{:.1} ms", stream.round_trip_ms()),
+        None => "None".to_string(),
+    };
+    let spoken = format!("Interface latency: {word}");
+    let response = kit::status_block(ui, "Latency", &spoken, |ui| {
+        ui.label(
+            RichText::new(&word)
+                .font(theme::mono_medium(theme::SIZE_BODY))
+                .color(if stream.is_some() {
+                    theme::INK
+                } else {
+                    theme::INK_FAINT
+                }),
+        );
+    })
+    .on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
+        ui.label(kit::strong("Audio interface latency"));
+        match stream {
+            Some(stream) => {
+                ui.label(format!(
+                    "Round trip {:.2} ms: from the input converter to the output \
+                     converter, as the driver reports it, before any plugin.",
+                    stream.round_trip_ms()
+                ));
+                latency_table(ui, stream);
+                ui.label(kit::hint(
+                    "Plugins add to this: each chain says how much under its plugins.",
+                ));
+            }
+            None => {
+                ui.label("No audio device is open.");
+            }
+        }
+        ui.label(kit::hint("Click for the audio device settings"));
+    });
+    if response.clicked() {
+        state.show_audio_settings = true;
+    }
+}
+
+/// What makes up an interface's latency each way, in milliseconds.
+pub fn latency_table(ui: &mut Ui, stream: &StreamInfo) {
+    latency_parts_grid(
+        ui,
+        "latency-parts",
+        stream.input_latency,
+        stream.output_latency,
+        stream.sample_rate,
+    );
+}
+
+/// The parts of an interface's latency, in and out, in milliseconds.
+pub fn latency_parts_grid(
+    ui: &mut Ui,
+    id: &str,
+    input: Latency,
+    output: Latency,
+    sample_rate: f64,
+) {
+    let ms = |frames: u32| -> String {
+        if sample_rate > 0.0 {
+            format!("{:.2}", f64::from(frames) / sample_rate * 1000.0)
+        } else {
+            format!("{frames} smp")
+        }
+    };
+    // Figures to read, not controls to press: as tall as their text.
+    ui.spacing_mut().interact_size.y = 0.0;
+    egui::Grid::new(id)
+        .num_columns(3)
+        .spacing([18.0, 3.0])
+        .show(ui, |ui| {
+            ui.label(kit::caption("ms"));
+            ui.label(kit::caption("In"));
+            ui.label(kit::caption("Out"));
+            ui.end_row();
+            for (name, get) in [
+                (
+                    "Converters",
+                    (|l: &Latency| l.converter) as fn(&Latency) -> u32,
+                ),
+                ("Device", |l| l.device),
+                ("Safety offset", |l| l.safety_offset),
+                ("Buffer", |l| l.buffer),
+            ] {
+                ui.label(RichText::new(name).color(theme::INK_SOFT));
+                ui.label(kit::figure(ms(get(&input))));
+                ui.label(kit::figure(ms(get(&output))));
+                ui.end_row();
+            }
+            ui.label(kit::strong("Total"));
+            ui.label(kit::figure(ms(input.total())).color(theme::INK));
+            ui.label(kit::figure(ms(output.total())).color(theme::INK));
+            ui.end_row();
+        });
+}
+
 fn cpu_light_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
     let load = info.stats.load;
     // The peak the engine reports is the worst buffer since the last frame;
@@ -281,6 +418,15 @@ fn cpu_light_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
             load * 100.0,
             peak * 100.0
         ));
+        if info.stats.running {
+            ui.label(match info.stats.threads {
+                1 => "Every chain on one core.".to_string(),
+                n => format!(
+                    "Chains that do not feed each other are processed at the same \
+                     time, on up to {n} cores."
+                ),
+            });
+        }
         ui.label(kit::hint("Click to show or hide the CPU timeline"));
     });
     if response.clicked() {
@@ -424,12 +570,21 @@ mod tests {
         StreamInfo {
             device_id: id.to_string(),
             device_name: name.to_string(),
+            input_device: None,
+            output_device: None,
             sample_rate: 48_000.0,
             buffer_size: 512,
             inputs: 2,
             outputs: 2,
-            input_latency: 512,
-            output_latency: 512,
+            input_latency: Latency {
+                buffer: 512,
+                ..Latency::default()
+            },
+            output_latency: Latency {
+                buffer: 512,
+                ..Latency::default()
+            },
+            threads: 4,
         }
     }
 

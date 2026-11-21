@@ -44,11 +44,17 @@ enum Command {
     /// Run a session without the graphical interface
     Run {
         session: PathBuf,
-        /// Audio device id from `olh devices` (default: system output)
-        #[arg(long)]
+        /// Audio device id from `olh devices`, for both inputs and outputs
+        #[arg(long, conflicts_with_all = ["input", "output"])]
         device: Option<String>,
+        /// Device for the inputs (default: the system's input; `null` for none)
+        #[arg(long)]
+        input: Option<String>,
+        /// Device for the outputs (default: the system's output; `null` for none)
+        #[arg(long)]
+        output: Option<String>,
         /// Run on the clock without an audio device
-        #[arg(long, conflicts_with = "device")]
+        #[arg(long, conflicts_with_all = ["device", "input", "output"])]
         null_audio: bool,
         /// Sample rate in Hz (default: the device's current rate)
         #[arg(long)]
@@ -56,6 +62,10 @@ enum Command {
         /// Buffer size in frames (default: the device's current size)
         #[arg(long)]
         buffer: Option<u32>,
+        /// Cores to process audio on: chains that do not feed each other run
+        /// at the same time (default: one per performance core)
+        #[arg(long)]
+        cores: Option<usize>,
         /// Stop after this many seconds (default: run until interrupted)
         #[arg(long)]
         seconds: Option<f64>,
@@ -81,23 +91,34 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Run {
             session,
             device,
+            input,
+            output,
             null_audio,
             rate,
             buffer,
+            cores,
             seconds,
-        } => run(
-            &session,
-            StreamRequest {
-                device: if null_audio {
-                    Some(NULL_DEVICE_ID.to_string())
-                } else {
-                    device
+        } => {
+            let (input, output) = match (null_audio, device) {
+                (true, _) => (
+                    Some(NULL_DEVICE_ID.to_string()),
+                    Some(NULL_DEVICE_ID.to_string()),
+                ),
+                (false, Some(device)) => (Some(device.clone()), Some(device)),
+                (false, None) => (input, output),
+            };
+            run(
+                &session,
+                StreamRequest {
+                    input,
+                    output,
+                    sample_rate: rate,
+                    buffer_size: buffer,
+                    threads: cores,
                 },
-                sample_rate: rate,
-                buffer_size: buffer,
-            },
-            seconds,
-        ),
+                seconds,
+            )
+        }
     }
 }
 
@@ -183,6 +204,23 @@ fn devices() -> Result<()> {
             "    buffer sizes: {}..{} frames",
             d.buffer_size_range.0, d.buffer_size_range.1
         );
+        for (direction, latency, channels) in [
+            ("in ", d.input_latency, d.inputs),
+            ("out", d.output_latency, d.outputs),
+        ] {
+            if channels > 0 {
+                println!(
+                    "    latency {direction}:  {:.2} ms = {} frames (converters {}, device {}, \
+                     safety offset {}, buffer {})",
+                    latency.ms(d.sample_rate),
+                    latency.total(),
+                    latency.converter,
+                    latency.device,
+                    latency.safety_offset,
+                    latency.buffer
+                );
+            }
+        }
         if !flags.is_empty() {
             println!("    {}", flags.join(", "));
         }
@@ -296,6 +334,8 @@ fn check(path: &Path) -> Result<()> {
 }
 
 fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> {
+    // No napping and no idle sleep while the show runs.
+    let _show = olh_audio::cores::ShowActivity::begin();
     let mut engine = Engine::new(Box::new(HostLoader::new()));
 
     let prepared = olh_audio::prepare(&request)?;
@@ -303,13 +343,18 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
     let processor = engine.start(info.engine_config())?;
     let stream = prepared.start(processor)?;
     println!(
-        "Audio: {} · {:.0} Hz · {} frames · {} in / {} out · round trip {:.1} ms",
+        "Audio: {} · {:.0} Hz · {} frames · {} in / {} out · round trip {:.2} ms \
+         (in {:.2}, out {:.2}) · {} {}",
         info.device_name,
         info.sample_rate,
         info.buffer_size,
         info.inputs,
         info.outputs,
-        info.round_trip_ms()
+        info.round_trip_ms(),
+        info.input_latency.ms(info.sample_rate),
+        info.output_latency.ms(info.sample_rate),
+        info.threads,
+        if info.threads == 1 { "core" } else { "cores" }
     );
 
     for warning in load(path, &mut engine)? {

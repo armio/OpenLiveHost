@@ -37,6 +37,22 @@ fn devices_are_listed_with_their_capabilities() {
         assert!(!d.id.is_empty());
         assert!(!d.name.is_empty());
         assert!(d.inputs + d.outputs > 0);
+        println!(
+            "      latency in {:?} = {:.2} ms, out {:?} = {:.2} ms",
+            d.input_latency,
+            d.input_latency.ms(d.sample_rate),
+            d.output_latency,
+            d.output_latency.ms(d.sample_rate)
+        );
+        // A direction the device has includes its buffer; one it lacks is
+        // nothing at all.
+        for (latency, channels) in [(d.input_latency, d.inputs), (d.output_latency, d.outputs)] {
+            if channels > 0 {
+                assert_eq!(latency.buffer, d.buffer_size, "{}", d.name);
+            } else {
+                assert_eq!(latency.total(), 0, "{}", d.name);
+            }
+        }
     }
     assert_eq!(list.last().unwrap().id, NULL_DEVICE_ID);
 }
@@ -47,7 +63,20 @@ fn the_default_device_runs_the_engine() {
     let prepared = prepare(&StreamRequest::default()).expect("prepare default device");
     let info = prepared.info().clone();
     println!("opened: {info:?}");
-    println!("round trip: {:.2} ms", info.round_trip_ms());
+    println!(
+        "round trip: {:.2} ms (in {:?}, out {:?})",
+        info.round_trip_ms(),
+        info.input_latency,
+        info.output_latency
+    );
+    // The buffer is part of each way it runs, and nothing more is assumed.
+    if info.inputs > 0 {
+        assert_eq!(info.input_latency.buffer, info.buffer_size);
+    }
+    if info.outputs > 0 {
+        assert_eq!(info.output_latency.buffer, info.buffer_size);
+    }
+    assert!(info.round_trip() >= info.buffer_size);
     if !has_hardware {
         println!("no audio hardware on this machine; the null driver was used");
         assert_eq!(info.device_id, NULL_DEVICE_ID);
@@ -113,16 +142,94 @@ fn the_default_device_runs_the_engine() {
     // The device can be reopened with an explicit configuration.
     if has_hardware {
         let again = prepare(&StreamRequest {
-            device: Some(info.device_id.clone()),
+            input: info.input_device.as_ref().map(|d| d.id.clone()),
+            output: info.output_device.as_ref().map(|d| d.id.clone()),
             sample_rate: Some(info.sample_rate),
             buffer_size: Some(256),
+            threads: Some(2),
         })
         .expect("reopen");
+        assert_eq!(again.info().threads, 2);
         println!("reopened with buffer {}", again.info().buffer_size);
         let processor = engine.start(again.info().engine_config()).unwrap();
         let stream = again.start(processor).expect("restart");
         std::thread::sleep(Duration::from_millis(100));
+        // The device's thread and one helper, which joined its workgroup.
+        assert_eq!(engine.stats().threads, 2);
         drop(stream);
         engine.stop().unwrap();
     }
+}
+
+#[test]
+fn an_input_and_an_output_on_different_devices_run_together() {
+    // Needs a device with inputs and another with outputs, which a Mac with
+    // a microphone and speakers has, and a CI machine may not.
+    let list = devices();
+    let input = list.iter().find(|d| d.id != NULL_DEVICE_ID && d.inputs > 0);
+    let output = input.and_then(|i| {
+        list.iter()
+            .find(|d| d.id != NULL_DEVICE_ID && d.outputs > 0 && d.id != i.id)
+    });
+    let (Some(input), Some(output)) = (input, output) else {
+        println!("no two separate devices to combine on this machine");
+        return;
+    };
+    println!("combining {} and {}", input.name, output.name);
+    let prepared = prepare(&StreamRequest {
+        input: Some(input.id.clone()),
+        output: Some(output.id.clone()),
+        ..StreamRequest::default()
+    })
+    .expect("combine two devices");
+    let info = prepared.info().clone();
+    println!("opened: {info:?}");
+    // The stream has exactly the input device's inputs and the output
+    // device's outputs, and says which device each direction uses.
+    assert_eq!(info.inputs, input.inputs);
+    assert_eq!(info.outputs, output.outputs);
+    assert_eq!(info.input_device.as_ref().unwrap().id, input.id);
+    assert_eq!(info.output_device.as_ref().unwrap().id, output.id);
+    assert!(info.device_name.contains('→'));
+
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let processor = engine.start(info.engine_config()).unwrap();
+    let stream = prepared
+        .start(processor)
+        .expect("start the combined device");
+    let started = Instant::now();
+    while engine.stats().frames_processed == 0 && started.elapsed() < Duration::from_secs(2) {
+        engine.idle();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(engine.stats().frames_processed > 0, "no audio ran");
+    assert_eq!(stream.failure(), None);
+    drop(stream);
+    engine.stop().unwrap();
+
+    // The private aggregate goes with the stream.
+    assert!(!devices()
+        .iter()
+        .any(|d| d.name.starts_with("OpenLiveHost:")));
+}
+
+#[test]
+fn one_direction_can_have_no_device() {
+    let Some(output) = devices()
+        .into_iter()
+        .find(|d| d.id != NULL_DEVICE_ID && d.outputs > 0)
+    else {
+        println!("no output device on this machine");
+        return;
+    };
+    let prepared = prepare(&StreamRequest {
+        input: Some(NULL_DEVICE_ID.into()),
+        output: Some(output.id.clone()),
+        ..StreamRequest::default()
+    })
+    .expect("outputs only");
+    assert_eq!(prepared.info().inputs, 0);
+    assert_eq!(prepared.info().outputs, output.outputs);
+    assert!(prepared.info().input_device.is_none());
+    assert_eq!(prepared.info().input_latency.total(), 0);
 }

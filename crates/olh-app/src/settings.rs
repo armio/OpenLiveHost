@@ -7,13 +7,24 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppSettings {
-    /// Device id; `None` follows the system default output device.
+    /// Where the inputs come from: a device id, the null id for none, or
+    /// `None` for the system's default input.
     #[serde(default)]
-    pub device: Option<String>,
+    pub input_device: Option<String>,
+    /// Where the outputs go, the same way.
+    #[serde(default)]
+    pub output_device: Option<String>,
+    /// Settings saved before input and output could be two devices name
+    /// one device for both; read on loading, never written.
+    #[serde(default, skip_serializing)]
+    device: Option<String>,
     #[serde(default)]
     pub sample_rate: Option<f64>,
     #[serde(default)]
     pub buffer_size: Option<u32>,
+    /// Cores to process audio on; `None` for automatic.
+    #[serde(default)]
+    pub processing_threads: Option<usize>,
     /// Session reopened on launch.
     #[serde(default)]
     pub last_session: Option<PathBuf>,
@@ -32,9 +43,12 @@ fn shown() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            input_device: None,
+            output_device: None,
             device: None,
             sample_rate: None,
             buffer_size: None,
+            processing_threads: None,
             last_session: None,
             show_cpu_timeline: true,
             show_plugin_list: true,
@@ -54,12 +68,24 @@ impl AppSettings {
             return Self::default();
         };
         match std::fs::read_to_string(&path) {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_else(|err| {
+            Ok(json) => Self::from_json(&json).unwrap_or_else(|err| {
                 log::warn!("ignoring unreadable settings at {}: {err}", path.display());
                 Self::default()
             }),
             Err(_) => Self::default(),
         }
+    }
+
+    fn from_json(json: &str) -> serde_json::Result<Self> {
+        let mut settings: Self = serde_json::from_str(json)?;
+        // One device for both directions, as settings used to say.
+        if let Some(device) = settings.device.take() {
+            if settings.input_device.is_none() && settings.output_device.is_none() {
+                settings.input_device = Some(device.clone());
+                settings.output_device = Some(device);
+            }
+        }
+        Ok(settings)
     }
 
     pub fn save(&self) {
@@ -76,5 +102,28 @@ impl AppSettings {
         if let Err(err) = result {
             log::warn!("could not save settings to {}: {err}", path.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_before_two_devices_use_their_one_device_both_ways() {
+        let old = AppSettings::from_json(r#"{"device": "scarlett", "buffer_size": 128}"#).unwrap();
+        assert_eq!(old.input_device.as_deref(), Some("scarlett"));
+        assert_eq!(old.output_device.as_deref(), Some("scarlett"));
+        assert_eq!(old.buffer_size, Some(128));
+        // And they are written back the new way only.
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("\"device\""), "{json}");
+        assert!(json.contains("input_device") && json.contains("output_device"));
+        let again = AppSettings::from_json(&json).unwrap();
+        assert_eq!(again, old);
+        // The system's defaults stay the defaults.
+        let fresh = AppSettings::from_json("{}").unwrap();
+        assert_eq!(fresh.input_device, None);
+        assert_eq!(fresh.output_device, None);
     }
 }

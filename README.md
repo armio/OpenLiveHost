@@ -23,9 +23,17 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   in). Mono, stereo or up to 64 channels wide.
 - **Every plugin, at a glance** — a power button that bypasses it, meters
   for the level going in and the level coming out, and the latency it adds
-  in milliseconds. Under the plugins, the chain's total plugin latency. A
-  bypassed plugin is passed around, so its latency is struck through and
-  left out of the total.
+  in milliseconds. Under the plugins, the chain's total plugin latency and
+  how late its output is after the inputs. A bypassed plugin keeps its
+  latency (what it passes on is delayed by as much), so bypassing never
+  shifts the timing.
+- **Latency compensation** — where chains meet (a bus, a hardware output, a
+  plugin's sidechain), the signals that went through less plugin latency
+  are held back so they arrive together with the slowest: parallel chains
+  sum without comb filtering. The slowest path is never made later, a
+  change crossfades rather than clicks, and the routing matrix shows how
+  much each route is held back. On by default; *Setup → Latency
+  compensation* turns it off.
 - **Sidechains** — a plugin with a sidechain input (a compressor's key, a
   ducker, a gate) can be fed from any other chain or straight from hardware
   inputs. It is one choice in the plugin's menu; a connection that would
@@ -50,8 +58,24 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   mid-session are picked up automatically.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
-  and buffer size give you. Each plugin shows the latency it adds, and each
-  chain the total.
+  and buffer size give you. That holds with two devices too: they are
+  combined into one for the callback. Each plugin shows the latency it adds, and each
+  chain the total and how late it is after the inputs.
+- **Interface latency, reported** — the header shows the audio interface's
+  round trip as its driver reports it. *Setup → Audio device* breaks it down
+  each way (converters, device, safety offset, buffer) and works out what
+  another buffer size would give before you apply it. Each chain's tooltip
+  adds it all up, from the microphone to the speaker. `olh devices` prints
+  the same breakdown.
+- **Several cores, performance cores first** — chains that do not feed each
+  other are processed at the same time, each on a core of its own; a chain
+  that reads others waits only for those. The output is bit for bit what one
+  core would give. On Apple silicon the extra audio threads are real-time
+  threads in the audio device's workgroup, like CoreAudio's own, which is
+  what keeps them on performance cores; automatically there is one per
+  performance core. *Setup → Audio device → Cores* sets another number (1
+  processes one chain at a time). The CPU timeline says how much audio ran
+  on an efficiency core, if any, and marks where.
 - **CPU timeline** — DSP load is recorded for the whole session, not just
   shown as a number: the average and the worst single block of every 100 ms,
   measured on the audio thread and kept for up to twelve hours. Dropouts,
@@ -104,10 +128,12 @@ Notes for macOS:
   has approved. When started from a terminal, the prompt names your terminal
   app; approve it, or inputs will be silent. A proper `.app` bundle is on the
   roadmap.
-- **One device for input and output.** Pick your interface under
-  *Setup → Audio device*. To combine two devices (say, the built-in
-  microphone and speakers), create an Aggregate Device in *Audio MIDI Setup*
-  and select that.
+- **An input device and an output device.** Pick them under *Setup → Audio
+  device*: the same interface for both, two different devices (say, the
+  built-in microphone and speakers), or *None* for one of them. Two devices
+  are combined for as long as audio runs, clocked by the output, with the
+  input kept in step; no Aggregate Device to set up. One interface for both
+  is still best for a show.
 - New chains are patched to outputs 1–2 but to **no input**; opening a
   microphone is always a deliberate choice.
 
@@ -126,7 +152,13 @@ Notes for macOS:
    open its editor; its power button bypasses it (so does *Bypass* in its
    `⋯` menu, which also reorders and removes it). Under its name are its IN
    and OUT meters and the latency it adds; under the plugins, the chain's
-   total.
+   total, and how late its output is after the hardware inputs.
+   **Drag a plugin by its name** to move it: up or down its chain, or onto
+   another chain. **Drag a chain by its name** to put it somewhere else in
+   the row. A bar shows where it will land; let go anywhere else, or press
+   Escape, and nothing moves. On a touch screen, rest your finger on the
+   name for a moment before dragging, so a swipe meant to scroll never moves
+   anything.
 4. **Key a plugin from somewhere else** with *Sidechain* in its `⋯` menu:
    pick a chain or a hardware input. The plugin then shows where its key
    comes from under its name. Not connected, it listens to its own chain.
@@ -134,12 +166,18 @@ Notes for macOS:
    *Bypass chain* in its `⋯` menu, or a MIDI control). Every plugin is
    taken out, crossfaded like a plugin's own bypass; the gains and the mute
    still apply. Snapshots store it.
-6. Set things up for a song, type a name under *Snapshots* and press
+6. **Duplicate a chain** with *Duplicate* in its `⋯` menu (or *Chain →
+   Duplicate selected chain*). The copy appears right after it with the same
+   plugins in the same state, the same gains, inputs, outputs and keys, and
+   starts **muted**, so making one never changes what is heard. A plugin
+   elsewhere that the original keys keeps its one key, and snapshots and MIDI
+   controls leave the copy alone until they are told about it.
+7. Set things up for a song, type a name under *Snapshots* and press
    **Store**. Select a snapshot and press **Recall**; a green light marks the
    one recalled last.
-7. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
+8. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
    with **GO**. The button says which cue it is about to fire.
-8. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
+9. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
    parameter, snapshot or the cue list, and the panel of a gain): choose it
    and move a control.
 
@@ -147,8 +185,8 @@ For buses and sends, open *Setup → Routing matrix*. A plugin's sidechain is a
 destination there too, for anything the menu does not offer.
 
 The header shows the state of the rig at a glance: the audio device, the
-processor load, dropouts, MIDI inputs and the tempo. Each is a light with a
-word beside it, and each can be clicked: for the audio settings, the CPU
+interface's round-trip latency, the processor load, dropouts, MIDI inputs
+and the tempo. Each can be clicked: for the audio settings, the CPU
 timeline, to reset the dropout count, for the MIDI assignments.
 
 Removing a chain or a plugin, deleting a snapshot and replacing a session
@@ -168,7 +206,9 @@ the average; the dimmer bars above them are the worst single block in that
 stretch of time, which is what causes a dropout. They stay plain while there
 is headroom and turn amber, then red, as a block gets close to its limit.
 White markers are snapshot recalls and cues, red ones are dropouts reported
-by the audio device.
+by the audio device. On Apple silicon, amber marks along the floor show
+where audio ran on an efficiency core, and the figures above the graph say
+how much of the time (*Performance cores only* when none did).
 
 - **Drag** the graph to look back in time; double-click or press *Live* to
   return to the present. The light beside *Live* is lit while the graph
@@ -229,6 +269,9 @@ cargo run --release -p olh-cli -- check examples/line-check.olh
 cargo run --release -p olh-cli -- run examples/line-check.olh
 ```
 
+`olh run --cores 2` processes on two cores instead of one per performance
+core; `--cores 1` processes one chain at a time.
+
 ## Session files
 
 Sessions (`.olh`) are plain JSON: chains, routes, snapshots, cues and MIDI
@@ -267,10 +310,8 @@ Roughly in order:
 - VST3 hardening against commercial plugins; scanning in a separate process
 - CLAP hosting
 - MIDI routed to instrument plugins (today MIDI only drives controls)
-- Latency compensation between parallel chains
 - Spreading chains across CPU cores
 - A signed `.app` bundle
-- Separate input and output devices without a manual Aggregate Device
 - Per-route send levels in the interface
 - MIDI output and OSC control
 - Undo, session autosave and backups

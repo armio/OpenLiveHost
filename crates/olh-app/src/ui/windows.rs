@@ -7,10 +7,10 @@ use eframe::egui::{
 };
 use olh_audio::{DeviceInfo, StreamInfo, StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::{Dest, Source};
-use olh_core::{ControlTarget, Engine, MidiMapping, Route, SlotId};
+use olh_core::{ControlTarget, Engine, MidiMapping, Route, SlotId, Timing};
 
 use super::kit::{self, Kind, Led, Pill, Tone};
-use super::{theme, Action, ChainView, HardwareView, UiState};
+use super::{latency_text, theme, Action, ChainView, HardwareView, UiState};
 
 /// Generic parameter editors. These talk to the engine directly: every
 /// visible parameter is read, and written when its control moves.
@@ -197,6 +197,67 @@ pub fn buffer_label(size: u32, sample_rate: f64) -> String {
     )
 }
 
+/// The sample rates every one of `devices` can run at, in order.
+pub fn shared_rates(devices: &[&DeviceInfo]) -> Vec<f64> {
+    let Some((first, rest)) = devices.split_first() else {
+        return Vec::new();
+    };
+    first
+        .sample_rates
+        .iter()
+        .copied()
+        .filter(|rate| {
+            rest.iter()
+                .all(|d| d.sample_rates.iter().any(|r| (r - rate).abs() < 0.5))
+        })
+        .collect()
+}
+
+/// The buffer sizes every one of `devices` accepts, as a range.
+pub fn shared_buffer_range(devices: &[&DeviceInfo]) -> (u32, u32) {
+    if devices.is_empty() {
+        return (16, 4096);
+    }
+    let low = devices
+        .iter()
+        .map(|d| d.buffer_size_range.0)
+        .max()
+        .unwrap_or(16);
+    let high = devices
+        .iter()
+        .map(|d| d.buffer_size_range.1)
+        .min()
+        .unwrap_or(4096);
+    (low, high.max(low))
+}
+
+/// How many cores audio runs on, in words.
+pub fn cores_label(threads: usize) -> String {
+    match threads {
+        1 => "1 core".to_string(),
+        n => format!("{n} cores"),
+    }
+}
+
+/// A choice of cores in the audio settings.
+pub fn cores_choice(threads: usize) -> String {
+    match threads {
+        1 => "1 core · one chain at a time".to_string(),
+        n => cores_label(n),
+    }
+}
+
+/// The automatic choice, saying what it comes to on this machine.
+pub fn automatic_label(threads: usize, performance_cores: Option<usize>) -> String {
+    match performance_cores {
+        Some(p) if p == threads => format!(
+            "Automatic · {threads} performance {}",
+            if threads == 1 { "core" } else { "cores" }
+        ),
+        _ => format!("Automatic · {}", cores_label(threads)),
+    }
+}
+
 pub fn audio_settings_window(
     ctx: &egui::Context,
     devices: &[DeviceInfo],
@@ -218,19 +279,37 @@ pub fn audio_settings_window(
         .show(ctx, |ui| {
             ui.set_width(420.0);
             let draft = &mut state.audio_draft;
-            // The draft starts out as what is currently requested.
-            if draft.device.is_none() && draft.sample_rate.is_none() && draft.buffer_size.is_none()
-            {
-                draft.device = request
-                    .device
+            // The draft starts out as what is running: the device each way,
+            // or none.
+            if draft.input.is_none() && draft.output.is_none() {
+                let running = |device: Option<&olh_audio::DeviceRef>| {
+                    Some(device.map_or(NULL_DEVICE_ID.to_string(), |d| d.id.clone()))
+                };
+                draft.input = request
+                    .input
                     .clone()
-                    .or_else(|| stream.map(|s| s.device_id.clone()));
+                    .or_else(|| running(stream.and_then(|s| s.input_device.as_ref())));
+                draft.output = request
+                    .output
+                    .clone()
+                    .or_else(|| running(stream.and_then(|s| s.output_device.as_ref())));
                 draft.sample_rate = request.sample_rate.or(stream.map(|s| s.sample_rate));
                 draft.buffer_size = request.buffer_size.or(stream.map(|s| s.buffer_size));
+                draft.threads = request.threads;
             }
-            let selected = devices
-                .iter()
-                .find(|d| Some(&d.id) == draft.device.as_ref());
+            let find = |id: &Option<String>| {
+                devices
+                    .iter()
+                    .find(|d| Some(&d.id) == id.as_ref() && d.id != NULL_DEVICE_ID)
+            };
+            let (input_device, output_device) = (find(&draft.input), find(&draft.output));
+            let null_device = devices.iter().find(|d| d.id == NULL_DEVICE_ID);
+            let chosen: Vec<&DeviceInfo> = match (input_device, output_device) {
+                (None, None) => null_device.into_iter().collect(),
+                (a, b) => a.into_iter().chain(b).collect(),
+            };
+            let rates = shared_rates(&chosen);
+            let buffer_range = shared_buffer_range(&chosen);
 
             match stream {
                 Some(stream) if stream.device_id == NULL_DEVICE_ID => {
@@ -256,12 +335,13 @@ pub fn audio_settings_window(
                         });
                         ui.label(
                             RichText::new(format!(
-                                "{} Hz · {} · {} in / {} out · round trip {:.1} ms",
+                                "{} Hz · {} · {} in / {} out · round trip {:.1} ms · {}",
                                 stream.sample_rate,
                                 buffer_label(stream.buffer_size, stream.sample_rate),
                                 stream.inputs,
                                 stream.outputs,
-                                stream.round_trip_ms()
+                                stream.round_trip_ms(),
+                                cores_label(stream.threads)
                             ))
                             .color(theme::INK_SOFT),
                         );
@@ -283,35 +363,85 @@ pub fn audio_settings_window(
                     .num_columns(2)
                     .spacing([16.0, 10.0])
                     .show(ui, |ui| {
-                        ui.label("Device");
-                        ComboBox::from_id_salt("device")
-                            .width(270.0)
-                            .selected_text(selected.map_or("Choose a device", |d| d.name.as_str()))
-                            .show_ui(ui, |ui| {
-                                for device in devices {
-                                    let label = format!(
-                                        "{}   ·   {} in / {} out",
-                                        device.name, device.inputs, device.outputs
-                                    );
+                        for (label, salt, inputs) in
+                            [("Input", "input", true), ("Output", "output", false)]
+                        {
+                            ui.label(label);
+                            let current = if inputs { &draft.input } else { &draft.output };
+                            let shown = match find(current) {
+                                Some(device) => device.name.clone(),
+                                None => "None".to_string(),
+                            };
+                            let mut picked: Option<String> = None;
+                            ComboBox::from_id_salt(salt)
+                                .width(270.0)
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    let none = current.as_deref() == Some(NULL_DEVICE_ID)
+                                        || find(current).is_none();
                                     if ui
-                                        .selectable_label(
-                                            draft.device.as_ref() == Some(&device.id),
-                                            label,
-                                        )
+                                        .selectable_label(none, "None")
+                                        .on_hover_text(if inputs {
+                                            "No inputs: chains are fed by generators only"
+                                        } else {
+                                            "No outputs: nothing is heard"
+                                        })
                                         .clicked()
                                     {
-                                        draft.device = Some(device.id.clone());
-                                        // Keep the settings if the new device
-                                        // supports them, else take its own.
-                                        if !draft.sample_rate.is_some_and(|r| {
-                                            device.sample_rates.iter().any(|s| (s - r).abs() < 0.5)
-                                        }) {
-                                            draft.sample_rate = Some(device.sample_rate);
+                                        picked = Some(NULL_DEVICE_ID.to_string());
+                                    }
+                                    for device in devices.iter().filter(|d| {
+                                        d.id != NULL_DEVICE_ID
+                                            && if inputs { d.inputs > 0 } else { d.outputs > 0 }
+                                    }) {
+                                        let channels = if inputs {
+                                            device.inputs
+                                        } else {
+                                            device.outputs
+                                        };
+                                        let label = format!(
+                                            "{}   ·   {channels} {}",
+                                            device.name,
+                                            if inputs { "in" } else { "out" }
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                current.as_ref() == Some(&device.id),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            picked = Some(device.id.clone());
                                         }
                                     }
+                                });
+                            if let Some(id) = picked {
+                                if inputs {
+                                    draft.input = Some(id);
+                                } else {
+                                    draft.output = Some(id);
                                 }
-                            });
-                        ui.end_row();
+                                // Keep the rate if the devices now chosen can
+                                // all run at it, else take one they can.
+                                let chosen: Vec<&DeviceInfo> =
+                                    [find(&draft.input), find(&draft.output)]
+                                        .into_iter()
+                                        .flatten()
+                                        .collect();
+                                let rates = shared_rates(&chosen);
+                                if !draft
+                                    .sample_rate
+                                    .is_some_and(|r| rates.iter().any(|s| (s - r).abs() < 0.5))
+                                {
+                                    let clock = find(&draft.output).or(find(&draft.input));
+                                    draft.sample_rate = clock
+                                        .map(|d| d.sample_rate)
+                                        .filter(|r| rates.iter().any(|s| (s - r).abs() < 0.5))
+                                        .or_else(|| rates.first().copied());
+                                }
+                            }
+                            ui.end_row();
+                        }
 
                         ui.label("Sample rate");
                         ComboBox::from_id_salt("sample-rate")
@@ -322,9 +452,7 @@ pub fn audio_settings_window(
                                     .map_or("Choose a rate".to_string(), |r| format!("{r:.0} Hz")),
                             )
                             .show_ui(ui, |ui| {
-                                for rate in
-                                    selected.map(|d| d.sample_rates.as_slice()).unwrap_or(&[])
-                                {
+                                for rate in &rates {
                                     if ui
                                         .selectable_label(
                                             draft
@@ -337,12 +465,15 @@ pub fn audio_settings_window(
                                         draft.sample_rate = Some(*rate);
                                     }
                                 }
+                                if rates.is_empty() {
+                                    ui.label(kit::hint("These two devices share no sample rate"));
+                                }
                             });
                         ui.end_row();
 
                         ui.label("Buffer size");
                         ui.vertical(|ui| {
-                            let range = selected.map_or((16, 4096), |d| d.buffer_size_range);
+                            let range = buffer_range;
                             let rate = draft.sample_rate.unwrap_or(48_000.0).max(1.0);
                             ComboBox::from_id_salt("buffer-size")
                                 .width(270.0)
@@ -372,14 +503,127 @@ pub fn audio_settings_window(
                             ));
                         });
                         ui.end_row();
+
+                        ui.label("Cores");
+                        ui.vertical(|ui| {
+                            let automatic = olh_audio::cores::automatic_threads();
+                            let performance = olh_audio::cores::performance_cores();
+                            let automatic_text = automatic_label(automatic, performance);
+                            ComboBox::from_id_salt("cores")
+                                .width(270.0)
+                                .selected_text(match draft.threads {
+                                    None => automatic_text.clone(),
+                                    Some(n) => cores_choice(n),
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(draft.threads.is_none(), automatic_text)
+                                        .clicked()
+                                    {
+                                        draft.threads = None;
+                                    }
+                                    for n in 1..=olh_audio::cores::max_threads() {
+                                        if ui
+                                            .selectable_label(
+                                                draft.threads == Some(n),
+                                                cores_choice(n),
+                                            )
+                                            .clicked()
+                                        {
+                                            draft.threads = Some(n);
+                                        }
+                                    }
+                                });
+                            ui.add(
+                                Label::new(kit::hint(if performance.is_some() {
+                                    "Chains that do not feed each other are processed at \
+                                     the same time, each on a core of its own. Automatic \
+                                     uses one per performance core."
+                                } else {
+                                    "Chains that do not feed each other are processed at \
+                                     the same time, each on a core of its own."
+                                }))
+                                .wrap(),
+                            );
+                        });
+                        ui.end_row();
                     });
             });
 
+            if input_device.is_some() || output_device.is_some() {
+                let rate = draft
+                    .sample_rate
+                    .or(output_device.or(input_device).map(|d| d.sample_rate))
+                    .unwrap_or(48_000.0);
+                let buffer = draft
+                    .buffer_size
+                    .or(output_device.or(input_device).map(|d| d.buffer_size))
+                    .unwrap_or(512);
+                // What is running is what the driver reported when it
+                // started; anything else is worked out from what it reports
+                // now, with the buffer chosen above. Each direction is its
+                // own device's.
+                let id_of = |d: Option<&olh_audio::DeviceRef>| {
+                    d.map_or(NULL_DEVICE_ID.to_string(), |d| d.id.clone())
+                };
+                let running = stream.filter(|s| {
+                    Some(id_of(s.input_device.as_ref())) == draft.input
+                        && Some(id_of(s.output_device.as_ref())) == draft.output
+                        && s.buffer_size == buffer
+                        && (s.sample_rate - rate).abs() < 0.5
+                });
+                let (input, output) = match running {
+                    Some(s) => (s.input_latency, s.output_latency),
+                    None => (
+                        input_device
+                            .map_or_else(Default::default, |d| d.input_latency.with_buffer(buffer)),
+                        output_device.map_or_else(Default::default, |d| {
+                            d.output_latency.with_buffer(buffer)
+                        }),
+                    ),
+                };
+                let round_trip = f64::from(input.total() + output.total()) / rate.max(1.0) * 1000.0;
+                kit::section(ui, "Latency", |ui| {
+                    ui.label(
+                        RichText::new(format!("Round trip {round_trip:.2} ms"))
+                            .font(theme::mono_medium(theme::SIZE_BODY))
+                            .color(theme::INK),
+                    );
+                    ui.scope(|ui| {
+                        super::top_bar::latency_parts_grid(
+                            ui,
+                            "audio-latency",
+                            input,
+                            output,
+                            rate,
+                        );
+                    });
+                    ui.add(
+                        Label::new(kit::hint(if running.is_some() {
+                            "As the driver reports it. Plugins add to this; each chain says \
+                             how much."
+                        } else {
+                            "With the settings above, from what the driver reports now. \
+                             Plugins add to this."
+                        }))
+                        .wrap(),
+                    );
+                });
+            }
+
+            let two_devices = matches!(
+                (input_device, output_device),
+                (Some(a), Some(b)) if a.id != b.id
+            );
             ui.add(
-                Label::new(kit::hint(
-                    "Input and output use the same device. To combine two devices, create \
-                     an Aggregate Device in Audio MIDI Setup and choose it here.",
-                ))
+                Label::new(kit::hint(if two_devices {
+                    "Two devices: they run together, clocked by the output, with the input \
+                     kept in step with it. Keeping in step can add a little latency the \
+                     figures above do not show; one interface for both is best for a show."
+                } else {
+                    "Input and output can be different devices: they are combined while \
+                     audio runs, clocked by the output."
+                }))
                 .wrap(),
             );
             ui.add_space(10.0);
@@ -387,15 +631,16 @@ pub fn audio_settings_window(
                 if Pill::new("Apply")
                     .kind(Kind::Signal)
                     .min_width(88.0)
-                    .enabled(draft.device.is_some())
                     .show(ui)
                     .on_hover_text("Restart audio with these settings. Sound stops for a moment.")
                     .clicked()
                 {
                     actions.push(Action::ApplyAudioSettings(StreamRequest {
-                        device: draft.device.clone(),
+                        input: draft.input.clone(),
+                        output: draft.output.clone(),
                         sample_rate: draft.sample_rate,
                         buffer_size: draft.buffer_size,
+                        threads: draft.threads,
                     }));
                 }
                 if Pill::new("Refresh devices")
@@ -423,6 +668,7 @@ pub fn routing_window(
     ctx: &egui::Context,
     chains: &[ChainView],
     routes: &[Route],
+    timing: &Timing,
     hardware: HardwareView,
     state: &mut UiState,
     actions: &mut Vec<Action>,
@@ -497,7 +743,8 @@ pub fn routing_window(
                 Label::new(kit::hint(
                     "Rows are sources, columns are destinations. Several sources into one \
                      destination are summed. Chain outputs are taken after the output \
-                     gain. A key is a plugin's sidechain.",
+                     gain. A key is a plugin's sidechain. A figure under a light is how \
+                     many milliseconds latency compensation holds that route back.",
                 ))
                 .wrap(),
             );
@@ -549,8 +796,19 @@ pub fn routing_window(
                                     }
                                     let connected =
                                         routes.iter().any(|r| r.from == from && r.to == to);
-                                    if route_cell(ui, connected, &source.label, &destination.label)
-                                    {
+                                    let delay = if connected {
+                                        timing.route_delay(from, to)
+                                    } else {
+                                        0
+                                    };
+                                    let cell = Cell {
+                                        connected,
+                                        from: &source.label,
+                                        to: &destination.label,
+                                        delay,
+                                        sample_rate: hardware.sample_rate,
+                                    };
+                                    if route_cell(ui, cell) {
                                         actions.push(Action::ToggleRoute(from, to));
                                     }
                                 }
@@ -590,9 +848,34 @@ fn column_heading(ui: &mut Ui, label: &str, height: f32) {
     response.on_hover_text(label);
 }
 
-/// One crossing in the matrix: lit when the route exists. Returns true when
-/// it was clicked.
-fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
+/// One crossing of the routing matrix.
+struct Cell<'a> {
+    connected: bool,
+    from: &'a str,
+    to: &'a str,
+    /// Samples latency compensation holds the route back by.
+    delay: u32,
+    sample_rate: f64,
+}
+
+/// A compensation delay as a matrix cell writes it: `+0.35`, in
+/// milliseconds.
+pub fn delay_figure(samples: u32, sample_rate: f64) -> String {
+    let text = latency_text(samples, sample_rate);
+    format!("+{}", text.strip_suffix(" ms").unwrap_or(&text))
+}
+
+/// One crossing in the matrix: lit when the route exists, with the delay
+/// latency compensation gives it under the light. Returns true when it was
+/// pressed.
+fn route_cell(ui: &mut Ui, cell: Cell<'_>) -> bool {
+    let Cell {
+        connected,
+        from,
+        to,
+        delay,
+        sample_rate,
+    } = cell;
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(theme::TOUCH), Sense::click());
     let name = format!("{from} to {to}");
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, connected, &name));
@@ -619,7 +902,16 @@ fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
                 StrokeKind::Inside,
             );
         }
-        if connected {
+        if connected && delay > 0 {
+            kit::paint_led(ui, rect.center() - egui::vec2(0.0, 7.0), Led::On);
+            ui.painter().text(
+                rect.center() + egui::vec2(0.0, 9.0),
+                egui::Align2::CENTER_CENTER,
+                delay_figure(delay, sample_rate),
+                theme::mono(theme::SIZE_MIN),
+                theme::INK_SOFT,
+            );
+        } else if connected {
             kit::paint_led(ui, rect.center(), Led::On);
         } else if hovered {
             ui.painter()
@@ -627,10 +919,14 @@ fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
         }
     }
     response
-        .on_hover_text(if connected {
-            format!("{from} → {to} · press to disconnect")
-        } else {
-            format!("Connect {from} → {to}")
+        .on_hover_text(match (connected, delay) {
+            (true, 0) => format!("{from} → {to} · press to disconnect"),
+            (true, _) => format!(
+                "{from} → {to}, held back {} to meet the slower signals there · press to \
+                 disconnect",
+                latency_text(delay, sample_rate)
+            ),
+            (false, _) => format!("Connect {from} → {to}"),
         })
         .clicked()
 }
@@ -806,6 +1102,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn core_counts_read_naturally() {
+        assert_eq!(cores_label(1), "1 core");
+        assert_eq!(cores_label(4), "4 cores");
+        assert_eq!(cores_choice(1), "1 core · one chain at a time");
+        assert_eq!(cores_choice(6), "6 cores");
+        assert_eq!(
+            automatic_label(4, Some(4)),
+            "Automatic · 4 performance cores"
+        );
+        assert_eq!(
+            automatic_label(1, Some(1)),
+            "Automatic · 1 performance core"
+        );
+        // Capped below the performance cores, or no two kinds of core.
+        assert_eq!(automatic_label(2, Some(4)), "Automatic · 2 cores");
+        assert_eq!(automatic_label(8, None), "Automatic · 8 cores");
+    }
+
+    fn device(id: &str, rates: &[f64], buffers: (u32, u32)) -> DeviceInfo {
+        DeviceInfo {
+            id: id.into(),
+            name: id.into(),
+            inputs: 2,
+            outputs: 2,
+            sample_rates: rates.to_vec(),
+            buffer_size_range: buffers,
+            sample_rate: rates[0],
+            buffer_size: buffers.0,
+            is_default_input: false,
+            is_default_output: false,
+            input_latency: Default::default(),
+            output_latency: Default::default(),
+        }
+    }
+
+    #[test]
+    fn two_devices_are_offered_what_both_can_do() {
+        let mic = device("mic", &[44_100.0, 48_000.0], (16, 512));
+        let speakers = device("speakers", &[48_000.0, 96_000.0], (64, 4096));
+        assert_eq!(shared_rates(&[&mic, &speakers]), [48_000.0]);
+        assert_eq!(shared_buffer_range(&[&mic, &speakers]), (64, 512));
+        // One device offers all it has.
+        assert_eq!(shared_rates(&[&speakers]), [48_000.0, 96_000.0]);
+        assert_eq!(shared_buffer_range(&[&mic]), (16, 512));
+        // Nothing in common is nothing, not a crash.
+        let odd = device("odd", &[22_050.0], (8192, 8192));
+        assert!(shared_rates(&[&mic, &odd]).is_empty());
+        let (low, high) = shared_buffer_range(&[&mic, &odd]);
+        assert!(low <= high);
+        assert!(shared_rates(&[]).is_empty());
+    }
+
+    #[test]
     fn buffer_sizes_come_with_the_time_they_last() {
         assert_eq!(buffer_label(512, 48_000.0), "512 samples · 10.7 ms");
         assert_eq!(buffer_label(64, 44_100.0), "64 samples · 1.5 ms");
@@ -819,6 +1168,14 @@ mod tests {
         assert!(column_heading_height(12) > column_heading_height(5));
         // A very long name is cut short rather than pushing the grid down.
         assert_eq!(column_heading_height(80), 124.0);
+    }
+
+    #[test]
+    fn a_compensation_delay_fits_in_a_matrix_cell() {
+        assert_eq!(delay_figure(16, 48_000.0), "+0.33");
+        assert_eq!(delay_figure(2048, 44_100.0), "+46.4");
+        assert_eq!(delay_figure(9600, 48_000.0), "+200");
+        assert!(delay_figure(2048, 44_100.0).len() <= 5);
     }
 
     #[test]

@@ -111,6 +111,9 @@ pub struct Columns {
     pub sums: Vec<f32>,
     /// Number of points that contributed to each column (0 = no data).
     pub counts: Vec<u32>,
+    /// Largest share of audio processed on an efficiency core per column
+    /// (0 where none, or where that is not known).
+    pub efficiency: Vec<f32>,
     /// Worst block anywhere in view.
     pub visible_peak: f32,
 }
@@ -131,6 +134,7 @@ pub fn fold<'a>(
         peaks: vec![0.0; columns],
         sums: vec![0.0; columns],
         counts: vec![0; columns],
+        efficiency: vec![0.0; columns],
         visible_peak: 0.0,
     };
     if columns == 0 || span <= 0.0 {
@@ -147,9 +151,26 @@ pub fn fold<'a>(
             folded.peaks[column] = folded.peaks[column].max(point.peak);
             folded.sums[column] += point.average;
             folded.counts[column] += 1;
+            if let Some(share) = point.efficiency {
+                folded.efficiency[column] = folded.efficiency[column].max(share);
+            }
         }
     }
     folded
+}
+
+/// What the efficiency-core figure means.
+const EFFICIENCY_HELP: &str = "Audio is processed on performance cores. macOS chooses the \
+     core; this is the share of the audio that ran, in part or entirely, on an efficiency \
+     core. A peak that lines up with the marks under the graph is worth a look.";
+
+/// How much audio ran on an efficiency core, in words.
+pub fn efficiency_text(share: f32) -> String {
+    if share <= 0.0 {
+        "Performance cores only".to_string()
+    } else {
+        format!("Efficiency cores {}", percent(share))
+    }
 }
 
 /// Colour of a load: plain while there is headroom, so that the stretches
@@ -197,17 +218,21 @@ pub fn to_csv<'a>(
         .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut csv = String::from("time,average_percent,peak_percent,event\n");
+    let mut csv =
+        String::from("time,average_percent,peak_percent,efficiency_cores_percent,event\n");
     for (time, row) in rows {
         match row {
             Row::Point(point) => csv.push_str(&format!(
-                "{},{:.2},{:.2},\n",
+                "{},{:.2},{:.2},{},\n",
                 stamp(time),
                 point.average * 100.0,
-                point.peak * 100.0
+                point.peak * 100.0,
+                point
+                    .efficiency
+                    .map_or(String::new(), |e| format!("{:.1}", e * 100.0))
             )),
             Row::Marker(marker) => csv.push_str(&format!(
-                "{},,,\"{}\"\n",
+                "{},,,,\"{}\"\n",
                 stamp(time),
                 marker.label.replace('"', "\"\"")
             )),
@@ -323,6 +348,10 @@ pub fn timeline_panel(
                         .color(theme::INK),
                     );
                 }
+                if let Some(share) = summary.efficiency {
+                    ui.label(kit::hint(efficiency_text(share)))
+                        .on_hover_text(EFFICIENCY_HELP);
+                }
             }
             None => {
                 ui.label(kit::hint("Nothing recorded in this stretch"));
@@ -410,6 +439,7 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
         peaks,
         sums,
         counts,
+        efficiency,
         visible_peak,
     } = fold(
         history.range(start, end + BUCKET_SECONDS),
@@ -502,6 +532,22 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
         );
     }
 
+    // --- stretches with audio on an efficiency core: a mark along the
+    // floor, so a peak above one stands out.
+    for (column, share) in efficiency.iter().enumerate() {
+        if *share > 0.0 {
+            let x = plot.left() + column as f32;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(x, plot.bottom() - 3.0),
+                    egui::pos2(x + 1.0, plot.bottom()),
+                ),
+                0.0,
+                theme::CAUTION,
+            );
+        }
+    }
+
     // --- events.
     let mut hovered_marker: Option<&LoadMarker> = None;
     for marker in history.markers_in(start, end) {
@@ -553,6 +599,12 @@ fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64
                 percent(sums[column] / counts[column] as f32),
                 percent(peaks[column])
             ));
+            if efficiency[column] > 0.0 {
+                text.push_str(&format!(
+                    "   efficiency cores {}",
+                    percent(efficiency[column])
+                ));
+            }
         }
         if let Some(marker) = hovered_marker {
             text.push_str(&format!("   ·   {}", marker.label));
@@ -635,6 +687,7 @@ mod tests {
                 time: from + (i + 1) as f64 * BUCKET_SECONDS,
                 average,
                 peak,
+                efficiency: None,
             })
             .collect()
     }
@@ -696,17 +749,48 @@ mod tests {
     }
 
     #[test]
+    fn efficiency_core_time_reads_naturally_and_folds_to_its_worst() {
+        assert_eq!(efficiency_text(0.0), "Performance cores only");
+        assert_eq!(efficiency_text(0.25), "Efficiency cores 25 %");
+        let points = [
+            LoadPoint {
+                time: 9.5,
+                average: 0.1,
+                peak: 0.1,
+                efficiency: Some(0.5),
+            },
+            LoadPoint {
+                time: 9.6,
+                average: 0.1,
+                peak: 0.1,
+                efficiency: Some(0.1),
+            },
+            LoadPoint {
+                time: 10.5,
+                average: 0.1,
+                peak: 0.1,
+                efficiency: None,
+            },
+        ];
+        // One column a second: the worst share in each, none where unknown.
+        let folded = fold(points.iter(), 9.0, 2.0, 2);
+        assert_eq!(folded.efficiency, vec![0.5, 0.0]);
+    }
+
+    #[test]
     fn csv_interleaves_measurements_and_events() {
         let points = [
             LoadPoint {
                 time: 1_000_000.1,
                 average: 0.125,
                 peak: 0.5,
+                efficiency: None,
             },
             LoadPoint {
                 time: 1_000_002.0,
                 average: 0.25,
                 peak: 1.2,
+                efficiency: Some(0.25),
             },
         ];
         let markers = [LoadMarker {
@@ -716,15 +800,19 @@ mod tests {
         }];
         let csv = to_csv(points.iter(), markers.iter());
         let lines: Vec<&str> = csv.lines().collect();
-        assert_eq!(lines[0], "time,average_percent,peak_percent,event");
+        assert_eq!(
+            lines[0],
+            "time,average_percent,peak_percent,efficiency_cores_percent,event"
+        );
         assert_eq!(lines.len(), 4);
-        assert!(lines[1].ends_with(",12.50,50.00,"), "{}", lines[1]);
+        // Not known: left empty.
+        assert!(lines[1].ends_with(",12.50,50.00,,"), "{}", lines[1]);
         assert!(
-            lines[2].ends_with(",,,\"Cue 1: the \"\"big\"\" one\""),
+            lines[2].ends_with(",,,,\"Cue 1: the \"\"big\"\" one\""),
             "{}",
             lines[2]
         );
-        assert!(lines[3].ends_with(",25.00,120.00,"), "{}", lines[3]);
+        assert!(lines[3].ends_with(",25.00,120.00,25.0,"), "{}", lines[3]);
         // Every row starts with a full local timestamp.
         for line in &lines[1..] {
             let stamp = line.split(',').next().unwrap();

@@ -344,6 +344,7 @@ mod tests {
             processing_time: time_ms / 1000.0,
             processing_peak: peak_ms / 1000.0,
             buffer_time: buffer,
+            threads: 1,
             frames_processed: 0,
         }
     }

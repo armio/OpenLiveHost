@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use olh_core::RtProcessor;
 
-use crate::{AudioStream, DeviceInfo, StreamInfo, StreamRequest, NULL_DEVICE_ID};
+use crate::{cores, AudioStream, DeviceInfo, Latency, StreamInfo, StreamRequest, NULL_DEVICE_ID};
 
 const NAME: &str = "No audio device";
 const CHANNELS: usize = 2;
@@ -29,6 +29,16 @@ pub fn device_info() -> DeviceInfo {
         buffer_size: DEFAULT_BUFFER,
         is_default_input: false,
         is_default_output: false,
+        input_latency: buffer_only(DEFAULT_BUFFER),
+        output_latency: buffer_only(DEFAULT_BUFFER),
+    }
+}
+
+/// The null driver has no converters and no device: only its buffer.
+fn buffer_only(buffer: u32) -> Latency {
+    Latency {
+        buffer,
+        ..Latency::default()
     }
 }
 
@@ -46,18 +56,23 @@ pub fn prepare(request: &StreamRequest) -> (StreamInfo, Prepared) {
     let info = StreamInfo {
         device_id: NULL_DEVICE_ID.to_string(),
         device_name: NAME.to_string(),
+        input_device: None,
+        output_device: None,
         sample_rate,
         buffer_size,
         inputs: CHANNELS,
         outputs: CHANNELS,
-        input_latency: buffer_size,
-        output_latency: buffer_size,
+        input_latency: buffer_only(buffer_size),
+        output_latency: buffer_only(buffer_size),
+        threads: cores::threads_for(request.threads, None),
     };
     (info, Prepared)
 }
 
 impl Prepared {
-    pub fn start(self, info: StreamInfo, processor: RtProcessor) -> NullStream {
+    pub fn start(self, info: StreamInfo, mut processor: RtProcessor) -> NullStream {
+        processor.set_core_probe(cores::core_probe());
+        processor.start_helpers(info.threads.saturating_sub(1), None);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let frames = info.buffer_size as usize;
