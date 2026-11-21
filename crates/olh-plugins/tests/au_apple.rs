@@ -384,7 +384,7 @@ fn a_second_input_bus_is_fed_as_the_sidechain() {
     for key_channels in [width, 1] {
         let keyed = ActivateConfig {
             sidechain_channels: key_channels,
-input_channels: key_channels,
+            input_channels: key_channels,
             ..config(2)
         };
         let mut processor = instance
@@ -425,7 +425,7 @@ fn asking_an_effect_for_a_sidechain_it_may_not_have_is_harmless() {
         // Asking for one anyway still renders.
         let keyed = ActivateConfig {
             sidechain_channels: 2,
-input_channels: 2,
+            input_channels: 2,
             ..config(2)
         };
         let mut processor = instance.activate(&keyed).expect("activate");

@@ -1584,7 +1584,9 @@ impl Engine {
             let plan = self.chains[ci].plan();
             for (slot, place) in self.chains[ci].slots.iter_mut().zip(plan) {
                 if slot.instance.is_some() {
-                    slot.error = place.err().map(|problem| format!("Not running: it {problem}"));
+                    slot.error = place
+                        .err()
+                        .map(|problem| format!("Not running: it {problem}"));
                 }
             }
             return;
@@ -1692,9 +1694,9 @@ impl Engine {
         let slot = &mut self.chains[ti].slots[index];
         slot.probe_sidechain(width);
         let keys = slot.sidechain_inputs as u32;
-        self.routes.retain(|r| {
-            !matches!(r.to, Dest::Sidechain { slot, channel } if slot == id && channel >= keys)
-        });
+        self.routes.retain(
+            |r| !matches!(r.to, Dest::Sidechain { slot, channel } if slot == id && channel >= keys),
+        );
         self.sync_sidechains();
         self.modified = true;
         self.commit();

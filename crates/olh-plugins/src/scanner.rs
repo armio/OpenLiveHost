@@ -86,11 +86,14 @@ enum Report {
     },
     /// It starts loading the plugin `id` to ask its widths.
     Asking { task: usize, id: String },
-    /// What plugin `id` answered (`None`: it did not say).
+    /// What plugin `id` answered (`None`: it did not say): the widths it
+    /// runs at, and whether it takes one channel in and gives two out.
     Widths {
         task: usize,
         id: String,
         widths: Option<Widths>,
+        #[serde(default)]
+        widens: Option<bool>,
     },
     /// Plugin `id`, or the whole task if `None`, failed.
     Failed {
@@ -176,10 +179,12 @@ fn ask(loader: &mut HostLoader, reports: &mut Reports, task: usize, plugin: &Plu
     match loader.instantiate(plugin) {
         Ok(mut instance) => {
             let widths = instance.channel_widths();
+            let widens = instance.widens();
             reports.send(&Report::Widths {
                 task,
                 id: plugin.id.clone(),
                 widths,
+                widens,
             });
         }
         Err(err) => reports.send(&Report::Failed {
@@ -450,6 +455,7 @@ enum Outcome {
     Widths {
         plugin: PluginDescriptor,
         widths: Option<Widths>,
+        widens: Option<bool>,
     },
     /// A bundle or plugin could not be looked at.
     Failed {
@@ -698,9 +704,18 @@ impl<'a> Batch<'a> {
                     self.asking = Some((task, id));
                 }
             }
-            Report::Widths { task, id, widths } => {
+            Report::Widths {
+                task,
+                id,
+                widths,
+                widens,
+            } => {
                 if let Some(plugin) = self.plugin(task, &id) {
-                    send(Outcome::Widths { plugin, widths });
+                    send(Outcome::Widths {
+                        plugin,
+                        widths,
+                        widens,
+                    });
                     self.answered.insert((task, id));
                     self.asking = None;
                 }
@@ -920,6 +935,9 @@ impl<'a> Collector<'a> {
         let mut plugins = installed;
         plugins.extend(vst3.bundles.iter().flat_map(|b| b.plugins.iter().cloned()));
         for plugin in &mut plugins {
+            if plugin.widens.is_none() {
+                plugin.widens = widths.get_widens(plugin);
+            }
             if plugin.widths.is_none() {
                 plugin.widths = widths.get(plugin);
             }
@@ -944,7 +962,8 @@ impl<'a> Collector<'a> {
     }
 
     /// Everything to look at: new and changed bundles, then the plugins
-    /// that have not said which widths they take.
+    /// that have not said which widths they take, or whether they widen mono
+    /// to stereo.
     fn tasks(&self) -> VecDeque<Task> {
         let mut tasks: VecDeque<Task> = self
             .bundles
@@ -954,7 +973,9 @@ impl<'a> Collector<'a> {
         tasks.extend(
             self.plugins
                 .iter()
-                .filter(|p| p.widths.is_none() && p.format != PluginFormat::Builtin)
+                .filter(|p| {
+                    (p.widths.is_none() || p.widens.is_none()) && p.format != PluginFormat::Builtin
+                })
                 // Those in bundles about to be loaded are asked then.
                 .filter(|p| !(p.format == PluginFormat::Vst3 && self.bundles.contains(&p.path)))
                 .map(|plugin| Task::Probe {
@@ -985,18 +1006,29 @@ impl<'a> Collector<'a> {
                 });
                 self.save_vst3();
             }
-            Outcome::Widths { plugin, widths } => {
+            Outcome::Widths {
+                plugin,
+                widths,
+                widens,
+            } => {
                 self.looked_at += 1;
-                let Some(widths) = widths else { return };
                 for listed in self.plugins.iter_mut().filter(|p| p.same_plugin(&plugin)) {
-                    listed.widths = Some(widths);
+                    listed.widths = widths.or(listed.widths);
+                    listed.widens = widens.or(listed.widens);
                 }
-                if plugin.format != PluginFormat::Builtin {
+                if plugin.format == PluginFormat::Builtin || (widths.is_none() && widens.is_none())
+                {
+                    return;
+                }
+                if let Some(widths) = widths {
                     self.widths.insert(&plugin, widths);
-                    self.widths_dirty = true;
-                    if self.widths_saved.elapsed() > Duration::from_millis(500) {
-                        self.save_widths();
-                    }
+                }
+                if let Some(widens) = widens {
+                    self.widths.insert_widens(&plugin, widens);
+                }
+                self.widths_dirty = true;
+                if self.widths_saved.elapsed() > Duration::from_millis(500) {
+                    self.save_widths();
                 }
             }
             Outcome::Failed {
@@ -1071,6 +1103,7 @@ mod tests {
             path: PathBuf::from(format!("/plugins/{id}.vst3")),
             is_instrument: false,
             widths: None,
+            widens: None,
         }
     }
 
@@ -1142,6 +1175,7 @@ mod tests {
                     task: 0,
                     id: "a".into(),
                     widths: Some(widths),
+                    widens: None,
                 },
                 Report::End { task: 0 },
                 Report::Start { task: 1 },
@@ -1162,7 +1196,8 @@ mod tests {
         assert!(rest.is_empty());
         assert!(outcomes.contains(&Outcome::Widths {
             plugin: plugin("a"),
-            widths: Some(widths)
+            widths: Some(widths),
+            widens: None
         }));
         assert_eq!(
             failures(&outcomes),
@@ -1185,6 +1220,7 @@ mod tests {
                     task: 0,
                     id: "a".into(),
                     widths: None,
+                    widens: None,
                 },
                 Report::End { task: 0 },
                 Report::Start { task: 1 },
@@ -1228,6 +1264,7 @@ mod tests {
                     task: 0,
                     id: "x".into(),
                     widths: Some(Widths::of([2])),
+                    widens: None,
                 },
                 Report::Asking {
                     task: 0,

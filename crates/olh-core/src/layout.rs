@@ -280,29 +280,54 @@ mod tests {
         let mono = [caps(1, Some(&[1, 2]), None), caps(2, Some(&[1, 2]), None)];
         // A stereo-only plugin put in the mono part becomes the point.
         let stereo = caps(9, Some(&[2]), None);
-        assert_eq!(point_after_insert(&mono, shape, None, &stereo, 1), Some(SlotId(9)));
-        assert_eq!(point_after_insert(&mono, shape, None, &stereo, 2), Some(SlotId(9)));
+        assert_eq!(
+            point_after_insert(&mono, shape, None, &stereo, 1),
+            Some(SlotId(9))
+        );
+        assert_eq!(
+            point_after_insert(&mono, shape, None, &stereo, 2),
+            Some(SlotId(9))
+        );
         // One that runs mono stays mono, unless it widens and goes at the
         // end of a chain that is mono all the way.
         let either = caps(9, Some(&[1, 2]), None);
         assert_eq!(point_after_insert(&mono, shape, None, &either, 2), None);
         let widener = caps(9, Some(&[1, 2]), Some(true));
-        assert_eq!(point_after_insert(&mono, shape, None, &widener, 2), Some(SlotId(9)));
+        assert_eq!(
+            point_after_insert(&mono, shape, None, &widener, 2),
+            Some(SlotId(9))
+        );
         assert_eq!(point_after_insert(&mono, shape, None, &widener, 1), None);
         // After the point, a plugin goes stereo and the point stays.
         let marked = Some(SlotId(1));
         assert_eq!(point_after_insert(&mono, shape, marked, &stereo, 2), marked);
         // Before an existing point, a stereo-only one moves the point up.
-        assert_eq!(point_after_insert(&mono, shape, Some(SlotId(2)), &stereo, 1), Some(SlotId(9)));
+        assert_eq!(
+            point_after_insert(&mono, shape, Some(SlotId(2)), &stereo, 1),
+            Some(SlotId(9))
+        );
         // An even chain has no point.
-        assert_eq!(point_after_insert(&mono, Shape::even(2), None, &stereo, 0), None);
+        assert_eq!(
+            point_after_insert(&mono, Shape::even(2), None, &stereo, 0),
+            None
+        );
     }
 
     #[test]
     fn removing_the_stereo_point_passes_it_on() {
-        let slots = [caps(1, None, None), caps(2, None, None), caps(3, None, None)];
-        assert_eq!(point_after_remove(&slots, Some(SlotId(2)), SlotId(2)), Some(SlotId(3)));
+        let slots = [
+            caps(1, None, None),
+            caps(2, None, None),
+            caps(3, None, None),
+        ];
+        assert_eq!(
+            point_after_remove(&slots, Some(SlotId(2)), SlotId(2)),
+            Some(SlotId(3))
+        );
         assert_eq!(point_after_remove(&slots, Some(SlotId(3)), SlotId(3)), None);
-        assert_eq!(point_after_remove(&slots, Some(SlotId(3)), SlotId(1)), Some(SlotId(3)));
+        assert_eq!(
+            point_after_remove(&slots, Some(SlotId(3)), SlotId(1)),
+            Some(SlotId(3))
+        );
     }
 }

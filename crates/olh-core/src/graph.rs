@@ -740,7 +740,11 @@ impl Graph {
                 widen(&rt.mono, &mut rt.buffer);
                 widened = true;
             }
-            let buffer = if widened { &mut rt.buffer } else { &mut rt.mono };
+            let buffer = if widened {
+                &mut rt.buffer
+            } else {
+                &mut rt.mono
+            };
             slot.shared
                 .process(buffer, &slot.sidechain, chain_bypass, &block);
         }

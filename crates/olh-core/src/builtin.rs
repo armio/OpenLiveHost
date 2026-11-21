@@ -1022,7 +1022,6 @@ mod tests {
         let mut proc = inst
             .activate(&ActivateConfig {
                 sidechain_channels: 1,
-input_channels: 1,
                 ..config(2)
             })
             .unwrap();

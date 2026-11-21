@@ -550,7 +550,6 @@ fn a_sidechain_reaches_the_plugin_only_while_it_is_switched_on() {
     // On, mono: the test plugin adds its key to its output.
     let keyed = ActivateConfig {
         sidechain_channels: 1,
-input_channels: 1,
         ..config(2)
     };
     let mut processor = instance.activate(&keyed).unwrap();
@@ -565,7 +564,7 @@ input_channels: 1,
     // On, stereo: the plugin takes a stereo sidechain when asked.
     let keyed = ActivateConfig {
         sidechain_channels: 2,
-input_channels: 2,
+        input_channels: 2,
         ..config(2)
     };
     let mut processor = instance.activate(&keyed).unwrap();
