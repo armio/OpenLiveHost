@@ -28,7 +28,8 @@ use objc2_audio_toolbox::{
     AudioUnitInitialize, AudioUnitParameter, AudioUnitParameterInfo, AudioUnitParameterOptions,
     AudioUnitParameterStringFromValue, AudioUnitParameterValue, AudioUnitPropertyID,
     AudioUnitRemovePropertyListenerWithUserData, AudioUnitRender, AudioUnitRenderActionFlags,
-    AudioUnitReset, AudioUnitScope, AudioUnitUninitialize, HostCallbackInfo, MusicDeviceMIDIEvent,
+    AudioUnitReset, AudioUnitScope, AudioUnitSetParameter, AudioUnitUninitialize, HostCallbackInfo,
+    MusicDeviceMIDIEvent,
 };
 use objc2_core_audio_types::{
     kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
@@ -104,6 +105,13 @@ const SIDECHAIN_BUS: u32 = 1;
 
 /// Find a component by plugin id and instantiate it.
 pub fn instantiate(descriptor: &PluginDescriptor) -> Result<Box<dyn PluginInstance>, PluginError> {
+    Ok(Box::new(instantiate_with(descriptor, false)?))
+}
+
+/// Like [`instantiate`], but returns the Audio Unit itself rather than a
+/// plugin of any format, for what only an Audio Unit has: see
+/// [`AuInstance::set_bus_parameter`].
+pub fn instantiate_unit(descriptor: &PluginDescriptor) -> Result<AuInstance, PluginError> {
     instantiate_with(descriptor, false)
 }
 
@@ -113,13 +121,13 @@ pub fn instantiate(descriptor: &PluginDescriptor) -> Result<Box<dyn PluginInstan
 pub fn instantiate_async(
     descriptor: &PluginDescriptor,
 ) -> Result<Box<dyn PluginInstance>, PluginError> {
-    instantiate_with(descriptor, true)
+    Ok(Box::new(instantiate_with(descriptor, true)?))
 }
 
 fn instantiate_with(
     descriptor: &PluginDescriptor,
     force_async: bool,
-) -> Result<Box<dyn PluginInstance>, PluginError> {
+) -> Result<AuInstance, PluginError> {
     let (component_type, subtype, manufacturer) = parse_id(&descriptor.id)
         .ok_or_else(|| PluginError::NotFound(format!("invalid Audio Unit id {}", descriptor.id)))?;
     let mut wanted = empty_description();
@@ -176,7 +184,23 @@ fn instantiate_with(
     };
     // SAFETY: the unit was just created and is exclusively ours.
     unsafe { instance.setup() };
-    Ok(Box::new(instance))
+    Ok(instance)
+}
+
+/// One of an Audio Unit's buses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    Input(u32),
+    Output(u32),
+}
+
+impl Bus {
+    fn address(self) -> (AudioUnitScope, AudioUnitElement) {
+        match self {
+            Bus::Input(bus) => (kAudioUnitScope_Input, bus),
+            Bus::Output(bus) => (kAudioUnitScope_Output, bus),
+        }
+    }
 }
 
 /// Create an instance of `component`, asynchronously if the unit demands it.
@@ -417,6 +441,36 @@ fn unit_label(unit: u32) -> &'static str {
 }
 
 impl AuInstance {
+    /// Set a parameter that belongs to one of the unit's buses rather than
+    /// to the unit as a whole: the level of one input of a mixer, say.
+    ///
+    /// The parameters a host lists, automates and saves are the unit-wide
+    /// ones ([`PluginInstance::params`]); this reaches the others.
+    pub fn set_bus_parameter(&mut self, id: u32, bus: Bus, value: f32) -> Result<(), PluginError> {
+        let (scope, element) = bus.address();
+        // SAFETY: `self.unit` is valid for the lifetime of `self`.
+        let status = unsafe { AudioUnitSetParameter(self.unit, id, scope, element, value, 0) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(PluginError::failed(format!(
+                "could not set parameter {id} on {bus:?} ({})",
+                status_string(status)
+            )))
+        }
+    }
+
+    /// The value of a parameter that belongs to one of the unit's buses.
+    pub fn bus_parameter(&self, id: u32, bus: Bus) -> Option<f32> {
+        let (scope, element) = bus.address();
+        let mut value: AudioUnitParameterValue = 0.0;
+        // SAFETY: `self.unit` is valid; the out-pointer outlives the call.
+        let status = unsafe {
+            AudioUnitGetParameter(self.unit, id, scope, element, NonNull::from(&mut value))
+        };
+        (status == 0).then_some(value)
+    }
+
     fn listener_object(&self) -> *mut c_void {
         Arc::as_ptr(&self.shared) as *mut c_void
     }

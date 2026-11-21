@@ -26,7 +26,7 @@ use crate::au_id::{
 mod instance;
 mod view;
 
-pub use instance::{instantiate, instantiate_async};
+pub use instance::{instantiate, instantiate_async, instantiate_unit, AuInstance, Bus};
 
 pub(crate) type OSStatus = i32;
 

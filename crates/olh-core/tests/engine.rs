@@ -321,7 +321,7 @@ fn unpatched_outputs_are_silent() {
 }
 
 #[test]
-fn fader_and_mute_ramp_without_steps() {
+fn gain_and_mute_ramp_without_steps() {
     let mut engine = engine();
     let chain = stereo_chain(&mut engine, "Main");
     let mut rt = engine.start(config(2, 2)).unwrap();
@@ -651,7 +651,7 @@ fn invalid_plugin_output_is_silenced_and_counted() {
 }
 
 #[test]
-fn snapshots_recall_parameters_bypass_and_faders() {
+fn snapshots_recall_parameters_bypass_and_gains() {
     let mut engine = engine();
     let chain = stereo_chain(&mut engine, "Main");
     let safe_chain = engine.add_chain("Safe", 2);
@@ -788,7 +788,7 @@ fn midi_learn_and_mappings_drive_the_session() {
         .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
         .unwrap();
 
-    // Learn: the next CC becomes the fader.
+    // Learn: the next CC becomes the output gain.
     engine.start_midi_learn(ControlTarget::ChainOutputGain { chain });
     engine.handle_midi(&[0x80, 60, 0]); // note-off cannot be learned
     assert!(engine.midi_learn_target().is_some());
@@ -917,7 +917,7 @@ fn sessions_round_trip_and_keep_missing_plugins() {
     assert!(loaded.slots()[1].error().is_some());
     assert!(loaded.slots()[1].bypass());
 
-    // The session plays: fader -3 dB and trim -6 dB.
+    // The session plays: output gain -3 dB and trim -6 dB.
     let out = run(&mut rt, 1.0, 60);
     assert_level(&out[0], db_to_gain(-9.0));
 
@@ -1664,6 +1664,10 @@ fn sidechains_cannot_close_a_feedback_loop() {
         SidechainPatch::None,
         "nothing was left behind"
     );
+    // What can be offered as a key is known without trying it.
+    assert!(!engine.can_key(a, a));
+    assert!(!engine.can_key(a, b) && !engine.can_key(a, c));
+    assert!(engine.can_key(b, a) && engine.can_key(c, a) && engine.can_key(c, b));
 
     // And a chain cannot be fed from a chain its sidechain already feeds.
     let on_c = engine.add_plugin(c, None, &probe_descriptor()).unwrap();

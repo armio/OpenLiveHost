@@ -1509,6 +1509,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a plugin on `chain` can be keyed from the chain `from`
+    /// without closing a feedback loop.
+    pub fn can_key(&self, chain: ChainId, from: ChainId) -> bool {
+        chain != from
+            && self.chain(chain).is_some()
+            && self.chain(from).is_some()
+            && !self.reaches(chain, from)
+    }
+
     /// How a plugin's sidechain is fed.
     pub fn sidechain(&self, id: SlotId) -> SidechainPatch {
         let Some(slot) = self.slot(id) else {

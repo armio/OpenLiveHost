@@ -4,7 +4,7 @@
 
 use olh_core::plugin::{
     ActivateConfig, Event, EventQueue, ParamInfo, PluginDescriptor, PluginEvent, PluginFormat,
-    PluginLoader, PluginProcessor, ProcessContext, Transport,
+    PluginInstance, PluginLoader, PluginProcessor, ProcessContext, Transport,
 };
 use olh_core::session::Session;
 use olh_core::{AudioBuffer, AudioConfig, Engine};
@@ -325,12 +325,31 @@ fn steady(channels: usize, level: f32) -> AudioBuffer {
     buffer
 }
 
+/// Apple's multichannel mixer keeps a level and a switch on each of its
+/// buses, and on a Mac the levels start at zero: open them all, as a session
+/// that used the mixer would.
+fn open_mixer(mixer: &mut au::AuInstance) {
+    const VOLUME: u32 = 0;
+    const ENABLE: u32 = 1;
+    for bus in [au::Bus::Input(0), au::Bus::Input(1), au::Bus::Output(0)] {
+        let before = mixer.bus_parameter(VOLUME, bus);
+        mixer.set_bus_parameter(VOLUME, bus, 1.0).expect("volume");
+        println!(
+            "{bus:?}: level {before:?} -> {:?}",
+            mixer.bus_parameter(VOLUME, bus)
+        );
+    }
+    for bus in [au::Bus::Input(0), au::Bus::Input(1)] {
+        mixer.set_bus_parameter(ENABLE, bus, 1.0).expect("enable");
+    }
+}
+
 #[test]
 fn a_second_input_bus_is_fed_as_the_sidechain() {
     // None of Apple's effects has a sidechain, but its mixer has more than
     // one input bus, and what arrives on the second one comes out of it:
     // that is the same plumbing a compressor's key input uses.
-    let mut instance = au::instantiate(&apple("aumx", "mcmx")).expect("AUMultiChannelMixer");
+    let mut instance = au::instantiate_unit(&apple("aumx", "mcmx")).expect("AUMultiChannelMixer");
     let width = instance.sidechain_channels(2);
     println!("the mixer's second input bus: {width} channels");
     assert!((1..=2).contains(&width), "no second input bus");
@@ -345,6 +364,7 @@ fn a_second_input_bus_is_fed_as_the_sidechain() {
 
     // Not connected: only the main input is heard.
     let mut processor = instance.activate(&config(2)).expect("activate");
+    open_mixer(&mut instance);
     let mut runner = Runner::new(2);
     assert!(settle(&mut runner, processor.as_mut(), 0.0) < 1e-4);
     runner.key = Some(steady(width, 0.25));
@@ -352,6 +372,7 @@ fn a_second_input_bus_is_fed_as_the_sidechain() {
     println!("unconnected, key present: {ignored}");
     assert!(ignored < 1e-4, "a sidechain that is switched off was heard");
     let main_only = settle(&mut runner, processor.as_mut(), 440.0);
+    println!("unconnected, main input playing: {main_only}");
     assert!(main_only > 0.05, "the main input went missing: {main_only}");
     instance.deactivate(processor);
 
@@ -364,6 +385,7 @@ fn a_second_input_bus_is_fed_as_the_sidechain() {
         let mut processor = instance
             .activate(&keyed)
             .expect("activate with a sidechain");
+        open_mixer(&mut instance);
         let mut runner = Runner::new(2);
         runner.key = Some(steady(key_channels, 0.25));
         let heard = settle(&mut runner, processor.as_mut(), 0.0);
@@ -379,6 +401,7 @@ fn a_second_input_bus_is_fed_as_the_sidechain() {
 
     // And disconnected again.
     let mut processor = instance.activate(&config(2)).expect("reactivate");
+    open_mixer(&mut instance);
     let mut runner = Runner::new(2);
     runner.key = Some(steady(width, 0.25));
     assert!(settle(&mut runner, processor.as_mut(), 0.0) < 1e-4);
