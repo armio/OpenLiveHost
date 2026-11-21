@@ -116,6 +116,8 @@ pub(crate) fn kinds_by_number(
     Some(kinds)
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use mac::joined;
 #[cfg(target_os = "macos")]
 pub use mac::{helper_setup, Workgroup};
 
@@ -377,6 +379,15 @@ mod mac {
                 log::warn!("an audio helper could not become a real-time thread ({status})");
             }
         }
+    }
+
+    /// Whether what [`helper_setup`] returned is a membership of the
+    /// workgroup.
+    #[cfg(test)]
+    pub(crate) fn joined(prepared: &Box<dyn Any>) -> bool {
+        prepared
+            .downcast_ref::<Option<Joined>>()
+            .is_some_and(Option::is_some)
     }
 
     /// Prepares helper threads to work alongside a device's I/O thread:

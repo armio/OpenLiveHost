@@ -998,3 +998,39 @@ impl Drop for CoreAudioStream {
         drop(self.aggregate.take());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In the order a stream does it: the workgroup is read while the device
+    /// is not running yet, and helpers join it before it starts.
+    #[test]
+    fn helpers_join_the_workgroup_of_a_device_that_has_not_started() {
+        println!(
+            "performance cores {:?}, automatic threads {}, core probe {}",
+            cores::performance_cores(),
+            cores::automatic_threads(),
+            cores::core_probe().is_some()
+        );
+        // SAFETY: a plain property query.
+        let Some(device) = (unsafe { default_device(kAudioHardwarePropertyDefaultOutputDevice) })
+        else {
+            println!("no output device: nothing to check");
+            return;
+        };
+        let workgroup = io_workgroup(device).expect("an output device has an I/O workgroup");
+        println!(
+            "the device's workgroup says {:?} threads can run at once",
+            workgroup.max_parallel_threads()
+        );
+        let setup = cores::helper_setup(Some(Arc::new(workgroup)), Duration::from_millis(5));
+        let joined = std::thread::spawn(move || {
+            let prepared = setup();
+            cores::joined(&prepared)
+        })
+        .join()
+        .unwrap();
+        assert!(joined, "the helper did not join the workgroup");
+    }
+}
