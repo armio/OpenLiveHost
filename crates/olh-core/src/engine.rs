@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::graph::{
-    AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphSlot, MixSource, MixSourceKind,
-    RtCommand, RtMessage, RtProcessor, SlotShared,
+    AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphSlot, History, MixSource,
+    MixSourceKind, RtCommand, RtMessage, RtProcessor, SlotLayout, SlotShared,
 };
 use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
@@ -253,16 +253,18 @@ impl Slot {
         });
         match result {
             Ok(processor) => {
+                self.latency = instance.latency_samples();
                 let (shared, tx) = SlotShared::new(
                     self.id,
                     processor,
-                    channels,
-                    sidechain,
-                    config.max_block,
-                    config.sample_rate,
+                    SlotLayout {
+                        channels,
+                        sidechain,
+                        latency: self.latency as usize,
+                    },
+                    config,
                     self.bypass,
                 );
-                self.latency = instance.latency_samples();
                 self.shared = Some(shared);
                 self.param_tx = Some(tx);
                 self.pending.clear();
@@ -353,16 +355,13 @@ impl Chain {
         &self.slots
     }
 
-    /// Sum of the latencies of all active, non-bypassed plugins, in samples.
-    /// Nothing while the chain is bypassed: bypass passes the signal on
-    /// without delaying it.
+    /// Sum of the latencies of the plugins that are running, in samples.
+    /// A bypassed plugin, or a bypassed chain, keeps its latency: bypass
+    /// delays the signal it passes on by as much, so the timing never jumps.
     pub fn latency(&self) -> u32 {
-        if self.bypass {
-            return 0;
-        }
         self.slots
             .iter()
-            .filter(|s| s.is_active() && !s.bypass)
+            .filter(|s| s.is_active())
             .map(|s| s.latency)
             .sum()
     }
@@ -378,6 +377,66 @@ impl Chain {
         ));
     }
 }
+
+/// When signals pass each point of the session, in samples after the
+/// hardware inputs, and what latency compensation delays each route by.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Timing {
+    chains: HashMap<ChainId, ChainTiming>,
+    routes: HashMap<(Source, Dest), u32>,
+}
+
+/// When a chain's signal passes its input and its output, in samples after
+/// the hardware inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainTiming {
+    /// When what reaches its first plugin left the hardware inputs: the
+    /// latest of its sources, which compensation lines the others up with.
+    pub input: u32,
+    /// When its output leaves: its input plus its own plugins' latency.
+    pub output: u32,
+}
+
+impl Timing {
+    pub fn chain(&self, id: ChainId) -> ChainTiming {
+        self.chains.get(&id).copied().unwrap_or_default()
+    }
+
+    /// The delay a route is given so it arrives together with the others it
+    /// meets. Zero with compensation off.
+    pub fn route_delay(&self, from: Source, to: Dest) -> u32 {
+        self.routes.get(&(from, to)).copied().unwrap_or(0)
+    }
+
+    /// The longest delay given to any route into a chain.
+    pub fn input_delay(&self, chain: ChainId) -> u32 {
+        self.routes
+            .iter()
+            .filter(|((_, to), _)| matches!(to, Dest::Chain { chain: c, .. } if *c == chain))
+            .map(|(_, delay)| *delay)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// A source whose history is kept for compensated routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SourceKey {
+    Hardware(u32),
+    Chain(ChainId),
+}
+
+impl SourceKey {
+    fn of(source: Source) -> Self {
+        match source {
+            Source::Hardware { channel } => Self::Hardware(channel),
+            Source::Chain { chain, .. } => Self::Chain(chain),
+        }
+    }
+}
+
+/// How long a change of compensation crossfades.
+const COMPENSATION_FADE_SECONDS: f64 = 0.010;
 
 /// Peak levels of a chain since they were last read. Linear, per channel.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -502,6 +561,12 @@ pub struct Engine {
     mappings: Vec<MidiMapping>,
     learn: Option<ControlTarget>,
     recall_mode: RecallMode,
+    latency_compensation: bool,
+    /// The histories the graph on the audio thread reads compensated routes
+    /// from, and the delay each route was last given, so a change can be
+    /// crossfaded and a history carried on.
+    histories: HashMap<SourceKey, Arc<History>>,
+    route_delays: HashMap<(Source, Dest), usize>,
     next_id: u64,
     config: Option<AudioConfig>,
     link: Option<Link>,
@@ -531,6 +596,9 @@ impl Engine {
             mappings: Vec::new(),
             learn: None,
             recall_mode: RecallMode::default(),
+            latency_compensation: true,
+            histories: HashMap::new(),
+            route_delays: HashMap::new(),
             next_id: 1,
             config: None,
             link: None,
@@ -616,6 +684,8 @@ impl Engine {
         // from here on the control thread holds the only references.
         self.link = None;
         self.finish_retired(false);
+        self.histories.clear();
+        self.route_delays.clear();
         for chain in &mut self.chains {
             chain.shared = None;
             for slot in &mut chain.slots {
@@ -804,6 +874,93 @@ impl Engine {
 
     pub fn recall_mode(&self) -> RecallMode {
         self.recall_mode
+    }
+
+    /// Whether signals that meet are lined up: see [`Engine::timing`].
+    pub fn latency_compensation(&self) -> bool {
+        self.latency_compensation
+    }
+
+    pub fn set_latency_compensation(&mut self, on: bool) {
+        if self.latency_compensation != on {
+            self.latency_compensation = on;
+            self.modified = true;
+            self.commit();
+        }
+    }
+
+    /// When signals pass each point of the session, and what latency
+    /// compensation delays each route by.
+    ///
+    /// Wherever signals meet (a chain's input, a hardware output, a plugin's
+    /// sidechain), the ones that went through less plugin latency are
+    /// delayed to arrive with the latest, so parallel chains sum without
+    /// comb filtering. Nothing is made later than it has to be: the slowest
+    /// path into each point gets no delay, and a sidechain key is only ever
+    /// delayed, never made to hold up its chain.
+    pub fn timing(&self) -> Timing {
+        let mut timing = Timing::default();
+        let output_of = |source: Source, timing: &Timing| -> Option<u32> {
+            match source {
+                Source::Hardware { .. } => Some(0),
+                Source::Chain { chain, .. } => timing.chains.get(&chain).map(|t| t.output),
+            }
+        };
+        let mut delays: Vec<((Source, Dest), u32)> = Vec::new();
+        for ci in self.processing_order() {
+            let chain = &self.chains[ci];
+            let into: Vec<(Route, u32)> = self
+                .routes
+                .iter()
+                .filter(|r| matches!(r.to, Dest::Chain { chain: c, .. } if c == chain.id))
+                .filter_map(|r| Some((*r, output_of(r.from, &timing)?)))
+                .collect();
+            let input = into.iter().map(|(_, at)| *at).max().unwrap_or(0);
+            for (route, at) in &into {
+                delays.push(((route.from, route.to), input - at));
+            }
+            // A key lines up with the signal at the plugin it keys.
+            let mut at_slot = input;
+            for slot in &chain.slots {
+                for route in self
+                    .routes
+                    .iter()
+                    .filter(|r| matches!(r.to, Dest::Sidechain { slot: s, .. } if s == slot.id))
+                {
+                    if let Some(at) = output_of(route.from, &timing) {
+                        delays.push(((route.from, route.to), at_slot.saturating_sub(at)));
+                    }
+                }
+                if slot.is_active() {
+                    at_slot += slot.latency;
+                }
+            }
+            timing.chains.insert(
+                chain.id,
+                ChainTiming {
+                    input,
+                    output: input + chain.latency(),
+                },
+            );
+        }
+        let mut outputs: HashMap<u32, Vec<(Route, u32)>> = HashMap::new();
+        for route in &self.routes {
+            if let Dest::Hardware { channel } = route.to {
+                if let Some(at) = output_of(route.from, &timing) {
+                    outputs.entry(channel).or_default().push((*route, at));
+                }
+            }
+        }
+        for into in outputs.values() {
+            let latest = into.iter().map(|(_, at)| *at).max().unwrap_or(0);
+            for (route, at) in into {
+                delays.push(((route.from, route.to), latest - at));
+            }
+        }
+        if self.latency_compensation {
+            timing.routes = delays.into_iter().collect();
+        }
+        timing
     }
 
     pub fn set_recall_mode(&mut self, mode: RecallMode) {
@@ -1780,10 +1937,81 @@ impl Engine {
         order
     }
 
-    fn build_graph(&self) -> Graph {
+    fn build_graph(&mut self) -> Graph {
         let config = self.config.expect("build_graph requires a configuration");
         let mut position: HashMap<ChainId, usize> = HashMap::new();
         let mut chains: Vec<GraphChain> = Vec::with_capacity(self.chains.len());
+
+        // Latency compensation: every route's delay now and the one it had
+        // in the previous graph, which it crossfades from. A source read
+        // late by any route keeps a history; one kept already is carried
+        // on, so its routes read on without a gap.
+        let timing = self.timing();
+        let delays: HashMap<(Source, Dest), (usize, usize)> = self
+            .routes
+            .iter()
+            .map(|r| {
+                let key = (r.from, r.to);
+                let delay = timing.route_delay(r.from, r.to) as usize;
+                let from = self.route_delays.get(&key).copied().unwrap_or(delay);
+                (key, (delay, from))
+            })
+            .collect();
+        let mut needed: HashMap<SourceKey, usize> = HashMap::new();
+        for route in &self.routes {
+            let (delay, from) = delays[&(route.from, route.to)];
+            if delay.max(from) > 0 {
+                let longest = needed.entry(SourceKey::of(route.from)).or_default();
+                *longest = (*longest).max(delay.max(from));
+            }
+        }
+        let mut histories: Vec<Arc<History>> = Vec::new();
+        let mut history_index: HashMap<SourceKey, usize> = HashMap::new();
+        let mut kept: HashMap<SourceKey, Arc<History>> = HashMap::new();
+        for (key, longest) in needed {
+            let channels = match key {
+                SourceKey::Hardware(channel) => {
+                    if channel as usize >= config.inputs {
+                        continue;
+                    }
+                    1
+                }
+                SourceKey::Chain(id) => match self.chain(id) {
+                    Some(chain) => chain.channels,
+                    None => continue,
+                },
+            };
+            let history = match self.histories.get(&key) {
+                Some(h) if h.channels() == channels && h.max_delay() >= longest => h.clone(),
+                // A new or wider one starts from silence.
+                _ => History::new(
+                    channels,
+                    longest.max(crate::delay::MIN_CAPACITY),
+                    config.max_block,
+                ),
+            };
+            history_index.insert(key, histories.len());
+            histories.push(history.clone());
+            kept.insert(key, history);
+        }
+        // Histories no longer read are dropped, so a later one starts from
+        // silence rather than from what it held back then.
+        self.histories = kept;
+        self.route_delays = delays.iter().map(|(k, (delay, _))| (*k, *delay)).collect();
+        let source_for = |route: &Route, kind: MixSourceKind| -> MixSource {
+            let (delay, from) = delays[&(route.from, route.to)];
+            let history = history_index.get(&SourceKey::of(route.from)).copied();
+            match history {
+                Some(history) if delay.max(from) > 0 => MixSource {
+                    kind,
+                    gain: db_to_gain(route.gain_db),
+                    delay,
+                    from_delay: from,
+                    history: Some(history),
+                },
+                _ => MixSource::direct(kind, db_to_gain(route.gain_db)),
+            }
+        };
 
         let resolve = |from: Source,
                        position: &HashMap<ChainId, usize>,
@@ -1818,10 +2046,7 @@ impl Engine {
                     continue;
                 }
                 if let Some(kind) = resolve(route.from, &position, &chains) {
-                    inputs[channel as usize].push(MixSource {
-                        kind,
-                        gain: db_to_gain(route.gain_db),
-                    });
+                    inputs[channel as usize].push(source_for(route, kind));
                 }
             }
             // Sidechains are resolved before this chain gets a position, so
@@ -1840,10 +2065,7 @@ impl Engine {
                             continue;
                         }
                         if let Some(kind) = resolve(route.from, &position, &chains) {
-                            sidechain[channel as usize].push(MixSource {
-                                kind,
-                                gain: db_to_gain(route.gain_db),
-                            });
+                            sidechain[channel as usize].push(source_for(route, kind));
                         }
                     }
                     Some(GraphSlot { shared, sidechain })
@@ -1854,6 +2076,7 @@ impl Engine {
                 shared,
                 slots,
                 inputs,
+                history: history_index.get(&SourceKey::Chain(chain.id)).copied(),
             });
         }
 
@@ -1866,14 +2089,25 @@ impl Engine {
                 continue;
             }
             if let Some(kind) = resolve(route.from, &position, &chains) {
-                outputs[channel as usize].push(MixSource {
-                    kind,
-                    gain: db_to_gain(route.gain_db),
-                });
+                outputs[channel as usize].push(source_for(route, kind));
             }
         }
 
-        let graph = Graph { chains, outputs };
+        let input_histories = history_index
+            .iter()
+            .filter_map(|(key, index)| match key {
+                SourceKey::Hardware(channel) => Some((*channel as usize, *index)),
+                SourceKey::Chain(_) => None,
+            })
+            .collect();
+        let graph = Graph {
+            chains,
+            outputs,
+            histories,
+            input_histories,
+            fade_len: (COMPENSATION_FADE_SECONDS * config.sample_rate).round() as usize,
+            fade_done: std::cell::Cell::new(0),
+        };
         graph.validate(config.inputs, config.outputs, config.max_block);
         graph
     }
@@ -2384,6 +2618,7 @@ impl Engine {
             name: self.name.clone(),
             tempo_bpm: self.tempo(),
             recall_mode: self.recall_mode,
+            latency_compensation: self.latency_compensation,
             chains,
             routes: self.routes.clone(),
             snapshots: self.snapshots.clone(),
@@ -2422,6 +2657,7 @@ impl Engine {
             .tempo_bpm
             .set(session.tempo_bpm.clamp(20.0, 400.0));
         self.recall_mode = session.recall_mode;
+        self.latency_compensation = session.latency_compensation;
 
         // Plugins with a sidechain connection in the file are activated with
         // their sidechain from the start.

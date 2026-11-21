@@ -15,6 +15,7 @@
 
 pub mod buffer;
 pub mod builtin;
+pub mod delay;
 pub mod engine;
 pub mod graph;
 pub mod load;
@@ -25,8 +26,8 @@ pub mod util;
 
 pub use buffer::AudioBuffer;
 pub use engine::{
-    Chain, ChainMeters, Engine, EngineError, EngineEvent, EngineStats, HardwarePatch, PluginMeters,
-    SidechainPatch, SidechainSource, Slot, MAX_CHAIN_CHANNELS,
+    Chain, ChainMeters, ChainTiming, Engine, EngineError, EngineEvent, EngineStats, HardwarePatch,
+    PluginMeters, SidechainPatch, SidechainSource, Slot, Timing, MAX_CHAIN_CHANNELS,
 };
 pub use graph::{AudioConfig, RtProcessor};
 pub use load::{LoadHistory, LoadMarker, LoadPoint, LoadSummary, MarkerKind};

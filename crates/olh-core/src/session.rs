@@ -236,6 +236,10 @@ fn default_tempo() -> f64 {
     120.0
 }
 
+fn on() -> bool {
+    true
+}
+
 /// A complete session.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Session {
@@ -246,6 +250,10 @@ pub struct Session {
     pub tempo_bpm: f64,
     #[serde(default)]
     pub recall_mode: RecallMode,
+    /// Line up signals that meet after passing through different amounts of
+    /// plugin latency. Sessions from before it existed open with it on.
+    #[serde(default = "on")]
+    pub latency_compensation: bool,
     #[serde(default)]
     pub chains: Vec<ChainState>,
     #[serde(default)]
@@ -268,6 +276,7 @@ impl Default for Session {
             name: String::new(),
             tempo_bpm: default_tempo(),
             recall_mode: RecallMode::default(),
+            latency_compensation: true,
             chains: Vec::new(),
             routes: Vec::new(),
             snapshots: Vec::new(),

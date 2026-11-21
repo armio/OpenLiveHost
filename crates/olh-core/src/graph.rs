@@ -21,8 +21,12 @@
 //!
 //! Everything else in a cell is atomics, written by one side and read by the
 //! other.
+//!
+//! The recent past of a source, kept for latency compensation
+//! ([`History`]), is a cell of the same kind: written and read only by the
+//! thread processing a graph that contains it.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,6 +34,7 @@ use std::time::Instant;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::buffer::{add_scaled, apply_gain_ramp, AudioBuffer};
+use crate::delay::DelayLine;
 use crate::load::{LoadMeter, LoadSample};
 use crate::plugin::{Event, EventQueue, PluginProcessor, ProcessContext, Transport};
 use crate::session::SlotId;
@@ -79,11 +84,33 @@ struct SlotRt {
     events_out: EventQueue,
     /// Copy of the unprocessed signal, for the bypass crossfade.
     dry: AudioBuffer,
+    /// The plugin's latency, and the unprocessed signal delayed by as much:
+    /// bypassed, the plugin passes its input on exactly as late as it
+    /// passes on its own output, so bypassing never shifts the timing.
+    latency: usize,
+    dry_line: Option<DelayLine>,
+    /// Samples the plugin still has to be fed, after it was skipped while
+    /// fully bypassed, before its output is valid again and the crossfade
+    /// back to it starts.
+    warmup: usize,
+    /// Whether the previous block was bypassed.
+    was_bypassed: bool,
     /// The sidechain signal, mixed afresh for every block.
     key: AudioBuffer,
     /// 0 = fully processed, 1 = fully bypassed.
     bypass_mix: f32,
     fade_step: f32,
+}
+
+/// How an activated plugin sits in its chain.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlotLayout {
+    /// Channels of the chain.
+    pub channels: usize,
+    /// Channels of sidechain signal it was activated with.
+    pub sidechain: usize,
+    /// The latency it reported, in samples.
+    pub latency: usize,
 }
 
 impl SlotShared {
@@ -92,12 +119,16 @@ impl SlotShared {
     pub fn new(
         id: SlotId,
         processor: Box<dyn PluginProcessor>,
-        channels: usize,
-        sidechain: usize,
-        max_block: usize,
-        sample_rate: f64,
+        layout: SlotLayout,
+        config: &AudioConfig,
         bypass: bool,
     ) -> (Arc<Self>, Producer<Event>) {
+        let SlotLayout {
+            channels,
+            sidechain,
+            latency,
+        } = layout;
+        let (max_block, sample_rate) = (config.max_block, config.sample_rate);
         let (tx, rx) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         let shared = Arc::new(Self {
             id,
@@ -111,6 +142,10 @@ impl SlotShared {
                 events_in: Vec::with_capacity(MAX_EVENTS_PER_BLOCK),
                 events_out: EventQueue::with_capacity(MAX_EVENTS_PER_BLOCK),
                 dry: AudioBuffer::new(channels, max_block),
+                latency,
+                dry_line: (latency > 0).then(|| DelayLine::new(channels, latency, max_block)),
+                warmup: 0,
+                was_bypassed: bypass,
                 key: AudioBuffer::new(sidechain, max_block),
                 bypass_mix: if bypass { 1.0 } else { 0.0 },
                 fade_step: 1.0 / (BYPASS_FADE_SECONDS * sample_rate as f32).max(1.0),
@@ -164,24 +199,10 @@ impl SlotShared {
             }
         }
 
-        let bypass = chain_bypass || self.bypass.load(Ordering::Relaxed);
-        let target = if bypass { 1.0 } else { 0.0 };
-        let fading = rt.bypass_mix != target;
-
-        // Fully bypassed: skip the plugin entirely, unless it has parameter
-        // changes waiting (a snapshot recall must still reach it).
-        if bypass && !fading && rt.events_in.is_empty() {
-            self.meter_output(audio);
-            return;
-        }
-
-        let keep_dry = bypass || fading;
-        if keep_dry {
-            rt.dry.copy_from(audio);
-        }
-
         // The sidechain is mixed like a chain's input, from hardware inputs
         // and from chains that have already been processed in this block.
+        // It is mixed even while the plugin is skipped, so the history of a
+        // compensated key never has a gap in it.
         let keyed = rt.key.channels() > 0;
         if keyed {
             rt.key.set_frames(audio.frames());
@@ -194,6 +215,50 @@ impl SlotShared {
             }
         }
 
+        // The unprocessed signal, as late as the plugin makes its own.
+        if let Some(line) = rt.dry_line.as_mut() {
+            line.push(audio);
+        }
+
+        let bypass = chain_bypass || self.bypass.load(Ordering::Relaxed);
+        let target = if bypass { 1.0 } else { 0.0 };
+        // Coming back from a full bypass, a plugin with latency is fed for
+        // as long as its latency before it is heard again: until then its
+        // output is what it held before it was skipped.
+        if bypass {
+            rt.warmup = 0;
+        } else if rt.was_bypassed && rt.bypass_mix >= 1.0 {
+            rt.warmup = rt.latency;
+        }
+        rt.was_bypassed = bypass;
+        let warming = rt.warmup > 0;
+        let fading = rt.bypass_mix != target && !warming;
+
+        // Fully bypassed: skip the plugin entirely, unless it has parameter
+        // changes waiting (a snapshot recall must still reach it).
+        if bypass && !fading && rt.events_in.is_empty() {
+            if let Some(line) = rt.dry_line.as_ref() {
+                for ch in 0..audio.channels() {
+                    line.read(ch, audio.channel_mut(ch), rt.latency);
+                }
+            }
+            self.meter_output(audio);
+            return;
+        }
+
+        let keep_dry = bypass || fading || warming;
+        if keep_dry {
+            match rt.dry_line.as_ref() {
+                Some(line) => {
+                    rt.dry.set_frames(audio.frames());
+                    for ch in 0..audio.channels() {
+                        line.read(ch, rt.dry.channel_mut(ch), rt.latency);
+                    }
+                }
+                None => rt.dry.copy_from(audio),
+            }
+        }
+
         rt.events_out.clear();
         processor.process(&mut ProcessContext {
             audio,
@@ -203,7 +268,10 @@ impl SlotShared {
             transport,
         });
 
-        if keep_dry {
+        if warming {
+            audio.copy_from(&rt.dry);
+            rt.warmup = rt.warmup.saturating_sub(audio.frames());
+        } else if keep_dry {
             let start = rt.bypass_mix;
             let step = if target > start {
                 rt.fade_step
@@ -311,6 +379,59 @@ pub(crate) enum MixSourceKind {
 pub(crate) struct MixSource {
     pub kind: MixSourceKind,
     pub gain: f32,
+    /// Latency compensation: read the source this many samples late, from
+    /// its history (an index into [`Graph::histories`]). While a graph is
+    /// new, a route whose delay changed crossfades from `from_delay`.
+    pub delay: usize,
+    pub from_delay: usize,
+    pub history: Option<usize>,
+}
+
+impl MixSource {
+    /// A source read as it is, without compensation.
+    pub fn direct(kind: MixSourceKind, gain: f32) -> Self {
+        Self {
+            kind,
+            gain,
+            delay: 0,
+            from_delay: 0,
+            history: None,
+        }
+    }
+}
+
+/// The recent past of one source (a hardware input or a chain's output),
+/// for routes that read it late. Shared by successive graphs, so it carries
+/// on across edits.
+pub(crate) struct History {
+    rt: UnsafeCell<DelayLine>,
+    channels: usize,
+    max_delay: usize,
+}
+
+// SAFETY: see the module documentation. `rt` is only touched by the thread
+// processing a graph that contains it.
+unsafe impl Sync for History {}
+
+impl History {
+    pub fn new(channels: usize, max_delay: usize, max_block: usize) -> Arc<Self> {
+        let line = DelayLine::new(channels, max_delay, max_block);
+        let max_delay = line.max_delay(max_block);
+        Arc::new(Self {
+            rt: UnsafeCell::new(line),
+            channels,
+            max_delay,
+        })
+    }
+
+    /// The longest delay it can be read at.
+    pub fn max_delay(&self) -> usize {
+        self.max_delay
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
 }
 
 /// A plugin as one graph sees it.
@@ -326,6 +447,9 @@ pub(crate) struct GraphChain {
     pub slots: Vec<GraphSlot>,
     /// Sources summed into each chain input channel.
     pub inputs: Vec<Vec<MixSource>>,
+    /// Where its output is kept for compensated routes, if anywhere: an
+    /// index into [`Graph::histories`].
+    pub history: Option<usize>,
 }
 
 /// A compiled, immutable snapshot of the session's signal flow.
@@ -334,19 +458,73 @@ pub(crate) struct Graph {
     pub chains: Vec<GraphChain>,
     /// Sources summed into each hardware output channel.
     pub outputs: Vec<Vec<MixSource>>,
+    /// Every history a source of this graph is read from.
+    pub histories: Vec<Arc<History>>,
+    /// Hardware input channels that keep a history, and which.
+    pub input_histories: Vec<(usize, usize)>,
+    /// How long a change of compensation crossfades, and how far into it
+    /// this graph is. Only the audio thread touches `fade_done`.
+    pub fade_len: usize,
+    pub fade_done: Cell<usize>,
 }
 
 impl Graph {
     /// Check the invariants `process` relies on for memory safety.
     pub fn validate(&self, hardware_inputs: usize, hardware_outputs: usize, max_block: usize) {
         assert_eq!(self.outputs.len(), hardware_outputs);
-        let check = |source: &MixSource, limit: usize| match source.kind {
-            MixSourceKind::Hardware(ch) => assert!(ch < hardware_inputs),
-            MixSourceKind::Chain { index, channel } => {
-                assert!(index < limit, "chain reads from a later chain");
-                assert!(channel < self.chains[index].shared.channels);
+        let history_of = |kind: MixSourceKind| -> Option<usize> {
+            match kind {
+                MixSourceKind::Hardware(ch) => self
+                    .input_histories
+                    .iter()
+                    .find(|(input, _)| *input == ch)
+                    .map(|(_, index)| *index),
+                MixSourceKind::Chain { index, .. } => self.chains[index].history,
             }
         };
+        let check = |source: &MixSource, limit: usize| {
+            match source.kind {
+                MixSourceKind::Hardware(ch) => assert!(ch < hardware_inputs),
+                MixSourceKind::Chain { index, channel } => {
+                    assert!(index < limit, "chain reads from a later chain");
+                    assert!(channel < self.chains[index].shared.channels);
+                }
+            }
+            match source.history {
+                // A late read must come from the history that source writes.
+                Some(index) => {
+                    assert_eq!(Some(index), history_of(source.kind));
+                    let history = &self.histories[index];
+                    assert!(source.delay.max(source.from_delay) <= history.max_delay);
+                    let channel = match source.kind {
+                        MixSourceKind::Hardware(_) => 0,
+                        MixSourceKind::Chain { channel, .. } => channel,
+                    };
+                    assert!(channel < history.channels);
+                }
+                None => assert!(source.delay == 0 && source.from_delay == 0),
+            }
+        };
+        for (ch, index) in &self.input_histories {
+            assert!(*ch < hardware_inputs);
+            assert_eq!(self.histories[*index].channels, 1);
+        }
+        for chain in &self.chains {
+            if let Some(index) = chain.history {
+                assert_eq!(self.histories[index].channels, chain.shared.channels);
+            }
+        }
+        // A history is written by one source only, once a block.
+        let mut writers = vec![0_u8; self.histories.len()];
+        for index in self
+            .input_histories
+            .iter()
+            .map(|(_, index)| *index)
+            .chain(self.chains.iter().filter_map(|c| c.history))
+        {
+            writers[index] += 1;
+        }
+        assert!(writers.iter().all(|w| *w <= 1));
         for (index, chain) in self.chains.iter().enumerate() {
             assert_eq!(chain.inputs.len(), chain.shared.channels);
             // SAFETY: the graph has not been handed to the audio thread yet
@@ -379,6 +557,10 @@ impl Graph {
         messages: &mut Producer<RtMessage>,
     ) {
         let frames = hw_out.frames();
+
+        for (ch, index) in &self.input_histories {
+            (*self.histories[*index].rt.get()).push_channel(hw_in.channel(*ch));
+        }
 
         for chain in &self.chains {
             let shared = &*chain.shared;
@@ -446,6 +628,9 @@ impl Graph {
                 rt.buffer.clear();
                 shared.faults.fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(index) = chain.history {
+                (*self.histories[index].rt.get()).push(&rt.buffer);
+            }
         }
 
         for (ch, sources) in self.outputs.iter().enumerate() {
@@ -455,6 +640,12 @@ impl Graph {
                 self.mix(dst, source, hw_in);
             }
         }
+
+        // Every crossfade of compensation in this graph moves on together.
+        let done = self.fade_done.get();
+        if done < self.fade_len {
+            self.fade_done.set(done + frames);
+        }
     }
 
     /// # Safety
@@ -463,6 +654,31 @@ impl Graph {
     /// `dst` belongs to (guaranteed by [`validate`](Self::validate)).
     #[inline]
     unsafe fn mix(&self, dst: &mut [f32], source: &MixSource, hw_in: &AudioBuffer) {
+        if let Some(index) = source.history {
+            // Compensated: read the source's history, as late as asked. The
+            // source has written this block to it already: hardware inputs
+            // at the start of the block, chains as soon as they are done.
+            let history = &*self.histories[index].rt.get();
+            let channel = match source.kind {
+                MixSourceKind::Hardware(_) => 0,
+                MixSourceKind::Chain { channel, .. } => channel,
+            };
+            let done = self.fade_done.get();
+            if source.from_delay != source.delay && done < self.fade_len {
+                history.add_crossfaded(
+                    channel,
+                    dst,
+                    source.from_delay,
+                    source.delay,
+                    source.gain,
+                    done,
+                    self.fade_len,
+                );
+            } else {
+                history.add_scaled(channel, dst, source.delay, source.gain);
+            }
+            return;
+        }
         match source.kind {
             MixSourceKind::Hardware(ch) => add_scaled(dst, hw_in.channel(ch), source.gain),
             MixSourceKind::Chain { index, channel } => {

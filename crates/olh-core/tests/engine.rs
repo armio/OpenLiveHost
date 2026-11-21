@@ -205,6 +205,95 @@ fn probe_descriptor() -> PluginDescriptor {
     }
 }
 
+/// A plugin that delays its input by exactly the latency it reports, the
+/// way a look-ahead or linear-phase plugin does. Its id says how far:
+/// `test.lag.16`.
+struct LagInstance {
+    descriptor: PluginDescriptor,
+    lag: usize,
+}
+
+struct LagProcessor {
+    lag: usize,
+    /// One ring per channel, `lag` long.
+    rings: Vec<Vec<f32>>,
+    position: usize,
+}
+
+impl PluginInstance for LagInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn activate(
+        &mut self,
+        config: &ActivateConfig,
+    ) -> Result<Box<dyn PluginProcessor>, PluginError> {
+        Ok(Box::new(LagProcessor {
+            lag: self.lag,
+            rings: vec![vec![0.0; self.lag.max(1)]; config.channels],
+            position: 0,
+        }))
+    }
+
+    fn deactivate(&mut self, _processor: Box<dyn PluginProcessor>) {}
+
+    fn latency_samples(&mut self) -> u32 {
+        self.lag as u32
+    }
+
+    fn params(&mut self) -> Vec<ParamInfo> {
+        Vec::new()
+    }
+
+    fn param_value(&mut self, _id: u32) -> Option<f64> {
+        None
+    }
+
+    fn param_text(&mut self, _id: u32, value: f64) -> String {
+        value.to_string()
+    }
+
+    fn param_changed_by_host(&mut self, _id: u32, _value: f64) {}
+
+    fn save_state(&mut self) -> Result<Vec<u8>, PluginError> {
+        Ok(Vec::new())
+    }
+
+    fn load_state(&mut self, _data: &[u8]) -> Result<(), PluginError> {
+        Ok(())
+    }
+}
+
+impl PluginProcessor for LagProcessor {
+    fn process(&mut self, ctx: &mut ProcessContext<'_>) {
+        if self.lag == 0 {
+            return;
+        }
+        let frames = ctx.audio.frames();
+        for (ring, samples) in self.rings.iter_mut().zip(ctx.audio.iter_mut()) {
+            let mut position = self.position;
+            for sample in samples.iter_mut() {
+                std::mem::swap(sample, &mut ring[position]);
+                position = (position + 1) % self.lag;
+            }
+        }
+        self.position = (self.position + frames) % self.lag;
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+fn lag_descriptor(samples: usize) -> PluginDescriptor {
+    PluginDescriptor {
+        id: format!("test.lag.{samples}"),
+        name: format!("Lag {samples}"),
+        ..probe_descriptor()
+    }
+}
+
 /// Built-ins plus the probe.
 struct TestLoader {
     probe: Arc<Probe>,
@@ -221,6 +310,14 @@ impl PluginLoader for TestLoader {
                 descriptor: descriptor.clone(),
                 probe: self.probe.clone(),
                 value: 0.0,
+            }));
+        }
+        if let Some(samples) = descriptor.id.strip_prefix("test.lag.") {
+            return Ok(Box::new(LagInstance {
+                descriptor: descriptor.clone(),
+                lag: samples
+                    .parse()
+                    .map_err(|_| PluginError::NotFound(descriptor.id.clone()))?,
             }));
         }
         self.builtin.instantiate(descriptor)
@@ -1865,7 +1962,7 @@ fn every_plugin_is_metered_on_its_way_in_and_out() {
 }
 
 #[test]
-fn the_latency_of_a_chain_is_what_its_plugins_add_while_they_are_in_play() {
+fn the_latency_of_a_chain_is_what_its_plugins_add_and_bypass_keeps_it() {
     let (mut engine, probe) = engine_with_probe();
     let chain = stereo_chain(&mut engine, "Main");
     // Plugins report their latency when they are switched on, so each is
@@ -1878,11 +1975,12 @@ fn the_latency_of_a_chain_is_what_its_plugins_add_while_they_are_in_play() {
     assert_eq!(engine.slot(a).unwrap().latency(), 64);
     assert_eq!(engine.slot(b).unwrap().latency(), 128);
     assert_eq!(engine.chain(chain).unwrap().latency(), 192);
-    // A bypassed plugin is passed around, so its latency is not added.
+    // A bypassed plugin delays what it passes on by as much as it delays its
+    // own output, so the timing never jumps.
     engine.set_bypass(b, true).unwrap();
-    assert_eq!(engine.chain(chain).unwrap().latency(), 64);
-    // It still reports what it would add.
-    assert_eq!(engine.slot(b).unwrap().latency(), 128);
+    assert_eq!(engine.chain(chain).unwrap().latency(), 192);
+    engine.set_chain_bypass(chain, true).unwrap();
+    assert_eq!(engine.chain(chain).unwrap().latency(), 192);
 }
 
 #[test]
@@ -1917,8 +2015,8 @@ fn a_chain_bypass_takes_every_plugin_out_and_leaves_their_own_bypass_alone() {
     assert!(first_block[0][0] < db_to_gain(-3.0) - 1e-3);
     let out = run(&mut rt, 1.0, 40);
     assert_level(&out[0], db_to_gain(-3.0));
-    // A bypassed chain adds no latency.
-    assert_eq!(engine.chain(chain).unwrap().latency(), 0);
+    // A bypassed chain keeps its latency, so nothing downstream shifts.
+    assert_eq!(engine.chain(chain).unwrap().latency(), 32);
     // Each plugin keeps its own setting.
     assert!(!engine.slot(first).unwrap().bypass());
     assert!(engine.slot(second).unwrap().bypass());
@@ -1997,4 +2095,308 @@ fn a_chain_bypass_is_saved_recalled_and_controlled() {
     // The mapping goes when the chain goes.
     engine.remove_chain(chain).unwrap();
     assert!(engine.mappings().is_empty());
+}
+
+/// Send one impulse on every hardware input at the start of the first
+/// block, and return output channel `channel` over `blocks` blocks.
+fn impulse_response(rt: &mut RtProcessor, channel: usize, blocks: usize) -> Vec<f32> {
+    let inputs = rt.config().inputs;
+    let mut response = Vec::with_capacity(blocks * BLOCK);
+    for block in 0..blocks {
+        let hw_in = rt.begin_block(BLOCK);
+        for ch in 0..inputs {
+            hw_in.channel_mut(ch).fill(0.0);
+            if block == 0 {
+                hw_in.channel_mut(ch)[0] = 1.0;
+            }
+        }
+        rt.process_block();
+        response.extend_from_slice(rt.output().channel(channel));
+    }
+    response
+}
+
+/// Where a response is not silent, and how loud it is there.
+fn arrivals(response: &[f32]) -> Vec<(usize, f32)> {
+    response
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.abs() > 1e-4)
+        .map(|(i, s)| (i, (s * 1000.0).round() / 1000.0))
+        .collect()
+}
+
+/// Two mono chains on hardware input 1, one with 16 samples of latency,
+/// meeting in a bus that plays to output 1.
+fn parallel_paths(engine: &mut Engine) -> (ChainId, ChainId, ChainId) {
+    let slow = engine.add_chain("Slow", 1);
+    engine.set_chain_input(slow, Some(0)).unwrap();
+    engine.add_plugin(slow, None, &lag_descriptor(16)).unwrap();
+    let fast = engine.add_chain("Fast", 1);
+    engine.set_chain_input(fast, Some(0)).unwrap();
+    let bus = engine.add_chain("Bus", 1);
+    for from in [slow, fast] {
+        engine
+            .add_route(Route::new(
+                Source::Chain {
+                    chain: from,
+                    channel: 0,
+                },
+                Dest::Chain {
+                    chain: bus,
+                    channel: 0,
+                },
+            ))
+            .unwrap();
+    }
+    engine.set_chain_output(bus, Some(0)).unwrap();
+    (slow, fast, bus)
+}
+
+#[test]
+fn parallel_chains_are_lined_up_where_they_meet() {
+    let mut engine = engine();
+    let (slow, fast, bus) = parallel_paths(&mut engine);
+    assert!(engine.latency_compensation(), "on for a new session");
+    let mut rt = engine.start(config(1, 1)).unwrap();
+
+    // The fast path waits for the slow one: one impulse, twice as loud,
+    // instead of two that comb-filter.
+    let response = impulse_response(&mut rt, 0, 4);
+    assert_eq!(arrivals(&response), [(16, 2.0)]);
+
+    let timing = engine.timing();
+    let from = |chain| Source::Chain { chain, channel: 0 };
+    let into_bus = Dest::Chain {
+        chain: bus,
+        channel: 0,
+    };
+    assert_eq!(timing.route_delay(from(fast), into_bus), 16);
+    assert_eq!(timing.route_delay(from(slow), into_bus), 0);
+    assert_eq!(timing.input_delay(bus), 16);
+    assert_eq!(timing.chain(slow).output, 16);
+    assert_eq!(timing.chain(bus).input, 16);
+    assert_eq!(timing.chain(bus).output, 16);
+
+    // Off: each path arrives when it arrives.
+    engine.set_latency_compensation(false);
+    run(&mut rt, 0.0, 20);
+    let response = impulse_response(&mut rt, 0, 4);
+    assert_eq!(arrivals(&response), [(0, 1.0), (16, 1.0)]);
+    assert_eq!(engine.timing().route_delay(from(fast), into_bus), 0);
+    // The latest path still says when the bus's input arrives.
+    assert_eq!(engine.timing().chain(bus).input, 16);
+
+    // And on again.
+    engine.set_latency_compensation(true);
+    run(&mut rt, 0.0, 20);
+    let response = impulse_response(&mut rt, 0, 4);
+    assert_eq!(arrivals(&response), [(16, 2.0)]);
+}
+
+#[test]
+fn hardware_outputs_line_up_what_they_receive() {
+    let mut engine = engine();
+    let slow = engine.add_chain("Slow", 1);
+    engine.set_chain_input(slow, Some(0)).unwrap();
+    engine.add_plugin(slow, None, &lag_descriptor(16)).unwrap();
+    engine.set_chain_output(slow, Some(0)).unwrap();
+    let fast = engine.add_chain("Fast", 1);
+    engine.set_chain_input(fast, Some(0)).unwrap();
+    engine.set_chain_output(fast, Some(0)).unwrap();
+    // A third chain on an output of its own is not made to wait.
+    let alone = engine.add_chain("Alone", 1);
+    engine.set_chain_input(alone, Some(0)).unwrap();
+    engine.set_chain_output(alone, Some(1)).unwrap();
+    let mut rt = engine.start(config(1, 2)).unwrap();
+
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 2.0)]);
+    run(&mut rt, 0.0, 4);
+    assert_eq!(arrivals(&impulse_response(&mut rt, 1, 4)), [(0, 1.0)]);
+}
+
+#[test]
+fn compensation_follows_the_plugins_as_they_change() {
+    let mut engine = engine();
+    let (slow, fast, _bus) = parallel_paths(&mut engine);
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 2.0)]);
+
+    // More latency on the fast path: now the slow one waits for it.
+    engine.add_plugin(fast, None, &lag_descriptor(40)).unwrap();
+    run(&mut rt, 0.0, 20);
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(40, 2.0)]);
+
+    // A bypassed plugin keeps its latency, so bypassing changes nothing.
+    let lag = engine.chain(slow).unwrap().slots()[0].id();
+    engine.set_bypass(lag, true).unwrap();
+    run(&mut rt, 0.0, 20);
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(40, 2.0)]);
+    engine.set_chain_bypass(fast, true).unwrap();
+    run(&mut rt, 0.0, 20);
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(40, 2.0)]);
+
+    // Removing a plugin takes its latency away again.
+    engine.set_chain_bypass(fast, false).unwrap();
+    let forty = engine.chain(fast).unwrap().slots()[0].id();
+    engine.remove_plugin(forty).unwrap();
+    for _ in 0..4 {
+        run(&mut rt, 0.0, 5);
+        engine.idle();
+    }
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 2.0)]);
+}
+
+#[test]
+fn a_bypassed_plugin_passes_its_input_on_as_late_as_its_output() {
+    let mut engine = engine();
+    let chain = engine.add_chain("Main", 1);
+    engine.set_chain_input(chain, Some(0)).unwrap();
+    engine.set_chain_output(chain, Some(0)).unwrap();
+    let lag = engine.add_plugin(chain, None, &lag_descriptor(16)).unwrap();
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 1.0)]);
+
+    // Bypassed, and in the middle of the crossfade: one impulse, on time.
+    engine.set_bypass(lag, true).unwrap();
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 1.0)]);
+    run(&mut rt, 0.0, 20);
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 1.0)]);
+
+    // The plugin is skipped while bypassed, so whatever it held stays in
+    // it. Coming back, that must not be heard: it is fed before it is
+    // faded in.
+    engine.set_bypass(lag, false).unwrap();
+    run(&mut rt, 0.5, 20);
+    // Bypassed with signal going through, so the plugin is skipped still
+    // holding it; then the signal stops.
+    engine.set_bypass(lag, true).unwrap();
+    run(&mut rt, 0.5, 20);
+    run(&mut rt, 0.0, 20);
+    engine.set_bypass(lag, false).unwrap();
+    let back = run_blocks(&mut rt, 0.0, 12);
+    assert!(
+        back.iter().all(|s| s.abs() < 1e-6),
+        "stale samples came back: {:?}",
+        arrivals(&back)
+    );
+    assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 1.0)]);
+}
+
+#[test]
+fn a_key_is_lined_up_with_the_signal_at_the_plugin_it_keys() {
+    let (mut engine, probe) = engine_with_probe();
+    probe.sidechain_inputs.store(1, Ordering::SeqCst);
+    let chain = engine.add_chain("Main", 1);
+    engine.set_chain_input(chain, Some(0)).unwrap();
+    let before = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    engine.add_plugin(chain, None, &lag_descriptor(16)).unwrap();
+    let after = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    for slot in [before, after] {
+        engine
+            .set_sidechain(slot, Some(SidechainSource::Hardware(1)))
+            .unwrap();
+    }
+    // Keyed from a chain that is later still: the key is not delayed, and
+    // the chain is not held up for it.
+    let late = engine.add_chain("Late", 1);
+    engine.set_chain_input(late, Some(1)).unwrap();
+    engine.add_plugin(late, None, &lag_descriptor(64)).unwrap();
+    let _rt = engine.start(config(2, 1)).unwrap();
+
+    let timing = engine.timing();
+    let key = |slot| Dest::Sidechain { slot, channel: 0 };
+    let input = Source::Hardware { channel: 1 };
+    // The probes report 32 samples of latency of their own.
+    assert_eq!(timing.route_delay(input, key(before)), 0);
+    assert_eq!(timing.route_delay(input, key(after)), 32 + 16);
+    engine
+        .set_sidechain(after, Some(SidechainSource::Chain(late)))
+        .unwrap();
+    let timing = engine.timing();
+    let from_late = Source::Chain {
+        chain: late,
+        channel: 0,
+    };
+    assert_eq!(timing.route_delay(from_late, key(after)), 0);
+    assert_eq!(timing.chain(chain).input, 0);
+}
+
+#[test]
+fn the_compensation_setting_is_saved_with_the_session() {
+    let mut engine = engine();
+    engine.set_latency_compensation(false);
+    let json = engine.to_session().to_json().unwrap();
+    let mut reopened = Engine::new(Box::new(BuiltinLoader));
+    reopened.load_session(Session::from_json(&json).unwrap());
+    assert!(!reopened.latency_compensation());
+    // Sessions from before it existed open with it on.
+    let old = json.replace("\"latency_compensation\": false,", "");
+    assert!(!old.contains("latency_compensation"), "{old}");
+    reopened.load_session(Session::from_json(&old).unwrap());
+    assert!(reopened.latency_compensation());
+}
+
+/// Run `blocks` blocks of a constant input and return all of output 1.
+fn run_blocks(rt: &mut RtProcessor, input: f32, blocks: usize) -> Vec<f32> {
+    let inputs = rt.config().inputs;
+    let mut all = Vec::with_capacity(blocks * BLOCK);
+    for _ in 0..blocks {
+        let hw_in = rt.begin_block(BLOCK);
+        for ch in 0..inputs {
+            hw_in.channel_mut(ch).fill(input);
+        }
+        rt.process_block();
+        all.extend_from_slice(rt.output().channel(0));
+    }
+    all
+}
+
+#[test]
+fn a_change_of_compensation_is_crossfaded_not_stepped() {
+    let mut engine = engine();
+    parallel_paths(&mut engine);
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    // A 1 kHz tone: each path alone moves at most about 0.13 a sample.
+    let mut n = 0_usize;
+    let mut tone = |rt: &mut RtProcessor, blocks: usize| -> Vec<f32> {
+        let mut out = Vec::new();
+        for _ in 0..blocks {
+            let hw_in = rt.begin_block(BLOCK);
+            for sample in hw_in.channel_mut(0).iter_mut() {
+                *sample = (n as f32 * std::f32::consts::TAU * 1000.0 / 48_000.0).sin();
+                n += 1;
+            }
+            rt.process_block();
+            out.extend_from_slice(rt.output().channel(0));
+        }
+        out
+    };
+    let largest_step = |samples: &[f32]| {
+        samples
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let before = tone(&mut rt, 20);
+    let steady = largest_step(&before[64..]);
+    // Switching compensation off moves the fast path 16 samples, a third of
+    // a cycle: stepped, that is a jump of well over 1 where it happens,
+    // which is between the last block before and the first block after.
+    engine.set_latency_compensation(false);
+    let mut through = vec![*before.last().unwrap()];
+    through.extend(tone(&mut rt, 20));
+    assert!(
+        largest_step(&through) < steady * 1.5,
+        "a step of {} against {steady} when the delay changed",
+        largest_step(&through)
+    );
+    engine.set_latency_compensation(true);
+    let mut back = vec![*through.last().unwrap()];
+    back.extend(tone(&mut rt, 20));
+    assert!(
+        largest_step(&back) < steady * 1.5,
+        "a step of {} against {steady} when the delay changed back",
+        largest_step(&back)
+    );
 }
