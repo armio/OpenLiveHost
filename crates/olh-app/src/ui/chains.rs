@@ -8,15 +8,16 @@ use eframe::egui::{
 };
 use olh_core::{
     ControlTarget, HardwarePatch, PluginDescriptor, PluginFormat, SidechainPatch, SidechainSource,
-    SlotId,
+    SlotId, Widths,
 };
 
 use super::drag;
 use super::kit::{self, Icon, Kind, Led, Pill};
 use super::widgets::{self, GainModule, Power, GAIN_MODULE_HEIGHT};
 use super::{
-    channel_range_label, latency_text, samples_text, sidechain_label, theme, width_label, Action,
-    ChainView, HardwareView, MeterBars, PluginBars, SlotView, UiState,
+    channel_range_label, latency_is_high, latency_text, samples_text, sidechain_label, theme,
+    width_label, Action, ChainView, HardwareView, MeterBars, PluginBars, SlotView, UiState,
+    HIGH_LATENCY_MS,
 };
 
 /// Width of a strip's contents.
@@ -128,11 +129,13 @@ pub fn chains_panel(
         state.drop_target = None;
         return;
     }
-    drag::ghost(ui.ctx(), &carried);
+    let refusal = plugin_refusal(&carried, state.drop_target, chains);
+    let copying = copying(ui, &carried);
+    drag::ghost(ui.ctx(), &carried, copying, refusal.as_deref());
     if ui.input(|i| i.pointer.any_released()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
         if let Some(target) = state.drop_target.take() {
-            if let Some(action) = drop_action(&carried, target, chains) {
+            if let Some(action) = drop_action(&carried, target, chains, copying) {
                 actions.push(action);
             }
         }
@@ -196,7 +199,35 @@ fn carry_over_strips(
     .clamp(visible.left() + 2.0, visible.right() - 2.0);
     let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
     let bottom = rects.iter().map(|r| r.bottom()).fold(0.0, f32::max);
-    drag::paint_bar(ui, egui::pos2(x, top), egui::pos2(x, bottom));
+    drag::paint_bar(ui, egui::pos2(x, top), egui::pos2(x, bottom), false);
+}
+
+/// Whether letting go copies rather than moves: a plugin carried with
+/// Option (Alt) held.
+fn copying(ui: &Ui, carried: &drag::Carried) -> bool {
+    matches!(carried, drag::Carried::Plugin { .. }) && ui.input(|i| i.modifiers.alt)
+}
+
+/// Why a carried plugin cannot be let go where it is over: *Stereo only ·
+/// Main has 8 channels*. Letting go there anyway is refused by the engine,
+/// which says so in the status bar.
+fn plugin_refusal(
+    carried: &drag::Carried,
+    target: Option<drag::DropTarget>,
+    chains: &[ChainView],
+) -> Option<String> {
+    let (drag::Carried::Plugin { widths, .. }, Some(drag::DropTarget::Plugin { chain, .. })) =
+        (carried, target)
+    else {
+        return None;
+    };
+    let chain = chains.iter().find(|c| c.id == chain)?;
+    let reason = super::width_refusal(*widths, chain.channels)?;
+    Some(format!(
+        "{reason} · {} {}",
+        chain.name,
+        olh_core::plugin::chain_width_words(chain.channels)
+    ))
 }
 
 /// The move that letting go of `carried` at `target` makes, if any.
@@ -204,11 +235,18 @@ pub fn drop_action(
     carried: &drag::Carried,
     target: drag::DropTarget,
     chains: &[ChainView],
+    copying: bool,
 ) -> Option<Action> {
     match (carried, target) {
         (drag::Carried::Chain { id, .. }, drag::DropTarget::Chain { gap }) => {
             let from = chains.iter().position(|c| c.id == *id)?;
             drag::landing(Some(from), gap).map(|to| Action::MoveChainTo(*id, to))
+        }
+        // A copy lands in the gap as it is, beside the original too.
+        (drag::Carried::Plugin { slot, .. }, drag::DropTarget::Plugin { chain, gap })
+            if copying =>
+        {
+            Some(Action::CopyPlugin(*slot, chain, gap))
         }
         (drag::Carried::Plugin { slot, .. }, drag::DropTarget::Plugin { chain, gap }) => {
             let into = chains.iter().find(|c| c.id == chain)?;
@@ -303,7 +341,7 @@ fn strip(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = SECTION_GAP;
                         header(ui, &strip, state, actions);
-                        end_module(ui, End::Input, chain, hardware, state, actions);
+                        end_module(ui, End::Input, &strip, hardware, state, actions);
 
                         let list = list_height(strip.inner_height);
                         list_rect = ui
@@ -332,7 +370,7 @@ fn strip(
                             .rect;
                         latency_total(ui, chain, hardware);
 
-                        end_module(ui, End::Output, chain, hardware, state, actions);
+                        end_module(ui, End::Output, &strip, hardware, state, actions);
                         switches(ui, chain, actions);
                     });
                 });
@@ -357,7 +395,23 @@ fn strip(
             drag::paint_lifted(ui, response.rect, f32::from(theme::RADIUS_CARD));
         }
         Some(drag::Carried::Plugin { slot, .. }) => {
-            carry_over_plugins(ui, chain, *slot, response.rect, list_rect, &rows, state);
+            let refused = super::width_refusal(
+                match carried {
+                    Some(drag::Carried::Plugin { widths, .. }) => *widths,
+                    _ => None,
+                },
+                chain.channels,
+            )
+            .is_some();
+            carry_over_plugins(
+                ui,
+                chain,
+                *slot,
+                (response.rect, list_rect),
+                &rows,
+                refused,
+                state,
+            );
         }
         _ => {}
     }
@@ -371,9 +425,9 @@ fn carry_over_plugins(
     ui: &Ui,
     chain: &ChainView,
     slot: SlotId,
-    strip_rect: Rect,
-    list_rect: Rect,
+    (strip_rect, list_rect): (Rect, Rect),
     rows: &[Rect],
+    refused: bool,
     state: &mut UiState,
 ) {
     let Some(pointer) = ui.ctx().pointer_latest_pos() else {
@@ -394,7 +448,9 @@ fn carry_over_plugins(
         rows.len()
     };
     let from = chain.slots.iter().position(|s| s.id == slot);
-    if drag::landing(from, gap).is_none() {
+    // Moved beside itself it would stay put; a copy can go there.
+    let copying = ui.input(|i| i.modifiers.alt);
+    if !copying && drag::landing(from, gap).is_none() {
         state.drop_target = None;
         return;
     }
@@ -415,6 +471,7 @@ fn carry_over_plugins(
         ui,
         egui::pos2(list_rect.left() + inset, y),
         egui::pos2(list_rect.right() - inset, y),
+        refused,
     );
 }
 
@@ -588,7 +645,10 @@ fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
             Align2::RIGHT_CENTER,
             total,
             theme::mono_medium(theme::SIZE_BODY),
-            if chain.latency == 0 {
+            // 10 ms or more is worth a look: amber.
+            if latency_is_high(chain.latency, rate) {
+                theme::CAUTION
+            } else if chain.latency == 0 {
                 theme::INK_FAINT
             } else {
                 theme::INK
@@ -619,6 +679,16 @@ fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
             latency_text(chain.latency, rate),
             samples_text(chain.latency)
         ));
+        if latency_is_high(chain.latency, rate) {
+            kit::text_row(ui, |ui| {
+                kit::led(ui, Led::Caution);
+                ui.label(format!(
+                    "{HIGH_LATENCY_MS:.0} ms or more: someone singing or playing through \
+                     this chain can feel it. Look for a plugin with a lot of latency \
+                     (a linear-phase or look-ahead mode)."
+                ));
+            });
+        }
         ui.label(format!(
             "Its output is {} after the hardware inputs: what feeds it, then its \
              own plugins.",
@@ -671,10 +741,17 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
     ui.menu_button("Width", |ui| {
         kit::menu_spacing(ui);
         for channels in [1, 2, 4, 6, 8] {
-            if ui
-                .selectable_label(chain.channels == channels, width_label(channels))
-                .clicked()
-            {
+            // A width one of its plugins cannot run at is not offered.
+            let refusal = (chain.channels != channels)
+                .then(|| super::width_change_refusal(chain, channels))
+                .flatten();
+            let choice = ui
+                .add_enabled(
+                    refusal.is_none(),
+                    egui::Button::selectable(chain.channels == channels, width_label(channels)),
+                )
+                .on_disabled_hover_text(refusal.unwrap_or_default());
+            if choice.clicked() {
                 actions.push(Action::SetChainChannels(chain.id, channels));
                 ui.close();
             }
@@ -758,15 +835,77 @@ pub fn patch_label(patch: HardwarePatch, channels: usize) -> String {
     }
 }
 
+/// What feeds a chain's input, in a few words: its hardware inputs, the
+/// chains that feed it, or both (`1–2 + Keys`, `Keys + Vox`, `Keys + 2`).
+pub fn input_label(chain: &ChainView, chains: &[ChainView]) -> String {
+    let names: Vec<&str> = chain
+        .fed_by
+        .iter()
+        .filter_map(|id| chains.iter().find(|c| c.id == *id))
+        .map(|c| c.name.as_str())
+        .collect();
+    let feeds = match names.as_slice() {
+        [] => None,
+        [one] => Some(one.to_string()),
+        [one, two] => Some(format!("{one} + {two}")),
+        [one, rest @ ..] => Some(format!("{one} + {}", rest.len())),
+    };
+    match (chain.input, feeds) {
+        (HardwarePatch::None, Some(feeds)) => feeds,
+        (HardwarePatch::None, None) => patch_label(HardwarePatch::None, chain.channels),
+        (hardware, None) => patch_label(hardware, chain.channels),
+        (hardware, Some(_)) => format!(
+            "{} + {}",
+            patch_label(hardware, chain.channels),
+            match names.len() {
+                1 => names[0].to_string(),
+                n => format!("{n} chains"),
+            }
+        ),
+    }
+}
+
+/// The part of a chain's input menu that feeds it from other chains: each
+/// one ticked on or off, so several can feed it (a bus). A chain this one
+/// already feeds is shown, greyed: feeding it back would make a loop.
+fn feed_menu(ui: &mut Ui, chain: &ChainView, chains: &[ChainView], actions: &mut Vec<Action>) {
+    let others: Vec<&ChainView> = chains.iter().filter(|c| c.id != chain.id).collect();
+    if others.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.label(kit::caption("From another chain"));
+    for other in others {
+        let fed = chain.fed_by.contains(&other.id);
+        let possible = fed || chain.key_sources.contains(&other.id);
+        let mut on = fed;
+        let response = ui
+            .add_enabled_ui(possible, |ui| kit::check(ui, &mut on, &other.name))
+            .inner;
+        let response = if possible {
+            response.on_hover_text(format!("Feed {} from {}", chain.name, other.name))
+        } else {
+            response.on_disabled_hover_text(format!(
+                "{} is fed from {}: feeding it back would make a loop",
+                other.name, chain.name
+            ))
+        };
+        if response.changed() {
+            actions.push(Action::SetChainFeed(chain.id, other.id, on));
+        }
+    }
+}
+
 /// The patch, gain and meter at one end of a chain.
 fn end_module(
     ui: &mut Ui,
     end: End,
-    chain: &ChainView,
+    strip: &Strip<'_>,
     hardware: HardwareView,
     state: &UiState,
     actions: &mut Vec<Action>,
 ) {
+    let chain = strip.chain;
     let meters = state.meters.get(&chain.id);
     let silent = MeterBars::default();
     let (label, what, gain_db, patch, bars, hardware_channels) = match end {
@@ -788,7 +927,16 @@ fn end_module(
         ),
     };
     let name = format!("{} {what}", chain.name);
-    let text = patch_label(patch, chain.channels);
+    let (text, patched) = match end {
+        End::Input => (
+            input_label(chain, strip.chains),
+            patch != HardwarePatch::None || !chain.fed_by.is_empty(),
+        ),
+        End::Output => (
+            patch_label(patch, chain.channels),
+            patch != HardwarePatch::None,
+        ),
+    };
     ui.push_id((label, chain.id), |ui| {
         let response = widgets::gain_module(
             ui,
@@ -797,7 +945,7 @@ fn end_module(
                 name: &name,
                 gain_db,
                 patch: &text,
-                patched: patch != HardwarePatch::None,
+                patched,
                 channels: chain.channels,
                 levels: &bars.level,
                 holds: &bars.hold,
@@ -823,10 +971,13 @@ fn end_module(
                 });
                 ui.close();
             }
+            if end == End::Input {
+                feed_menu(ui, chain, strip.chains, actions);
+            }
         });
         response.patch.on_hover_text(match (end, patch) {
             (_, HardwarePatch::Custom) => "Patched in the routing matrix (Setup → Routing matrix)",
-            (End::Input, _) => "Hardware input this chain listens to",
+            (End::Input, _) => "What this chain listens to: hardware inputs, other chains, or both",
             (End::Output, _) => "Hardware output this chain plays to",
         });
     });
@@ -1056,6 +1207,7 @@ fn slot_row(
                             drag::Carried::Plugin {
                                 slot: slot.id,
                                 name: slot.name.clone(),
+                                widths: slot.widths,
                             },
                         );
                     });
@@ -1337,6 +1489,14 @@ fn slot_menu(
         actions.push(Action::MovePlugin(slot.id, chain.id, index + 1));
         ui.close();
     }
+    if ui
+        .add_enabled(slot.loaded, Button::new("Duplicate"))
+        .on_hover_text("A copy right after it, with the same settings (Option-drag copies too)")
+        .clicked()
+    {
+        actions.push(Action::CopyPlugin(slot.id, chain.id, index + 1));
+        ui.close();
+    }
     ui.separator();
     let mut safe = slot.snapshot_safe;
     if kit::check(ui, &mut safe, "Snapshot safe")
@@ -1591,12 +1751,26 @@ fn add_plugin(
                         ui.add_space(4.0);
                         ui.label(kit::caption(vendor));
                         for plugin in list {
-                            let row = ui.add(
-                                Button::new(&plugin.name)
-                                    .frame_when_inactive(false)
-                                    .right_text(kit::hint(plugin.format.label()))
-                                    .min_size(egui::vec2(ui.available_width(), theme::TOUCH)),
-                            );
+                            // A plugin that cannot run at this chain's width
+                            // is shown, greyed, with what it takes instead.
+                            let refusal = super::width_refusal(plugin.widths, chain.channels);
+                            let row = ui
+                                .add_enabled(
+                                    refusal.is_none(),
+                                    Button::new(&plugin.name)
+                                        .frame_when_inactive(false)
+                                        .right_text(kit::hint(
+                                            refusal.as_deref().unwrap_or(plugin.format.label()),
+                                        ))
+                                        .min_size(egui::vec2(ui.available_width(), theme::TOUCH)),
+                                )
+                                .on_disabled_hover_text(format!(
+                                    "{} {}: {} {}",
+                                    plugin.name,
+                                    plugin.widths.map(Widths::sentence).unwrap_or_default(),
+                                    chain.name,
+                                    olh_core::plugin::chain_width_words(chain.channels)
+                                ));
                             if row.clicked() {
                                 actions.push(Action::AddPlugin(chain.id, plugin.clone()));
                                 ui.close();
@@ -1622,6 +1796,7 @@ mod tests {
             category: String::new(),
             path: Default::default(),
             is_instrument: false,
+            widths: None,
         }
     }
 
@@ -1665,6 +1840,7 @@ mod tests {
             sidechain: SidechainPatch::None,
             channels: 2,
             chain_bypass: false,
+            widths: None,
         };
         // Playing: the power symbol is lit, nothing is written under the
         // name, and its latency counts.
@@ -1761,6 +1937,7 @@ mod tests {
             output: HardwarePatch::None,
             latency: 0,
             key_sources: key_sources.iter().map(|id| ChainId(*id)).collect(),
+            fed_by: Vec::new(),
             timing: Default::default(),
             input_delay: 0,
             delayed_into: Vec::new(),
@@ -1786,6 +1963,7 @@ mod tests {
             sidechain: SidechainPatch::None,
             channels: 2,
             chain_bypass: false,
+            widths: None,
         }
     }
 
@@ -1802,15 +1980,32 @@ mod tests {
         let carry_plugin = |id| Carried::Plugin {
             slot: SlotId(id),
             name: String::new(),
+            widths: None,
         };
 
         // Main to the front; Vox to the end (counted once it is out).
-        let to_front = drop_action(&carry_chain(3), DropTarget::Chain { gap: 0 }, &chains);
+        let to_front = drop_action(
+            &carry_chain(3),
+            DropTarget::Chain { gap: 0 },
+            &chains,
+            false,
+        );
         assert!(matches!(to_front, Some(Action::MoveChainTo(ChainId(3), 0))));
-        let to_end = drop_action(&carry_chain(1), DropTarget::Chain { gap: 3 }, &chains);
+        let to_end = drop_action(
+            &carry_chain(1),
+            DropTarget::Chain { gap: 3 },
+            &chains,
+            false,
+        );
         assert!(matches!(to_end, Some(Action::MoveChainTo(ChainId(1), 2))));
         // Let go beside itself: nothing moves.
-        assert!(drop_action(&carry_chain(2), DropTarget::Chain { gap: 2 }, &chains).is_none());
+        assert!(drop_action(
+            &carry_chain(2),
+            DropTarget::Chain { gap: 2 },
+            &chains,
+            false
+        )
+        .is_none());
 
         // Tone below Trim, in its own chain.
         let down = drop_action(
@@ -1820,6 +2015,7 @@ mod tests {
                 gap: 3,
             },
             &chains,
+            false,
         );
         assert!(matches!(
             down,
@@ -1833,6 +2029,7 @@ mod tests {
                 gap: 0,
             },
             &chains,
+            false,
         );
         assert!(matches!(
             across,
@@ -1843,8 +2040,56 @@ mod tests {
             chain: ChainId(3),
             gap: 0,
         };
-        assert!(drop_action(&carry_chain(1), mixed, &chains).is_none());
-        assert!(drop_action(&carry_plugin(10), DropTarget::Chain { gap: 0 }, &chains).is_none());
+        assert!(drop_action(&carry_chain(1), mixed, &chains, false).is_none());
+        assert!(drop_action(
+            &carry_plugin(10),
+            DropTarget::Chain { gap: 0 },
+            &chains,
+            false
+        )
+        .is_none());
+
+        // With Option held a plugin is copied, into the gap as it is: beside
+        // itself too, where a move would do nothing.
+        let beside = DropTarget::Plugin {
+            chain: ChainId(2),
+            gap: 1,
+        };
+        assert!(drop_action(&carry_plugin(10), beside, &chains, false).is_none());
+        let copy = drop_action(&carry_plugin(10), beside, &chains, true);
+        assert!(matches!(
+            copy,
+            Some(Action::CopyPlugin(SlotId(10), ChainId(2), 1))
+        ));
+        // Option does not copy a chain.
+        let chain_copy = drop_action(&carry_chain(3), DropTarget::Chain { gap: 0 }, &chains, true);
+        assert!(matches!(
+            chain_copy,
+            Some(Action::MoveChainTo(ChainId(3), 0))
+        ));
+    }
+
+    #[test]
+    fn the_input_says_what_feeds_it() {
+        let mut bus = chain(3, "Bus", &[1, 2, 4]);
+        let chains = [
+            chain(1, "Vox", &[]),
+            chain(2, "Keys", &[]),
+            chain(4, "Pads", &[]),
+        ];
+        assert_eq!(input_label(&bus, &chains), "None");
+        bus.fed_by = vec![ChainId(1)];
+        assert_eq!(input_label(&bus, &chains), "Vox");
+        bus.fed_by = vec![ChainId(1), ChainId(2)];
+        assert_eq!(input_label(&bus, &chains), "Vox + Keys");
+        bus.fed_by = vec![ChainId(1), ChainId(2), ChainId(4)];
+        assert_eq!(input_label(&bus, &chains), "Vox + 2");
+        // With hardware inputs as well.
+        bus.input = HardwarePatch::Consecutive(0);
+        bus.fed_by = vec![ChainId(2)];
+        assert_eq!(input_label(&bus, &chains), "1–2 + Keys");
+        bus.fed_by = vec![ChainId(1), ChainId(2)];
+        assert_eq!(input_label(&bus, &chains), "1–2 + 2 chains");
     }
 
     #[test]

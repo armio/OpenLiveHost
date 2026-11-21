@@ -52,8 +52,9 @@ button that cannot be used yet is unlit glass, never a dimmed green.
 
 **Amber and red are for trouble.** A level near the top, a busy processor, a
 dropout, a plugin fault, audio that ran on an efficiency core (amber marks
-along the floor of the CPU timeline), a chain that is bypassed (amber), a
-mute that is engaged (red). A screen with nothing wrong has no amber or red on it apart
+along the floor of the CPU timeline), a chain whose plugins add 10 ms or more
+(its plugin latency figure), a chain that is bypassed (amber), a mute that
+is engaged (red). A screen with nothing wrong has no amber or red on it apart
 from those two switches, which is why they are seen when they appear.
 
 **Red is a light and a fill, never a word.** It does not reach the contrast
@@ -119,7 +120,15 @@ platform guidelines does not compile.
   buttons; chains and plugins are dragged by their names to rearrange them,
   and their menus move them too. Picked up, a thing dims where it was, its
   name follows the finger, and a white bar shows where it will land.
-  Letting go anywhere else, or Escape, puts it back.
+  Letting go anywhere else, or Escape, puts it back. Over a place it
+  cannot go (a plugin onto a chain of a width it cannot take) the bar is
+  red and the reason is under the name; letting go there is refused, and
+  the status bar says why. With Option (Alt) held, a plugin is copied
+  instead of moved, and the name says *Copy*.
+- **What cannot be chosen is still shown.** A plugin a chain cannot take
+  stays in its *Add plugin* list, greyed, with what it takes instead
+  (*Stereo only*); a width a chain's plugins cannot run at stays in its
+  *Width* menu, greyed, naming the plugin.
 - **A swipe is not a drag.** On a touch screen, something that can be moved
   is only picked up once a finger has rested on it for a moment
   (`drag::HOLD_SECONDS`), so a swipe to scroll never rearranges a show.

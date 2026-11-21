@@ -21,6 +21,15 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   them, a level meter at each end, a mute, and a bypass that takes every
   plugin out at once (each keeps its own bypass for when the chain goes back
   in). Mono, stereo or up to 64 channels wide.
+- **Plugins only where they fit** — a plugin runs at the width of its chain
+  or not at all: nothing is summed to mono, spread or passed around it. The
+  *Add plugin* list greys out what a chain cannot take and says why
+  (*Stereo only*); moving, copying or dragging a plugin onto such a chain,
+  or changing a chain to a width one of its plugins cannot take, is refused
+  with the reason in the status bar. A session that already has a plugin on
+  the wrong width opens with that plugin not running, saying why. Widths are
+  found by *Rescan* (each plugin is loaded once) or when a plugin is first
+  loaded, and remembered.
 - **Every plugin, at a glance** — a power button that bypasses it, meters
   for the level going in and the level coming out, and the latency it adds
   in milliseconds. Under the plugins, the chain's total plugin latency and
@@ -134,15 +143,18 @@ Notes for macOS:
   are combined for as long as audio runs, clocked by the output, with the
   input kept in step; no Aggregate Device to set up. One interface for both
   is still best for a show.
-- New chains are patched to outputs 1–2 but to **no input**; opening a
-  microphone is always a deliberate choice.
+- New chains are patched to **no input and no output**: opening a
+  microphone and putting a new sound on the PA are always deliberate
+  choices. Press *IN* and *OUT* on the chain to patch it.
 
 ## Using it
 
 1. **Chain → Add stereo chain** (or mono). The block at the top of the strip
    is its input and the one at the bottom its output: each shows what it is
    patched to, its gain, and the level there. Press *IN* or *OUT* to patch
-   it to the hardware.
+   it to the hardware. The *IN* menu also lists the other chains: tick one
+   to feed this chain from its output (tick several for a bus). A chain
+   that this one already feeds is greyed, since that would be a loop.
 2. **Set a gain** by dragging sideways anywhere on its block (hold Shift for
    fine steps), or press the figure for buttons that step by 1 dB or 0.1 dB
    and return to 0 dB.
@@ -154,7 +166,9 @@ Notes for macOS:
    and OUT meters and the latency it adds; under the plugins, the chain's
    total, and how late its output is after the hardware inputs.
    **Drag a plugin by its name** to move it: up or down its chain, or onto
-   another chain. **Drag a chain by its name** to put it somewhere else in
+   another chain; hold **Option** (Alt) as you let go to copy it there
+   instead (*Duplicate* in its `⋯` menu copies it too). A chain's plugin
+   latency turns amber at 10 ms or more. **Drag a chain by its name** to put it somewhere else in
    the row. A bar shows where it will land; let go anywhere else, or press
    Escape, and nothing moves. On a touch screen, rest your finger on the
    name for a moment before dragging, so a swipe meant to scroll never moves
@@ -256,6 +270,9 @@ cargo run --release -p olh-cli -- devices
 ```bash
 cargo run --release -p olh-cli -- plugins --rescan
 ```
+
+`olh plugins` lists the widths each plugin can run at (*Stereo only*,
+*Any width*), or *not checked* until a rescan or the plugin's first load.
 
 ```bash
 cargo run --release -p olh-cli -- describe au aufx:dely:appl

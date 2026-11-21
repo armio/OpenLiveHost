@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use olh_core::plugin::{
     ActivateConfig, Event, EventQueue, PluginDescriptor, PluginError, PluginFormat, PluginInstance,
-    PluginLoader, PluginProcessor, ProcessContext, Transport,
+    PluginLoader, PluginProcessor, ProcessContext, Transport, Widths,
 };
 use olh_core::session::Session;
 use olh_core::{AudioBuffer, AudioConfig, Engine, SidechainPatch, SidechainSource};
@@ -296,6 +296,33 @@ fn scanning_finds_the_plugin_and_caches_it() {
 }
 
 #[test]
+fn a_rescan_asks_each_plugin_its_widths_once() {
+    let fixture = Fixture::new("widths");
+    let mut plugins = vst3::scan_in(
+        &[fixture.plugins_folder()],
+        &fixture.cache_file(),
+        &mut |_| {},
+    )
+    .plugins;
+    assert_eq!(plugins[0].widths, None, "a scan alone does not ask");
+    let file = fixture.root.join("cache").join("widths.json");
+    let mut asked = Vec::new();
+    let failed =
+        olh_plugins::widths::probe_missing(&file, &mut plugins, &mut HostLoader::new(), &mut |p| {
+            asked.push(p.name.clone())
+        });
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(asked, vec![PLUGIN_NAME.to_string()]);
+    assert_eq!(plugins[0].widths, Some(Widths::of([1, 2])));
+    assert_eq!(plugins[0].widths.unwrap().describe(), "Mono or stereo");
+
+    // The next launch knows without loading it.
+    let mut listed = vst3::cached_in(&fixture.cache_file());
+    olh_plugins::widths::apply_from(&file, &mut listed);
+    assert_eq!(listed[0].widths, Some(Widths::of([1, 2])));
+}
+
+#[test]
 fn parameters_are_described() {
     let fixture = Fixture::new("params");
     let mut instance = fixture.instantiate();
@@ -412,9 +439,11 @@ fn state_round_trips_through_a_fresh_instance() {
 }
 
 #[test]
-fn chain_widths_are_negotiated_or_adapted() {
+fn a_plugin_runs_at_the_chain_width_or_not_at_all() {
     let fixture = Fixture::new("layout");
     let mut instance = fixture.instantiate();
+    // The test plugin takes mono and stereo, and says so before it runs.
+    assert_eq!(instance.channel_widths(), Some(Widths::of([1, 2])));
 
     // Mono: the plugin switches to mono.
     let mut processor = instance.activate(&config(1)).unwrap();
@@ -427,21 +456,15 @@ fn chain_widths_are_negotiated_or_adapted() {
     assert!(close(out[0], 0.25), "{out:?}");
     instance.deactivate(processor);
 
-    // Six channels: the plugin cannot do that and stays at two or fewer;
-    // the remaining chain channels pass through untouched.
-    let mut processor = instance.activate(&config(6)).unwrap();
-    let out = block(
-        processor.as_mut(),
-        6,
-        0.5,
-        &[Event::param(PARAM_GAIN, 0.25)],
+    // Six channels: it cannot, so it does not run. Nothing is adapted
+    // around it.
+    let err = instance.activate(&config(6)).err().expect("refused");
+    assert_eq!(
+        err.to_string(),
+        "plugin does not support this: it can't run with 6 channels in and out"
     );
-    println!("6-channel chain: {out:?}");
-    assert!(close(out[0], 0.25));
-    assert!(close(out[5], 0.5));
-    instance.deactivate(processor);
 
-    // Back to stereo, at another sample rate.
+    // Stereo, at another sample rate, after the refusal.
     let mut processor = instance
         .activate(&ActivateConfig {
             sample_rate: 96_000.0,

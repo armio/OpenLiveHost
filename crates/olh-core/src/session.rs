@@ -387,6 +387,7 @@ mod tests {
                         category: String::new(),
                         path: Default::default(),
                         is_instrument: false,
+                        widths: None,
                     },
                     bypass: true,
                     snapshot_safe: false,

@@ -15,7 +15,7 @@ use olh_audio::StreamRequest;
 use olh_core::session::{CueId, Dest, RecallMode, SnapshotId, Source};
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
-    PluginFormat, SidechainPatch, SidechainSource, SlotId,
+    PluginFormat, SidechainPatch, SidechainSource, SlotId, Widths,
 };
 
 pub mod browser;
@@ -53,6 +53,8 @@ pub struct SlotView {
     pub channels: usize,
     /// The whole chain is bypassed, and this plugin with it.
     pub chain_bypass: bool,
+    /// The chain widths it can run at, if known.
+    pub widths: Option<Widths>,
 }
 
 /// What a panel needs to know about a chain.
@@ -71,8 +73,11 @@ pub struct ChainView {
     pub output: HardwarePatch,
     pub latency: u32,
     /// The chains a plugin on this one could be keyed from: every other
-    /// chain that this one does not already feed.
+    /// chain that this one does not already feed. The same chains can feed
+    /// its input.
     pub key_sources: Vec<ChainId>,
+    /// The chains whose outputs feed its input.
+    pub fed_by: Vec<ChainId>,
     /// When its signal passes its input and its output, in samples after
     /// the hardware inputs.
     pub timing: ChainTiming,
@@ -267,11 +272,15 @@ pub enum Action {
     SetLatencyCompensation(bool),
     SetChainSafe(ChainId, bool),
     SetChainInput(ChainId, Option<u32>),
+    /// Feed the first chain's input from the second's output, or stop.
+    SetChainFeed(ChainId, ChainId, bool),
     SetChainOutput(ChainId, Option<u32>),
 
     AddPlugin(ChainId, PluginDescriptor),
     RemovePlugin(SlotId),
     MovePlugin(SlotId, ChainId, usize),
+    /// Put a copy of a plugin at this index of a chain.
+    CopyPlugin(SlotId, ChainId, usize),
     SetBypass(SlotId, bool),
     SetSlotSafe(SlotId, bool),
     RestartPlugin(SlotId),
@@ -322,6 +331,15 @@ pub fn channel_range_label(first: u32, count: usize) -> String {
     }
 }
 
+/// The plugin latency of a chain at which its total turns amber.
+pub const HIGH_LATENCY_MS: f64 = 10.0;
+
+/// Whether a chain's plugins add enough latency to be worth a look:
+/// [`HIGH_LATENCY_MS`] or more. Without a sample rate it cannot be told.
+pub fn latency_is_high(samples: u32, sample_rate: f64) -> bool {
+    sample_rate > 0.0 && f64::from(samples) / sample_rate * 1000.0 >= HIGH_LATENCY_MS
+}
+
 /// A latency as it is shown: `0 ms`, `0.35 ms`, `46.4 ms`, `200 ms`.
 /// Hundredths below 10 ms, where a fraction of a millisecond is what an
 /// alignment is made of. Without a sample rate to go by, in samples.
@@ -354,6 +372,40 @@ pub fn samples_text(samples: u32) -> String {
 }
 
 /// Short label for a chain's width.
+/// Why a plugin cannot go on a chain `channels` wide, in a few words
+/// (*Stereo only*); `None` if it can, or if what it takes is not known.
+pub fn width_refusal(widths: Option<Widths>, channels: usize) -> Option<String> {
+    widths
+        .filter(|w| !w.contains(channels))
+        .map(Widths::describe)
+}
+
+/// Why a chain cannot become `channels` wide: the plugins on it that cannot
+/// run at that width, by name.
+pub fn width_change_refusal(chain: &ChainView, channels: usize) -> Option<String> {
+    let misfits: Vec<String> = chain
+        .slots
+        .iter()
+        .filter_map(|slot| {
+            let widths = slot.widths.filter(|w| !w.contains(channels))?;
+            Some(format!("{} {}", slot.name, widths.sentence()))
+        })
+        .collect();
+    match misfits.as_slice() {
+        [] => None,
+        [one] => Some(capitalised(one)),
+        [one, rest @ ..] => Some(format!("{} (and {} more)", capitalised(one), rest.len())),
+    }
+}
+
+fn capitalised(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 pub fn width_label(channels: usize) -> String {
     match channels {
         1 => "MONO".to_string(),
@@ -365,6 +417,83 @@ pub fn width_label(channels: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ten_milliseconds_of_plugin_latency_is_worth_a_look() {
+        // 480 samples at 48 kHz is exactly 10 ms.
+        assert!(!latency_is_high(479, 48_000.0));
+        assert!(latency_is_high(480, 48_000.0));
+        assert!(latency_is_high(441, 44_100.0));
+        assert!(!latency_is_high(0, 48_000.0));
+        // Without a sample rate it cannot be told.
+        assert!(!latency_is_high(100_000, 0.0));
+    }
+
+    fn slot(name: &str, widths: Option<Widths>) -> SlotView {
+        SlotView {
+            id: SlotId(1),
+            name: name.into(),
+            vendor: String::new(),
+            format: PluginFormat::Vst3,
+            bypass: false,
+            snapshot_safe: false,
+            loaded: true,
+            active: true,
+            restarting: false,
+            error: None,
+            latency: 0,
+            editor_open: false,
+            sidechain_inputs: 0,
+            sidechain: SidechainPatch::None,
+            channels: 2,
+            chain_bypass: false,
+            widths,
+        }
+    }
+
+    #[test]
+    fn a_width_that_does_not_fit_says_why() {
+        assert_eq!(
+            width_refusal(Some(Widths::of([2])), 8).as_deref(),
+            Some("Stereo only")
+        );
+        assert_eq!(width_refusal(Some(Widths::of([2])), 2), None);
+        // Not known: offered, and trying it decides.
+        assert_eq!(width_refusal(None, 8), None);
+
+        let chain = ChainView {
+            id: ChainId(1),
+            name: "Keys".into(),
+            channels: 2,
+            input_gain_db: 0.0,
+            output_gain_db: 0.0,
+            mute: false,
+            bypass: false,
+            snapshot_safe: false,
+            input: HardwarePatch::None,
+            output: HardwarePatch::None,
+            latency: 0,
+            key_sources: Vec::new(),
+            fed_by: Vec::new(),
+            timing: Default::default(),
+            input_delay: 0,
+            delayed_into: Vec::new(),
+            slots: vec![
+                slot("Pro-Q", Some(Widths::of([1, 2]))),
+                slot("Saturn", Some(Widths::of([2]))),
+                slot("Mystery", None),
+            ],
+        };
+        assert_eq!(width_change_refusal(&chain, 2), None);
+        assert_eq!(
+            width_change_refusal(&chain, 1).as_deref(),
+            Some("Saturn is stereo only")
+        );
+        assert_eq!(
+            width_change_refusal(&chain, 8).as_deref(),
+            Some("Pro-Q is mono or stereo (and 1 more)")
+        );
+    }
 
     #[test]
     fn latencies_are_written_in_milliseconds() {

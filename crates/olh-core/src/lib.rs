@@ -38,7 +38,7 @@ pub use parallel::{HelperSetup, MAX_HELPERS};
 pub use plugin::{
     ActivateConfig, Event, EventKind, EventQueue, ParamInfo, ParentWindow, PluginDescriptor,
     PluginError, PluginEvent, PluginFormat, PluginInstance, PluginLoader, PluginProcessor,
-    PortBuffers, ProcessContext, Transport,
+    PortBuffers, ProcessContext, Transport, Widths, MAX_WIDTH,
 };
 pub use session::{
     ChainId, Cue, CueId, Dest, RecallMode, Route, Session, SessionError, SlotId, Snapshot,

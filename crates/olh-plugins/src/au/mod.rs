@@ -180,6 +180,7 @@ unsafe fn describe(component: AudioComponent) -> Option<PluginDescriptor> {
         category: category_of(description.componentType).to_string(),
         path: Default::default(),
         is_instrument: description.componentType == TYPE_INSTRUMENT,
+        widths: None,
     })
 }
 

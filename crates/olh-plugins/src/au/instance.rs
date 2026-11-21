@@ -42,7 +42,7 @@ use objc2_core_foundation::{
 };
 use olh_core::plugin::{
     ActivateConfig, EventKind, ParamInfo, ParentWindow, PluginDescriptor, PluginError, PluginEvent,
-    PluginInstance, PluginProcessor, PortBuffers, ProcessContext,
+    PluginInstance, PluginProcessor, PortBuffers, ProcessContext, Widths,
 };
 use olh_core::util::AtomicF64;
 
@@ -51,7 +51,10 @@ use super::{
     empty_description, get_property, property_info, set_property, status_string, take_cf_string,
     OSStatus,
 };
-use crate::au_id::{choose_channels, parse_id, TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT};
+use crate::au_id::{
+    choose_channels, layout_for, parse_id, widths_from_supported, TYPE_INSTRUMENT,
+    TYPE_MUSIC_EFFECT,
+};
 
 const UNIT_INDEXED: u32 = 1;
 const UNIT_BOOLEAN: u32 = 2;
@@ -97,6 +100,8 @@ pub struct AuInstance {
     wants_midi: bool,
     initialized: bool,
     sample_rate: f64,
+    /// The chain widths it can run at, once worked out.
+    widths: Option<Widths>,
     editor: Option<AuEditor>,
 }
 
@@ -180,6 +185,7 @@ fn instantiate_with(
         wants_midi: component_type == TYPE_INSTRUMENT || component_type == TYPE_MUSIC_EFFECT,
         initialized: false,
         sample_rate: 48_000.0,
+        widths: None,
         editor: None,
     };
     // SAFETY: the unit was just created and is exclusively ours.
@@ -650,14 +656,6 @@ impl AuInstance {
         .is_ok()
     }
 
-    /// Channel count the unit currently has on a main bus.
-    ///
-    /// # Safety
-    /// `self.unit` must be valid.
-    unsafe fn current_channels(&self, scope: AudioUnitScope) -> usize {
-        self.bus_channels(scope, 0)
-    }
-
     /// Channel count the unit currently has on one of its buses.
     ///
     /// # Safety
@@ -853,34 +851,18 @@ impl PluginInstance for AuInstance {
             }
             self.sample_rate = config.sample_rate;
 
+            // The chain's width in and out (out only, for an instrument), or
+            // not at all: nothing is summed, spread or passed around it.
             let supported = self.supported_channels();
-            let candidates = choose_channels(&supported, config.channels, self.has_input);
-            let mut layout = None;
-            for (inputs, outputs) in candidates {
-                if self.set_formats(config.sample_rate, inputs, outputs) {
-                    layout = Some((inputs, outputs));
-                    break;
-                }
-            }
-            let (inputs, outputs) = match layout {
-                Some(layout) => layout,
-                None => {
-                    // The unit accepted none of our layouts: keep whatever it
-                    // has and adapt around it, as long as it runs at our rate.
-                    let inputs = if self.has_input {
-                        self.current_channels(kAudioUnitScope_Input)
-                    } else {
-                        0
-                    };
-                    let outputs = self.current_channels(kAudioUnitScope_Output);
-                    if outputs == 0 || !self.set_formats(config.sample_rate, inputs, outputs) {
-                        return Err(PluginError::Unsupported(format!(
-                            "no usable channel layout for a {}-channel chain",
-                            config.channels
-                        )));
-                    }
-                    (inputs, outputs)
-                }
+            let layout = choose_channels(&supported, config.channels, self.has_input).filter(
+                |(inputs, outputs)| self.set_formats(config.sample_rate, *inputs, *outputs),
+            );
+            let Some((inputs, outputs)) = layout else {
+                return Err(PluginError::Unsupported(format!(
+                    "it can't run with {} channels {}",
+                    config.channels,
+                    if self.has_input { "in and out" } else { "out" }
+                )));
             };
 
             let max_frames = config.max_block as u32;
@@ -949,6 +931,29 @@ impl PluginInstance for AuInstance {
             self.initialized = true;
             Ok(processor)
         }
+    }
+
+    fn channel_widths(&mut self) -> Option<Widths> {
+        if self.widths.is_some() {
+            return self.widths;
+        }
+        // Formats can only be tried on a unit that is not running.
+        if self.initialized {
+            return None;
+        }
+        let supported = self.supported_channels();
+        let widths = widths_from_supported(&supported, self.has_input).unwrap_or_else(|| {
+            // Not published: try each width on the unit itself.
+            let rate = self.sample_rate;
+            let has_input = self.has_input;
+            Widths::probe(|n| {
+                let (inputs, outputs) = layout_for(n, has_input);
+                // SAFETY: the unit is valid and not initialized.
+                unsafe { self.set_formats(rate, inputs, outputs) }
+            })
+        });
+        self.widths = Some(widths);
+        Some(widths)
     }
 
     fn deactivate(&mut self, processor: Box<dyn PluginProcessor>) {

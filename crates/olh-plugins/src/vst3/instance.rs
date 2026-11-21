@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use olh_core::plugin::{
     ActivateConfig, EventKind, ParamInfo, ParentWindow, PluginDescriptor, PluginError, PluginEvent,
-    PluginInstance, PluginProcessor, PortBuffers, ProcessContext as HostContext,
+    PluginInstance, PluginProcessor, PortBuffers, ProcessContext as HostContext, Widths,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use vst3::Steinberg::Vst::*;
@@ -73,6 +73,8 @@ pub struct Vst3Instance {
     /// Values the processor reported, on their way to the controller.
     feedback: Option<Consumer<(u32, f64)>>,
     active: bool,
+    /// The chain widths it can run at, once worked out.
+    widths: Option<Widths>,
     editor: Option<Editor>,
     // Kept alive for as long as the plugin may call back into them.
     _handler: ComWrapper<ComponentHandler>,
@@ -169,6 +171,7 @@ impl Vst3Instance {
                 handler_state,
                 feedback: None,
                 active: false,
+                widths: None,
                 editor: None,
                 _handler: handler,
                 _host: host,
@@ -213,6 +216,43 @@ impl Vst3Instance {
                 arrangement
             })
             .collect()
+    }
+
+    /// Ask for `channels` on the main input (if it has one) and the main
+    /// output, the other buses as they are, and check the plugin really
+    /// took it. Only while it is not active.
+    unsafe fn take_width(&self, channels: usize, sidechain: Option<(i32, usize)>) -> bool {
+        let input_buses = self.component.getBusCount(AUDIO, INPUT).max(0);
+        let output_buses = self.component.getBusCount(AUDIO, OUTPUT).max(0);
+        if output_buses == 0 {
+            return false;
+        }
+        let mut inputs = self.current_arrangements(INPUT, input_buses);
+        let mut outputs = self.current_arrangements(OUTPUT, output_buses);
+        let wanted = arrangement_for(channels);
+        if let Some(main) = inputs.first_mut() {
+            *main = wanted;
+        }
+        if let Some((index, key)) = sidechain {
+            if let Some(slot) = inputs.get_mut(index as usize) {
+                *slot = arrangement_for(key);
+            }
+        }
+        outputs[0] = wanted;
+        let accepted = self.processor.setBusArrangements(
+            if inputs.is_empty() {
+                ptr::null_mut()
+            } else {
+                inputs.as_mut_ptr()
+            },
+            input_buses,
+            outputs.as_mut_ptr(),
+            output_buses,
+        ) == kResultOk;
+        // Some plugins say yes and keep a layout of their own.
+        accepted
+            && self.bus_channels(OUTPUT, 0) == channels
+            && (input_buses == 0 || self.bus_channels(INPUT, 0) == channels)
     }
 
     /// The plugin's sidechain: its first auxiliary audio input, and the
@@ -270,16 +310,6 @@ impl PluginInstance for Vst3Instance {
                 ));
             }
 
-            // Ask for the chain's width on the main buses, then for stereo,
-            // then for mono. A plugin that takes none of them keeps a layout
-            // of its own, and the port buffers adapt around whatever it
-            // ends up with.
-            let mut widths = vec![config.channels];
-            for fallback in [2, 1] {
-                if !widths.contains(&fallback) {
-                    widths.push(fallback);
-                }
-            }
             // The sidechain is only used when the host has something to feed
             // it with; the plugin is asked for the width the host will supply
             // and keeps its own if it refuses.
@@ -288,43 +318,18 @@ impl PluginInstance for Vst3Instance {
             } else {
                 None
             };
-            for width in widths {
-                let mut inputs = self.current_arrangements(INPUT, input_buses);
-                let mut outputs = self.current_arrangements(OUTPUT, output_buses);
-                let wanted = arrangement_for(width);
-                if let Some(main) = inputs.first_mut() {
-                    *main = wanted;
-                }
-                if let Some(key) = sidechain.and_then(|index| inputs.get_mut(index as usize)) {
-                    *key = arrangement_for(config.sidechain_channels);
-                }
-                outputs[0] = wanted;
-                let accepted = self.processor.setBusArrangements(
-                    if inputs.is_empty() {
-                        ptr::null_mut()
-                    } else {
-                        inputs.as_mut_ptr()
-                    },
-                    input_buses,
-                    outputs.as_mut_ptr(),
-                    output_buses,
-                );
-                if accepted == kResultOk {
-                    break;
-                }
+            // The chain's width on the main buses, or not at all: nothing is
+            // summed, spread or passed around the plugin.
+            let key = sidechain.map(|index| (index, config.sidechain_channels));
+            if !self.take_width(config.channels, key) {
+                return Err(PluginError::Unsupported(format!(
+                    "it can't run with {} channels {}",
+                    config.channels,
+                    if input_buses > 0 { "in and out" } else { "out" }
+                )));
             }
-
-            let main_inputs = if input_buses > 0 {
-                self.bus_channels(INPUT, 0)
-            } else {
-                0
-            };
-            let main_outputs = self.bus_channels(OUTPUT, 0);
-            if main_outputs == 0 {
-                return Err(PluginError::Unsupported(
-                    "the plugin's main output has no channels".into(),
-                ));
-            }
+            let main_inputs = if input_buses > 0 { config.channels } else { 0 };
+            let main_outputs = config.channels;
 
             // The main buses are always on. The sidechain is on only while
             // it is fed: switched off, the plugin keys from its own input.
@@ -394,6 +399,21 @@ impl PluginInstance for Vst3Instance {
     fn latency_samples(&mut self) -> u32 {
         // SAFETY: plain getter on a valid processor.
         unsafe { self.processor.getLatencySamples() }
+    }
+
+    fn channel_widths(&mut self) -> Option<Widths> {
+        if self.widths.is_some() {
+            return self.widths;
+        }
+        // Arrangements can only be changed while it is not processing.
+        if self.active {
+            return None;
+        }
+        // SAFETY: the plugin is inactive; every call is a plain bus query or
+        // arrangement request.
+        let widths = Widths::probe(|n| unsafe { self.take_width(n, None) });
+        self.widths = Some(widths);
+        Some(widths)
     }
 
     fn sidechain_channels(&mut self, _channels: usize) -> usize {

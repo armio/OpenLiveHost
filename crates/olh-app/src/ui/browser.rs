@@ -135,7 +135,21 @@ fn plugin_row(
                 Some(chain) => format!("Add {} to {}", plugin.name, chain.name),
                 None => format!("Add {} to a chain", plugin.name),
             };
-            let add = kit::icon_button(ui, Icon::Plus, &add_name);
+            // Not offered for a chain it cannot run at the width of.
+            let refusal =
+                target.and_then(|chain| super::width_refusal(plugin.widths, chain.channels));
+            let add = ui
+                .add_enabled_ui(refusal.is_none(), |ui| {
+                    kit::icon_button(ui, Icon::Plus, &add_name)
+                })
+                .inner;
+            if let (Some(refusal), Some(chain)) = (&refusal, target) {
+                add.clone().on_disabled_hover_text(format!(
+                    "{refusal}: {} {}",
+                    chain.name,
+                    olh_core::plugin::chain_width_words(chain.channels)
+                ));
+            }
             match target {
                 Some(chain) => {
                     if add.clicked() {
@@ -181,7 +195,7 @@ fn plugin_row(
             let shortcut = response.double_clicked()
                 // Enter or Space on a focused row.
                 || (response.clicked() && response.has_focus() && response.hover_pos().is_none());
-            if shortcut {
+            if shortcut && refusal.is_none() {
                 if let Some(chain) = target {
                     actions.push(Action::AddPlugin(chain.id, plugin.clone()));
                 }
@@ -198,6 +212,9 @@ fn plugin_row(
                         line.push_str(&format!(" · v{}", plugin.version));
                     }
                     ui.label(line);
+                    if let Some(widths) = plugin.widths {
+                        ui.label(widths.describe());
+                    }
                     ui.label(kit::hint(&plugin.id));
                 })
                 .context_menu(|ui| add_to_menu(ui, plugin, chains, actions));
@@ -213,7 +230,14 @@ fn add_to_menu(
     actions: &mut Vec<Action>,
 ) {
     for chain in chains {
-        if ui.button(format!("Add to {}", chain.name)).clicked() {
+        let refusal = super::width_refusal(plugin.widths, chain.channels);
+        let choice = ui
+            .add_enabled(
+                refusal.is_none(),
+                egui::Button::new(format!("Add to {}", chain.name)),
+            )
+            .on_disabled_hover_text(refusal.unwrap_or_default());
+        if choice.clicked() {
             actions.push(Action::AddPlugin(chain.id, plugin.clone()));
             ui.close();
         }
