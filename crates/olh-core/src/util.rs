@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Anything at or below this level is treated as silence (`-inf`).
 pub const MIN_DB: f32 = -90.0;
-/// Top of the fader travel.
-pub const MAX_FADER_DB: f32 = 10.0;
+/// Bottom of a chain's gain controls. At or below this the chain is silent.
+pub const GAIN_MIN_DB: f32 = -60.0;
+/// Top of a chain's gain controls.
+pub const GAIN_MAX_DB: f32 = 24.0;
 
 /// Convert decibels to a linear gain factor. Values at or below [`MIN_DB`] map to 0.
 #[inline]
@@ -27,23 +29,44 @@ pub fn gain_to_db(gain: f32) -> f32 {
     }
 }
 
-/// Break points of the fader law: `(position, dB)`.
+/// Break points of the gain law: `(position, dB)`.
 ///
-/// This mirrors the travel of a typical live console fader: fine resolution
-/// around unity, progressively coarser towards the bottom.
-const FADER_LAW: [(f32, f32); 6] = [
-    (0.0, MIN_DB),
-    (0.05, -60.0),
-    (0.25, -30.0),
-    (0.5, -10.0),
-    (0.75, 0.0),
-    (1.0, MAX_FADER_DB),
+/// Unity sits in the middle of the travel with the finest resolution either
+/// side of it, where trimming happens; the ends get there faster. The very
+/// bottom is silence.
+const GAIN_LAW: [(f32, f32); 6] = [
+    (0.0, GAIN_MIN_DB),
+    (0.1, -36.0),
+    (0.25, -12.0),
+    (0.5, 0.0),
+    (0.75, 12.0),
+    (1.0, GAIN_MAX_DB),
 ];
 
-/// Map a normalized fader position (0..=1) to decibels.
-pub fn fader_to_db(pos: f32) -> f32 {
+/// Bring a requested chain gain into range. Anything that is not a number
+/// is silence.
+pub fn clamp_gain_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(GAIN_MIN_DB, GAIN_MAX_DB)
+    } else {
+        GAIN_MIN_DB
+    }
+}
+
+/// Linear factor of a chain gain: silent at the bottom of its range.
+#[inline]
+pub fn chain_gain(db: f32) -> f32 {
+    if db > GAIN_MIN_DB {
+        10.0_f32.powf(db.min(GAIN_MAX_DB) / 20.0)
+    } else {
+        0.0
+    }
+}
+
+/// Map the position of a gain control (0..=1) to decibels.
+pub fn position_to_gain_db(pos: f32) -> f32 {
     let pos = pos.clamp(0.0, 1.0);
-    for pair in FADER_LAW.windows(2) {
+    for pair in GAIN_LAW.windows(2) {
         let (p0, d0) = pair[0];
         let (p1, d1) = pair[1];
         if pos <= p1 {
@@ -51,13 +74,13 @@ pub fn fader_to_db(pos: f32) -> f32 {
             return d0 + t * (d1 - d0);
         }
     }
-    MAX_FADER_DB
+    GAIN_MAX_DB
 }
 
-/// Inverse of [`fader_to_db`].
-pub fn db_to_fader(db: f32) -> f32 {
-    let db = db.clamp(MIN_DB, MAX_FADER_DB);
-    for pair in FADER_LAW.windows(2) {
+/// Inverse of [`position_to_gain_db`].
+pub fn gain_db_to_position(db: f32) -> f32 {
+    let db = clamp_gain_db(db);
+    for pair in GAIN_LAW.windows(2) {
         let (p0, d0) = pair[0];
         let (p1, d1) = pair[1];
         if db <= d1 {
@@ -225,15 +248,43 @@ mod tests {
     }
 
     #[test]
-    fn fader_law_round_trip() {
-        assert!((fader_to_db(0.75)).abs() < 1e-5);
-        assert_eq!(fader_to_db(0.0), MIN_DB);
-        assert_eq!(fader_to_db(1.0), MAX_FADER_DB);
+    fn the_gain_law_has_unity_in_the_middle() {
+        assert!(position_to_gain_db(0.5).abs() < 1e-5);
+        assert_eq!(position_to_gain_db(0.0), GAIN_MIN_DB);
+        assert_eq!(position_to_gain_db(1.0), GAIN_MAX_DB);
+        // Out of range positions are the ends.
+        assert_eq!(position_to_gain_db(-1.0), GAIN_MIN_DB);
+        assert_eq!(position_to_gain_db(2.0), GAIN_MAX_DB);
         for i in 0..=100 {
             let pos = i as f32 / 100.0;
-            let back = db_to_fader(fader_to_db(pos));
+            let back = gain_db_to_position(position_to_gain_db(pos));
             assert!((back - pos).abs() < 1e-4, "{pos} -> {back}");
         }
+        // The same travel either side of unity is the same number of dB.
+        let up = position_to_gain_db(0.6);
+        let down = position_to_gain_db(0.4);
+        assert!((up + down).abs() < 1e-4, "{up} and {down}");
+        // And it never goes backwards.
+        let mut last = f32::MIN;
+        for i in 0..=200 {
+            let db = position_to_gain_db(i as f32 / 200.0);
+            assert!(db >= last);
+            last = db;
+        }
+    }
+
+    #[test]
+    fn the_bottom_of_a_gain_is_silence() {
+        assert_eq!(chain_gain(GAIN_MIN_DB), 0.0);
+        assert_eq!(chain_gain(-200.0), 0.0);
+        assert!((chain_gain(0.0) - 1.0).abs() < 1e-6);
+        assert!((chain_gain(-6.0) - 0.501).abs() < 1e-3);
+        // Nothing above the top of the range.
+        assert_eq!(chain_gain(60.0), chain_gain(GAIN_MAX_DB));
+        assert_eq!(clamp_gain_db(f32::NAN), GAIN_MIN_DB);
+        assert_eq!(clamp_gain_db(f32::INFINITY), GAIN_MIN_DB);
+        assert_eq!(clamp_gain_db(99.0), GAIN_MAX_DB);
+        assert_eq!(clamp_gain_db(-3.0), -3.0);
     }
 
     #[test]

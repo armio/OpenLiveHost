@@ -6,8 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use olh_core::builtin::{self, gain, BuiltinLoader};
-use olh_core::engine::{Engine, EngineError, EngineEvent, HardwarePatch};
+use olh_core::builtin::{self, ducker, gain, BuiltinLoader};
+use olh_core::engine::{
+    Engine, EngineError, EngineEvent, HardwarePatch, SidechainPatch, SidechainSource,
+};
 use olh_core::midi::{ControlTarget, MidiTrigger};
 use olh_core::plugin::{
     ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent, PluginFormat,
@@ -43,6 +45,13 @@ struct Probe {
     last_param: AtomicUsize,
     /// Microseconds of work the processor does in every block.
     work_micros: AtomicUsize,
+    /// Sidechain channels the plugin says it has.
+    sidechain_inputs: AtomicUsize,
+    /// Sidechain channels it was last activated with.
+    last_sidechain: AtomicUsize,
+    /// Peak of each of the first two sidechain channels in the last block,
+    /// in 1/1000; `usize::MAX` when the block came without a sidechain.
+    key_peaks: [AtomicUsize; 2],
 }
 
 struct ProbeInstance {
@@ -71,6 +80,9 @@ impl PluginInstance for ProbeInstance {
         self.probe
             .last_channels
             .store(config.channels, Ordering::SeqCst);
+        self.probe
+            .last_sidechain
+            .store(config.sidechain_channels, Ordering::SeqCst);
         Ok(Box::new(ProbeProcessor {
             probe: self.probe.clone(),
         }))
@@ -85,6 +97,10 @@ impl PluginInstance for ProbeInstance {
 
     fn latency_samples(&mut self) -> u32 {
         32
+    }
+
+    fn sidechain_channels(&mut self, _channels: usize) -> usize {
+        self.probe.sidechain_inputs.load(Ordering::SeqCst)
     }
 
     fn params(&mut self) -> Vec<ParamInfo> {
@@ -133,6 +149,18 @@ impl Drop for ProbeInstance {
 impl PluginProcessor for ProbeProcessor {
     fn process(&mut self, ctx: &mut ProcessContext<'_>) {
         self.probe.processed_blocks.fetch_add(1, Ordering::SeqCst);
+        for (ch, seen) in self.probe.key_peaks.iter().enumerate() {
+            let peak = match ctx.sidechain {
+                Some(key) if ch < key.channels() => {
+                    assert_eq!(key.frames(), ctx.audio.frames());
+                    let peak = key.channel(ch).iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+                    (peak * 1000.0).round() as usize
+                }
+                Some(_) => 0,
+                None => usize::MAX,
+            };
+            seen.store(peak, Ordering::SeqCst);
+        }
         for event in ctx.events_in {
             if let EventKind::Param { id: 0, value } = event.kind {
                 self.probe
@@ -224,6 +252,23 @@ fn run(rt: &mut RtProcessor, input: f32, blocks: usize) -> Vec<Vec<f32>> {
     last
 }
 
+/// Like [`run`], with a different constant on every hardware input.
+fn run_inputs(rt: &mut RtProcessor, inputs: &[f32], blocks: usize) -> Vec<Vec<f32>> {
+    let outputs = rt.config().outputs;
+    let mut last = vec![vec![0.0; BLOCK]; outputs];
+    for _ in 0..blocks {
+        let hw_in = rt.begin_block(BLOCK);
+        for (ch, value) in inputs.iter().enumerate() {
+            hw_in.channel_mut(ch).fill(*value);
+        }
+        rt.process_block();
+        for (ch, out) in last.iter_mut().enumerate() {
+            out.copy_from_slice(rt.output().channel(ch));
+        }
+    }
+    last
+}
+
 fn assert_level(block: &[f32], expected: f32) {
     for (i, s) in block.iter().enumerate() {
         assert!(
@@ -282,7 +327,7 @@ fn fader_and_mute_ramp_without_steps() {
     let mut rt = engine.start(config(2, 2)).unwrap();
     run(&mut rt, 1.0, 1);
 
-    engine.set_chain_gain_db(chain, -6.0).unwrap();
+    engine.set_chain_output_gain_db(chain, -6.0).unwrap();
     let out = run(&mut rt, 1.0, 1);
     // The change is spread across the block: no jump at the start...
     assert!(out[0][0] > 0.98);
@@ -445,7 +490,7 @@ fn chains_can_feed_other_chains_in_any_display_order() {
             ))
             .unwrap();
     }
-    engine.set_chain_gain_db(a, -6.0).unwrap();
+    engine.set_chain_output_gain_db(a, -6.0).unwrap();
 
     let mut rt = engine.start(config(2, 1)).unwrap();
     let out = run(&mut rt, 0.25, 2);
@@ -627,7 +672,7 @@ fn snapshots_recall_parameters_bypass_and_faders() {
         .set_param(trim, gain::GAIN, gain::db_to_normalized(6.0))
         .unwrap();
     engine.set_bypass(trim, true).unwrap();
-    engine.set_chain_gain_db(chain, -20.0).unwrap();
+    engine.set_chain_output_gain_db(chain, -20.0).unwrap();
     engine.set_chain_mute(chain, true).unwrap();
     let chorus = engine.capture_snapshot("Chorus");
     assert_eq!(engine.snapshots().len(), 2);
@@ -637,11 +682,11 @@ fn snapshots_recall_parameters_bypass_and_faders() {
     assert_level(&out[0], db_to_gain(-6.0));
     assert!(!engine.slot(trim).unwrap().bypass());
     assert!(!engine.chain(chain).unwrap().mute());
-    assert_eq!(engine.chain(chain).unwrap().gain_db(), 0.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), 0.0);
 
     // Safe chains and plugins ignore recalls.
     engine.set_chain_snapshot_safe(safe_chain, true).unwrap();
-    engine.set_chain_gain_db(safe_chain, -3.0).unwrap();
+    engine.set_chain_output_gain_db(safe_chain, -3.0).unwrap();
     engine.set_slot_snapshot_safe(safe_trim, true).unwrap();
     engine
         .set_param(safe_trim, gain::GAIN, gain::db_to_normalized(-3.0))
@@ -650,8 +695,8 @@ fn snapshots_recall_parameters_bypass_and_faders() {
     engine.recall_snapshot(chorus).unwrap();
     assert!(engine.slot(trim).unwrap().bypass());
     assert!(engine.chain(chain).unwrap().mute());
-    assert_eq!(engine.chain(chain).unwrap().gain_db(), -20.0);
-    assert_eq!(engine.chain(safe_chain).unwrap().gain_db(), -3.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), -20.0);
+    assert_eq!(engine.chain(safe_chain).unwrap().output_gain_db(), -3.0);
     assert!(
         (engine.param_value(safe_trim, gain::GAIN).unwrap() - gain::db_to_normalized(-3.0)).abs()
             < 1e-9
@@ -690,9 +735,9 @@ fn full_state_recall_restores_plugin_state() {
 fn cue_list_steps_through_snapshots() {
     let mut engine = engine();
     let chain = stereo_chain(&mut engine, "Main");
-    engine.set_chain_gain_db(chain, -10.0).unwrap();
+    engine.set_chain_output_gain_db(chain, -10.0).unwrap();
     let quiet = engine.capture_snapshot("Quiet");
-    engine.set_chain_gain_db(chain, 0.0).unwrap();
+    engine.set_chain_output_gain_db(chain, 0.0).unwrap();
     let loud = engine.capture_snapshot("Loud");
     engine.add_cue("Intro", Some(quiet));
     let second = engine.add_cue("Song", Some(loud));
@@ -704,11 +749,11 @@ fn cue_list_steps_through_snapshots() {
     assert_eq!(engine.current_cue(), None);
     engine.next_cue().unwrap();
     assert_eq!(engine.current_cue(), Some(0));
-    assert_eq!(engine.chain(chain).unwrap().gain_db(), -10.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), -10.0);
     // The engine remembers what was recalled last, however it was recalled.
     assert_eq!(engine.last_recalled_snapshot(), Some(quiet));
     engine.next_cue().unwrap();
-    assert_eq!(engine.chain(chain).unwrap().gain_db(), 0.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), 0.0);
     assert_eq!(engine.last_recalled_snapshot(), Some(loud));
     engine.recall_snapshot(quiet).unwrap();
     assert_eq!(engine.last_recalled_snapshot(), Some(quiet));
@@ -744,13 +789,13 @@ fn midi_learn_and_mappings_drive_the_session() {
         .unwrap();
 
     // Learn: the next CC becomes the fader.
-    engine.start_midi_learn(ControlTarget::ChainGain { chain });
+    engine.start_midi_learn(ControlTarget::ChainOutputGain { chain });
     engine.handle_midi(&[0x80, 60, 0]); // note-off cannot be learned
     assert!(engine.midi_learn_target().is_some());
     engine.handle_midi(&[0xB0, 7, 100]);
     assert_eq!(engine.midi_learn_target(), None);
     assert_eq!(
-        engine.mapping_for(ControlTarget::ChainGain { chain }),
+        engine.mapping_for(ControlTarget::ChainOutputGain { chain }),
         Some(MidiTrigger::Cc {
             channel: 0,
             controller: 7
@@ -761,17 +806,17 @@ fn midi_learn_and_mappings_drive_the_session() {
         .iter()
         .any(|e| matches!(e, EngineEvent::MidiLearned { .. })));
     // The learning message itself does not move the target.
-    assert_eq!(engine.chain(chain).unwrap().gain_db(), 0.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), 0.0);
 
     engine.handle_midi(&[0xB0, 7, 0]);
     assert_eq!(
-        engine.chain(chain).unwrap().gain_db(),
-        olh_core::util::MIN_DB
+        engine.chain(chain).unwrap().output_gain_db(),
+        olh_core::util::GAIN_MIN_DB
     );
     engine.handle_midi(&[0xB0, 7, 127]);
     assert_eq!(
-        engine.chain(chain).unwrap().gain_db(),
-        olh_core::util::MAX_FADER_DB
+        engine.chain(chain).unwrap().output_gain_db(),
+        olh_core::util::GAIN_MAX_DB
     );
 
     // A note toggles mute on press only.
@@ -839,7 +884,7 @@ fn sessions_round_trip_and_keep_missing_plugins() {
         .unwrap();
     engine.set_param(probe_slot, 0, 0.3).unwrap();
     engine.set_bypass(probe_slot, true).unwrap();
-    engine.set_chain_gain_db(chain, -3.0).unwrap();
+    engine.set_chain_output_gain_db(chain, -3.0).unwrap();
     let snap = engine.capture_snapshot("Scene");
     engine.add_cue("Cue", Some(snap));
     engine.set_mapping(
@@ -847,7 +892,7 @@ fn sessions_round_trip_and_keep_missing_plugins() {
             channel: 0,
             controller: 1,
         },
-        ControlTarget::ChainGain { chain },
+        ControlTarget::ChainOutputGain { chain },
     );
     assert!(engine.is_modified());
 
@@ -1044,7 +1089,7 @@ fn graph_updates_survive_a_stalled_audio_thread() {
         engine.set_chain_input(id, Some(0)).unwrap();
         engine.remove_chain(id).unwrap();
     }
-    engine.set_chain_gain_db(chain, -6.0).unwrap();
+    engine.set_chain_output_gain_db(chain, -6.0).unwrap();
     engine.idle();
     let out = run(&mut rt, 1.0, 3);
     engine.idle();
@@ -1078,7 +1123,7 @@ fn the_audio_side_runs_on_another_thread() {
         let slot = engine.add_plugin(chain, None, &trim).unwrap();
         engine.set_param(slot, gain::GAIN, 0.25).unwrap();
         engine
-            .set_chain_gain_db(chain, -(round as f32 % 12.0))
+            .set_chain_output_gain_db(chain, -(round as f32 % 12.0))
             .unwrap();
         engine.idle();
         if round % 2 == 0 {
@@ -1258,6 +1303,479 @@ fn processing_time_is_reported_per_buffer() {
         ),
         (0.0, 0.0, 0.0)
     );
+}
+
+#[test]
+fn chains_have_a_gain_before_and_after_their_plugins() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    // The probe sits between the two gains and looks at its own input
+    // through its sidechain, which is fed from hardware input 1.
+    probe.sidechain_inputs.store(1, Ordering::SeqCst);
+    engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    assert_eq!(engine.chain(chain).unwrap().input_gain_db(), 0.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), 0.0);
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    engine.set_chain_input_gain_db(chain, -6.0).unwrap();
+    engine.set_chain_output_gain_db(chain, -12.0).unwrap();
+    // The change ramps over a block instead of stepping.
+    let ramp = run(&mut rt, 1.0, 1);
+    assert!(ramp[0][0] > 0.9, "starts near the old gain: {}", ramp[0][0]);
+    assert!(ramp[0].windows(2).all(|w| w[1] <= w[0]));
+    let out = run(&mut rt, 1.0, 2);
+    assert_level(&out[0], db_to_gain(-18.0));
+
+    // The input meter shows what the first plugin is given, the output
+    // meter what leaves the chain.
+    engine.take_meters(chain).unwrap();
+    run(&mut rt, 1.0, 2);
+    let meters = engine.take_meters(chain).unwrap();
+    assert!(
+        (meters.input[0] - db_to_gain(-6.0)).abs() < 1e-3,
+        "{meters:?}"
+    );
+    assert!(
+        (meters.output[0] - db_to_gain(-18.0)).abs() < 1e-3,
+        "{meters:?}"
+    );
+
+    // Each has the same range, and its bottom is silence.
+    engine.set_chain_input_gain_db(chain, 99.0).unwrap();
+    assert_eq!(
+        engine.chain(chain).unwrap().input_gain_db(),
+        olh_core::util::GAIN_MAX_DB
+    );
+    engine.set_chain_input_gain_db(chain, 0.0).unwrap();
+    engine.set_chain_output_gain_db(chain, f32::NAN).unwrap();
+    assert_eq!(
+        engine.chain(chain).unwrap().output_gain_db(),
+        olh_core::util::GAIN_MIN_DB
+    );
+    let out = run(&mut rt, 1.0, 3);
+    assert_level(&out[0], 0.0);
+    // Silent at the output, but the plugins still get their signal.
+    engine.take_meters(chain).unwrap();
+    run(&mut rt, 1.0, 1);
+    assert!(engine.take_meters(chain).unwrap().input[0] > 0.99);
+
+    // Mute is separate from the output gain and leaves it alone.
+    engine.set_chain_output_gain_db(chain, 6.0).unwrap();
+    engine.set_chain_mute(chain, true).unwrap();
+    let out = run(&mut rt, 0.25, 3);
+    assert_level(&out[0], 0.0);
+    engine.set_chain_mute(chain, false).unwrap();
+    let out = run(&mut rt, 0.25, 3);
+    assert_level(&out[0], 0.25 * db_to_gain(6.0));
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), 6.0);
+}
+
+#[test]
+fn snapshots_and_controllers_reach_both_gains() {
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    engine.set_chain_input_gain_db(chain, 3.0).unwrap();
+    engine.set_chain_output_gain_db(chain, -3.0).unwrap();
+    let snapshot = engine.capture_snapshot("Both");
+    engine.set_chain_input_gain_db(chain, -20.0).unwrap();
+    engine.set_chain_output_gain_db(chain, 10.0).unwrap();
+    engine.recall_snapshot(snapshot).unwrap();
+    assert_eq!(engine.chain(chain).unwrap().input_gain_db(), 3.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), -3.0);
+
+    // A snapshot from before chains had an input gain leaves it alone.
+    let mut session = engine.to_session();
+    session.snapshots[0].chains[0].input_gain_db = None;
+    session.snapshots[0].chains[0].output_gain_db = -9.0;
+    engine.load_session(session);
+    engine.set_chain_input_gain_db(chain, 5.0).unwrap();
+    engine.recall_snapshot(snapshot).unwrap();
+    assert_eq!(engine.chain(chain).unwrap().input_gain_db(), 5.0);
+    assert_eq!(engine.chain(chain).unwrap().output_gain_db(), -9.0);
+
+    // Each gain can be given its own controller; the middle of its travel
+    // is unity.
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 20,
+        },
+        ControlTarget::ChainInputGain { chain },
+    );
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 21,
+        },
+        ControlTarget::ChainOutputGain { chain },
+    );
+    engine.handle_midi(&[0xB0, 20, 127]);
+    engine.handle_midi(&[0xB0, 21, 0]);
+    let c = engine.chain(chain).unwrap();
+    assert_eq!(c.input_gain_db(), olh_core::util::GAIN_MAX_DB);
+    assert_eq!(c.output_gain_db(), olh_core::util::GAIN_MIN_DB);
+    engine.handle_midi(&[0xB0, 20, 64]);
+    assert!(engine.chain(chain).unwrap().input_gain_db().abs() < 0.5);
+
+    // Both go when the chain goes, and both survive a save.
+    let session = engine.to_session();
+    assert_eq!(
+        session.chains[0].output_gain_db,
+        olh_core::util::GAIN_MIN_DB
+    );
+    engine.remove_chain(chain).unwrap();
+    assert!(engine.mappings().is_empty());
+}
+
+/// Two chains on separate hardware inputs: `key` on input 1, `program` on
+/// input 2 with a ducker, both to their own outputs.
+fn key_and_program(engine: &mut Engine) -> (ChainId, ChainId, olh_core::SlotId) {
+    let program = engine.add_chain("Music", 1);
+    engine.set_chain_input(program, Some(1)).unwrap();
+    engine.set_chain_output(program, Some(1)).unwrap();
+    let ducker = engine
+        .add_plugin(program, None, &builtin::descriptor("ducker").unwrap())
+        .unwrap();
+    for (param, value) in [
+        (ducker::THRESHOLD, ducker::threshold_to_normalized(-30.0)),
+        (ducker::AMOUNT, ducker::amount_to_normalized(12.0)),
+        (ducker::ATTACK, ducker::attack_to_normalized(1.0)),
+        (ducker::RELEASE, ducker::release_to_normalized(20.0)),
+    ] {
+        engine.set_param(ducker, param, value).unwrap();
+    }
+    // Created second, so displayed second: it still has to be processed first.
+    let key = engine.add_chain("Voice", 1);
+    engine.set_chain_input(key, Some(0)).unwrap();
+    engine.set_chain_output(key, Some(0)).unwrap();
+    (key, program, ducker)
+}
+
+/// Let a plugin restart: the audio thread lets go of it, the engine
+/// re-activates it, and the audio thread picks up the new graph.
+fn settle(engine: &mut Engine, rt: &mut RtProcessor) {
+    for _ in 0..3 {
+        run(rt, 0.0, 1);
+        engine.idle();
+    }
+}
+
+#[test]
+fn a_plugin_can_be_keyed_from_another_chain() {
+    let mut engine = engine();
+    let (key, program, ducker) = key_and_program(&mut engine);
+    assert_eq!(engine.slot(ducker).unwrap().sidechain_inputs(), 1);
+    assert_eq!(engine.sidechain(ducker), SidechainPatch::None);
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    // Unconnected, a quiet program is left alone whatever the voice does.
+    let out = run_inputs(&mut rt, &[0.5, 0.01], 200);
+    assert_level(&out[1], 0.01);
+
+    engine
+        .set_sidechain(ducker, Some(SidechainSource::Chain(key)))
+        .unwrap();
+    assert_eq!(
+        engine.sidechain(ducker),
+        SidechainPatch::From(SidechainSource::Chain(key))
+    );
+    settle(&mut engine, &mut rt);
+    assert!(engine.slot(ducker).unwrap().is_active());
+
+    // The voice speaks: the music comes down 12 dB. The voice is untouched.
+    let out = run_inputs(&mut rt, &[0.5, 0.01], 200);
+    assert_level(&out[0], 0.5);
+    assert!(
+        (out[1][BLOCK - 1] - 0.01 * db_to_gain(-12.0)).abs() < 1e-4,
+        "{}",
+        out[1][BLOCK - 1]
+    );
+    // The voice stops: the music comes back.
+    let out = run_inputs(&mut rt, &[0.0, 0.01], 400);
+    assert!(
+        (out[1][BLOCK - 1] - 0.01).abs() < 1e-4,
+        "{}",
+        out[1][BLOCK - 1]
+    );
+
+    // The key is taken after the voice chain's output gain and mute.
+    engine.set_chain_mute(key, true).unwrap();
+    let out = run_inputs(&mut rt, &[0.5, 0.01], 400);
+    assert!(
+        (out[1][BLOCK - 1] - 0.01).abs() < 1e-4,
+        "a muted key does not duck"
+    );
+    engine.set_chain_mute(key, false).unwrap();
+
+    // Disconnected, it listens to itself again.
+    engine.set_sidechain(ducker, None).unwrap();
+    assert_eq!(engine.sidechain(ducker), SidechainPatch::None);
+    settle(&mut engine, &mut rt);
+    let out = run_inputs(&mut rt, &[0.5, 0.01], 200);
+    assert_level(&out[1], 0.01);
+    let _ = program;
+}
+
+#[test]
+fn a_sidechain_is_only_switched_on_while_something_feeds_it() {
+    let (mut engine, probe) = engine_with_probe();
+    probe.sidechain_inputs.store(2, Ordering::SeqCst);
+    let chain = stereo_chain(&mut engine, "Main");
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let key = engine.add_chain("Key", 1);
+    engine.set_chain_input(key, Some(2)).unwrap();
+    let mut rt = engine.start(config(4, 2)).unwrap();
+
+    run_inputs(&mut rt, &[0.0, 0.0, 0.7, 0.3], 1);
+    assert_eq!(probe.last_sidechain.load(Ordering::SeqCst), 0);
+    assert_eq!(probe.key_peaks[0].load(Ordering::SeqCst), usize::MAX);
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 1);
+
+    // Connecting restarts the plugin once, with its sidechain.
+    engine
+        .set_sidechain(slot, Some(SidechainSource::Chain(key)))
+        .unwrap();
+    assert!(engine.slot(slot).unwrap().is_restarting());
+    settle(&mut engine, &mut rt);
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.last_sidechain.load(Ordering::SeqCst), 2);
+    // A mono key feeds both channels of a stereo sidechain.
+    run_inputs(&mut rt, &[0.0, 0.0, 0.7, 0.3], 1);
+    assert_eq!(probe.key_peaks[0].load(Ordering::SeqCst), 700);
+    assert_eq!(probe.key_peaks[1].load(Ordering::SeqCst), 700);
+
+    // Changing the source of a sidechain that is already on does not restart.
+    engine
+        .set_sidechain(slot, Some(SidechainSource::Hardware(2)))
+        .unwrap();
+    assert!(!engine.slot(slot).unwrap().is_restarting());
+    assert_eq!(
+        engine.sidechain(slot),
+        SidechainPatch::From(SidechainSource::Hardware(2))
+    );
+    run_inputs(&mut rt, &[0.0, 0.0, 0.7, 0.3], 1);
+    // Hardware inputs feed it one to one.
+    assert_eq!(probe.key_peaks[0].load(Ordering::SeqCst), 700);
+    assert_eq!(probe.key_peaks[1].load(Ordering::SeqCst), 300);
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 2);
+
+    // A single connection made in the matrix reads as a custom patch.
+    engine.remove_route(
+        Source::Hardware { channel: 3 },
+        Dest::Sidechain { slot, channel: 1 },
+    );
+    assert_eq!(engine.sidechain(slot), SidechainPatch::Custom);
+    assert!(!engine.slot(slot).unwrap().is_restarting(), "still fed");
+    run_inputs(&mut rt, &[0.0, 0.0, 0.7, 0.3], 1);
+    assert_eq!(probe.key_peaks[1].load(Ordering::SeqCst), 0);
+
+    // The last connection goes: it restarts without.
+    engine.remove_route(
+        Source::Hardware { channel: 2 },
+        Dest::Sidechain { slot, channel: 0 },
+    );
+    assert_eq!(engine.sidechain(slot), SidechainPatch::None);
+    settle(&mut engine, &mut rt);
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 3);
+    assert_eq!(probe.last_sidechain.load(Ordering::SeqCst), 0);
+    run_inputs(&mut rt, &[0.0, 0.0, 0.7, 0.3], 1);
+    assert_eq!(probe.key_peaks[0].load(Ordering::SeqCst), usize::MAX);
+}
+
+#[test]
+fn a_stereo_key_is_summed_into_a_mono_sidechain() {
+    let (mut engine, probe) = engine_with_probe();
+    probe.sidechain_inputs.store(1, Ordering::SeqCst);
+    let chain = engine.add_chain("Main", 1);
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let key = engine.add_chain("Key", 2);
+    engine.set_chain_input(key, Some(0)).unwrap();
+    engine
+        .set_sidechain(slot, Some(SidechainSource::Chain(key)))
+        .unwrap();
+    assert_eq!(
+        engine.sidechain(slot),
+        SidechainPatch::From(SidechainSource::Chain(key))
+    );
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    assert_eq!(probe.last_sidechain.load(Ordering::SeqCst), 1);
+    run_inputs(&mut rt, &[0.4, 0.2], 1);
+    // (0.4 + 0.2) at -6 dB each.
+    let expected = (0.6 * db_to_gain(-6.0) * 1000.0).round() as usize;
+    assert_eq!(probe.key_peaks[0].load(Ordering::SeqCst), expected);
+}
+
+#[test]
+fn sidechains_cannot_close_a_feedback_loop() {
+    let (mut engine, probe) = engine_with_probe();
+    probe.sidechain_inputs.store(1, Ordering::SeqCst);
+    let a = engine.add_chain("A", 1);
+    let b = engine.add_chain("B", 1);
+    let c = engine.add_chain("C", 1);
+    let on_a = engine.add_plugin(a, None, &probe_descriptor()).unwrap();
+    let trim = engine
+        .add_plugin(b, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+
+    // A plugin without a sidechain input cannot be given one.
+    let err = engine
+        .set_sidechain(trim, Some(SidechainSource::Chain(a)))
+        .unwrap_err();
+    assert!(err.to_string().contains("no sidechain input"), "{err}");
+
+    // A plugin cannot be keyed from the chain it is in…
+    assert!(matches!(
+        engine.set_sidechain(on_a, Some(SidechainSource::Chain(a))),
+        Err(EngineError::InvalidRoute(_))
+    ));
+    // …nor from a chain that chain feeds, directly or further down.
+    engine
+        .add_route(Route::new(
+            Source::Chain {
+                chain: a,
+                channel: 0,
+            },
+            Dest::Chain {
+                chain: b,
+                channel: 0,
+            },
+        ))
+        .unwrap();
+    engine
+        .add_route(Route::new(
+            Source::Chain {
+                chain: b,
+                channel: 0,
+            },
+            Dest::Chain {
+                chain: c,
+                channel: 0,
+            },
+        ))
+        .unwrap();
+    for downstream in [b, c] {
+        let err = engine
+            .set_sidechain(on_a, Some(SidechainSource::Chain(downstream)))
+            .unwrap_err();
+        assert!(err.to_string().contains("feedback loop"), "{err}");
+    }
+    assert_eq!(
+        engine.sidechain(on_a),
+        SidechainPatch::None,
+        "nothing was left behind"
+    );
+
+    // And a chain cannot be fed from a chain its sidechain already feeds.
+    let on_c = engine.add_plugin(c, None, &probe_descriptor()).unwrap();
+    let d = engine.add_chain("D", 1);
+    engine
+        .set_sidechain(on_c, Some(SidechainSource::Chain(d)))
+        .unwrap();
+    let err = engine
+        .add_route(Route::new(
+            Source::Chain {
+                chain: c,
+                channel: 0,
+            },
+            Dest::Chain {
+                chain: d,
+                channel: 0,
+            },
+        ))
+        .unwrap_err();
+    assert!(err.to_string().contains("feedback loop"), "{err}");
+
+    // Moving a keyed plugin into the chain that keys it is refused; moving
+    // it anywhere else is fine.
+    assert!(engine.move_plugin(on_c, d, 0).is_err());
+    assert_eq!(engine.chain_of(on_c), Some(c));
+    let e = engine.add_chain("E", 1);
+    engine.move_plugin(on_c, e, 0).unwrap();
+    assert_eq!(
+        engine.sidechain(on_c),
+        SidechainPatch::From(SidechainSource::Chain(d))
+    );
+
+    // Removing the chain that keys it disconnects the sidechain.
+    engine.remove_chain(d).unwrap();
+    assert_eq!(engine.sidechain(on_c), SidechainPatch::None);
+    // Removing a keyed plugin takes its connections with it.
+    engine
+        .set_sidechain(on_c, Some(SidechainSource::Hardware(0)))
+        .unwrap();
+    engine.remove_plugin(on_c).unwrap();
+    assert!(!engine
+        .routes()
+        .iter()
+        .any(|r| matches!(r.to, Dest::Sidechain { .. })));
+
+    // A sidechain channel the plugin does not have is refused.
+    let err = engine
+        .add_route(Route::new(
+            Source::Hardware { channel: 0 },
+            Dest::Sidechain {
+                slot: on_a,
+                channel: 1,
+            },
+        ))
+        .unwrap_err();
+    assert!(err.to_string().contains("no sidechain channel 2"), "{err}");
+}
+
+#[test]
+fn sidechain_connections_are_saved_with_the_session() {
+    let (mut engine, probe) = engine_with_probe();
+    probe.sidechain_inputs.store(2, Ordering::SeqCst);
+    let chain = stereo_chain(&mut engine, "Main");
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let key = engine.add_chain("Key", 2);
+    engine.set_chain_input(key, Some(0)).unwrap();
+    engine
+        .set_sidechain(slot, Some(SidechainSource::Chain(key)))
+        .unwrap();
+
+    let session = engine.to_session();
+    assert_eq!(session.version, olh_core::session::SESSION_VERSION);
+    let json = session.to_json().unwrap();
+    assert!(json.contains("\"sidechain\""), "{json}");
+
+    // Opened while audio is running, the plugin starts with its sidechain:
+    // one activation, no restart.
+    let (mut other, probe) = engine_with_probe();
+    probe.sidechain_inputs.store(2, Ordering::SeqCst);
+    let mut rt = other.start(config(2, 2)).unwrap();
+    let warnings = other.load_session(Session::from_json(&json).unwrap());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        other.sidechain(slot),
+        SidechainPatch::From(SidechainSource::Chain(key))
+    );
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.last_sidechain.load(Ordering::SeqCst), 2);
+    assert!(!other.slot(slot).unwrap().is_restarting());
+    run_inputs(&mut rt, &[0.25, 0.5], 2);
+    assert_eq!(probe.key_peaks[0].load(Ordering::SeqCst), 250);
+    assert_eq!(probe.key_peaks[1].load(Ordering::SeqCst), 500);
+
+    // Narrowing the chain narrows the sidechain; connections to channels
+    // that are gone are dropped with it.
+    probe.sidechain_inputs.store(1, Ordering::SeqCst);
+    other.set_chain_channels(chain, 1).unwrap();
+    assert_eq!(other.slot(slot).unwrap().sidechain_inputs(), 1);
+    assert!(!other
+        .routes()
+        .iter()
+        .any(|r| matches!(r.to, Dest::Sidechain { channel, .. } if channel >= 1)));
+
+    // On a machine where the plugin is missing, its connections are kept.
+    let mut without = Engine::new(Box::new(BuiltinLoader));
+    let warnings = without.load_session(Session::from_json(&json).unwrap());
+    assert!(warnings.iter().any(|w| w.contains("Probe")), "{warnings:?}");
+    assert!(without
+        .to_session()
+        .routes
+        .iter()
+        .any(|r| matches!(r.to, Dest::Sidechain { .. })));
 }
 
 #[test]

@@ -320,7 +320,9 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
         actions.push(Action::SetChainSafe(chain.id, safe));
     }
     if ui.button("MIDI learn: fader").clicked() {
-        actions.push(Action::Learn(ControlTarget::ChainGain { chain: chain.id }));
+        actions.push(Action::Learn(ControlTarget::ChainOutputGain {
+            chain: chain.id,
+        }));
         ui.close();
     }
     if ui.button("MIDI learn: mute").clicked() {

@@ -288,11 +288,11 @@ impl App {
         }
         let _ = engine.set_chain_output(main, Some(0));
         let _ = engine.set_chain_mute(main, true);
-        let _ = engine.set_chain_gain_db(keys, -6.0);
-        let _ = engine.set_chain_gain_db(verb, -12.0);
+        let _ = engine.set_chain_output_gain_db(keys, -6.0);
+        let _ = engine.set_chain_output_gain_db(verb, -12.0);
 
         let verse = engine.capture_snapshot("Verse");
-        let _ = engine.set_chain_gain_db(verb, -4.0);
+        let _ = engine.set_chain_output_gain_db(verb, -4.0);
         let chorus = engine.capture_snapshot("Chorus");
         let _ = engine.recall_snapshot(verse);
         engine.add_cue("Song 1 · verse", Some(verse));
@@ -417,7 +417,7 @@ impl App {
                     None => Ok(None),
                 }
             }
-            Action::SetGain(id, db) => done(self.engine.set_chain_gain_db(id, db)),
+            Action::SetGain(id, db) => done(self.engine.set_chain_output_gain_db(id, db)),
             Action::SetMute(id, mute) => done(self.engine.set_chain_mute(id, mute)),
             Action::SetChainSafe(id, safe) => done(self.engine.set_chain_snapshot_safe(id, safe)),
             Action::SetChainInput(id, first) => done(self.engine.set_chain_input(id, first)),
@@ -743,7 +743,7 @@ impl App {
                 id,
                 name: chain.name().to_string(),
                 channels: chain.channels(),
-                gain_db: chain.gain_db(),
+                gain_db: chain.output_gain_db(),
                 mute: chain.mute(),
                 snapshot_safe: chain.snapshot_safe(),
                 input: self.engine.chain_input(id),

@@ -1,8 +1,9 @@
 //! Built-in utility plugins.
 //!
 //! These exist for two reasons: they are the small tools a live rig always
-//! needs (trim, polarity, alignment delay, test tone), and they let the whole
-//! engine be exercised in tests without any third-party plugin installed.
+//! needs (trim, polarity, alignment delay, test tone, a ducker), and they let
+//! the whole engine be exercised in tests without any third-party plugin
+//! installed.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -21,7 +22,8 @@ use crate::util::db_to_gain;
 trait Dsp: Send + 'static {
     fn prepare(&mut self, config: &ActivateConfig);
     fn set_param(&mut self, id: u32, value: f64);
-    fn process(&mut self, audio: &mut AudioBuffer);
+    /// `sidechain` is the key signal, for the kernels that listen to one.
+    fn process(&mut self, audio: &mut AudioBuffer, sidechain: Option<&AudioBuffer>);
     fn reset(&mut self) {}
 }
 
@@ -36,6 +38,9 @@ struct BuiltinSpec {
     category: &'static str,
     params: fn() -> Vec<ParamDef>,
     dsp: fn() -> Box<dyn Dsp>,
+    /// Whether it has a sidechain input. One that does takes up to two
+    /// channels of key signal.
+    sidechain: bool,
 }
 
 const SPECS: &[BuiltinSpec] = &[
@@ -45,6 +50,7 @@ const SPECS: &[BuiltinSpec] = &[
         category: "Utility",
         params: gain_params,
         dsp: || Box::new(GainDsp::default()),
+        sidechain: false,
     },
     BuiltinSpec {
         id: "delay",
@@ -52,6 +58,7 @@ const SPECS: &[BuiltinSpec] = &[
         category: "Utility",
         params: delay_params,
         dsp: || Box::new(DelayDsp::default()),
+        sidechain: false,
     },
     BuiltinSpec {
         id: "tone",
@@ -59,6 +66,15 @@ const SPECS: &[BuiltinSpec] = &[
         category: "Generator",
         params: tone_params,
         dsp: || Box::new(ToneDsp::default()),
+        sidechain: false,
+    },
+    BuiltinSpec {
+        id: "ducker",
+        name: "Ducker",
+        category: "Dynamics",
+        params: ducker_params,
+        dsp: || Box::new(DuckerDsp::default()),
+        sidechain: true,
     },
 ];
 
@@ -67,7 +83,7 @@ pub fn descriptors() -> Vec<PluginDescriptor> {
     SPECS.iter().map(descriptor_of).collect()
 }
 
-/// Descriptor of one built-in by id (`gain`, `delay`, `tone`).
+/// Descriptor of one built-in by id (`gain`, `delay`, `tone`, `ducker`).
 pub fn descriptor(id: &str) -> Option<PluginDescriptor> {
     SPECS.iter().find(|s| s.id == id).map(descriptor_of)
 }
@@ -154,6 +170,14 @@ impl PluginInstance for BuiltinInstance {
 
     fn deactivate(&mut self, _processor: Box<dyn PluginProcessor>) {}
 
+    fn sidechain_channels(&mut self, channels: usize) -> usize {
+        if self.spec.sidechain {
+            channels.clamp(1, 2)
+        } else {
+            0
+        }
+    }
+
     fn params(&mut self) -> Vec<ParamInfo> {
         self.params.iter().map(|p| p.info.clone()).collect()
     }
@@ -208,7 +232,7 @@ impl PluginProcessor for BuiltinProcessor {
                 self.dsp.set_param(id, value);
             }
         }
-        self.dsp.process(ctx.audio);
+        self.dsp.process(ctx.audio, ctx.sidechain);
     }
 
     fn reset(&mut self) {
@@ -319,7 +343,7 @@ impl Dsp for GainDsp {
         }
     }
 
-    fn process(&mut self, audio: &mut AudioBuffer) {
+    fn process(&mut self, audio: &mut AudioBuffer, _sidechain: Option<&AudioBuffer>) {
         let target = self.target();
         let start = self.current;
         let mut end = start;
@@ -411,7 +435,7 @@ impl Dsp for DelayDsp {
         }
     }
 
-    fn process(&mut self, audio: &mut AudioBuffer) {
+    fn process(&mut self, audio: &mut AudioBuffer, _sidechain: Option<&AudioBuffer>) {
         let len = match self.lines.first() {
             Some(l) => l.len(),
             None => return,
@@ -604,7 +628,7 @@ impl Dsp for ToneDsp {
 
     /// The tone is *added* to whatever is already on the chain, so it can be
     /// dropped onto a live channel for line checks.
-    fn process(&mut self, audio: &mut AudioBuffer) {
+    fn process(&mut self, audio: &mut AudioBuffer, _sidechain: Option<&AudioBuffer>) {
         let target = if self.enabled {
             db_to_gain(self.level_db as f32)
         } else {
@@ -643,16 +667,237 @@ impl Dsp for ToneDsp {
     }
 }
 
+// --- Ducker ----------------------------------------------------------------
+
+/// Parameter ids and ranges of the Ducker plugin.
+pub mod ducker {
+    pub const THRESHOLD: u32 = 0;
+    pub const AMOUNT: u32 = 1;
+    pub const ATTACK: u32 = 2;
+    pub const RELEASE: u32 = 3;
+
+    /// Lowest threshold in dBFS (the highest is 0).
+    pub const MIN_THRESHOLD_DB: f64 = -60.0;
+    /// Deepest reduction in dB.
+    pub const MAX_AMOUNT_DB: f64 = 48.0;
+    pub const ATTACK_MS: (f64, f64) = (1.0, 500.0);
+    pub const RELEASE_MS: (f64, f64) = (20.0, 5000.0);
+
+    pub fn threshold_to_normalized(db: f64) -> f64 {
+        (1.0 - db / MIN_THRESHOLD_DB).clamp(0.0, 1.0)
+    }
+
+    pub fn normalized_to_threshold(value: f64) -> f64 {
+        MIN_THRESHOLD_DB * (1.0 - value.clamp(0.0, 1.0))
+    }
+
+    /// `db` is how far the signal is turned down: a positive number.
+    pub fn amount_to_normalized(db: f64) -> f64 {
+        (db / MAX_AMOUNT_DB).clamp(0.0, 1.0)
+    }
+
+    pub fn normalized_to_amount(value: f64) -> f64 {
+        value.clamp(0.0, 1.0) * MAX_AMOUNT_DB
+    }
+
+    fn to_normalized(ms: f64, (low, high): (f64, f64)) -> f64 {
+        ((ms / low).ln() / (high / low).ln()).clamp(0.0, 1.0)
+    }
+
+    fn from_normalized(value: f64, (low, high): (f64, f64)) -> f64 {
+        low * (high / low).powf(value.clamp(0.0, 1.0))
+    }
+
+    pub fn attack_to_normalized(ms: f64) -> f64 {
+        to_normalized(ms, ATTACK_MS)
+    }
+
+    pub fn normalized_to_attack(value: f64) -> f64 {
+        from_normalized(value, ATTACK_MS)
+    }
+
+    pub fn release_to_normalized(ms: f64) -> f64 {
+        to_normalized(ms, RELEASE_MS)
+    }
+
+    pub fn normalized_to_release(value: f64) -> f64 {
+        from_normalized(value, RELEASE_MS)
+    }
+}
+
+fn ducker_params() -> Vec<ParamDef> {
+    let mut threshold = ParamInfo::new(ducker::THRESHOLD, "Threshold");
+    threshold.unit = "dBFS".into();
+    threshold.default = ducker::threshold_to_normalized(-30.0);
+    let mut amount = ParamInfo::new(ducker::AMOUNT, "Amount");
+    amount.unit = "dB".into();
+    amount.default = ducker::amount_to_normalized(12.0);
+    let mut attack = ParamInfo::new(ducker::ATTACK, "Attack");
+    attack.unit = "ms".into();
+    attack.default = ducker::attack_to_normalized(10.0);
+    let mut release = ParamInfo::new(ducker::RELEASE, "Release");
+    release.unit = "ms".into();
+    release.default = ducker::release_to_normalized(400.0);
+    vec![
+        ParamDef {
+            info: threshold,
+            text: |v| format!("{:.1}", ducker::normalized_to_threshold(v)),
+        },
+        ParamDef {
+            info: amount,
+            text: |v| format!("-{:.1}", ducker::normalized_to_amount(v)),
+        },
+        ParamDef {
+            info: attack,
+            text: |v| format!("{:.0}", ducker::normalized_to_attack(v)),
+        },
+        ParamDef {
+            info: release,
+            text: |v| format!("{:.0}", ducker::normalized_to_release(v)),
+        },
+    ]
+}
+
+/// Turns the signal down while the key is above a threshold: music under a
+/// voice, a reverb return under the vocal that feeds it.
+///
+/// The key is the sidechain when one is connected, and the signal itself
+/// when not.
+struct DuckerDsp {
+    sample_rate: f32,
+    threshold_db: f64,
+    amount_db: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    /// Linear versions of the above, recomputed when a parameter changes.
+    threshold: f32,
+    ducked: f32,
+    attack: f32,
+    release: f32,
+    /// How fast the level detector lets go, so that it rides over the gaps
+    /// between the peaks of a low note instead of chattering.
+    detector_release: f32,
+    envelope: f32,
+    gain: f32,
+    /// Gain for every frame of the current block.
+    gains: Vec<f32>,
+}
+
+impl Default for DuckerDsp {
+    fn default() -> Self {
+        let mut dsp = Self {
+            sample_rate: 48_000.0,
+            threshold_db: -30.0,
+            amount_db: 12.0,
+            attack_ms: 10.0,
+            release_ms: 400.0,
+            threshold: 0.0,
+            ducked: 1.0,
+            attack: 1.0,
+            release: 1.0,
+            detector_release: 0.0,
+            envelope: 0.0,
+            gain: 1.0,
+            gains: Vec::new(),
+        };
+        dsp.update();
+        dsp
+    }
+}
+
+impl DuckerDsp {
+    /// Per-sample coefficient of a one-pole that covers ~63 % in `ms`.
+    fn coefficient(&self, ms: f64) -> f32 {
+        let samples = (ms / 1000.0 * f64::from(self.sample_rate)).max(1.0);
+        (1.0 - (-1.0 / samples).exp()) as f32
+    }
+
+    fn update(&mut self) {
+        self.threshold = db_to_gain(self.threshold_db as f32);
+        self.ducked = db_to_gain(-self.amount_db as f32);
+        self.attack = self.coefficient(self.attack_ms);
+        self.release = self.coefficient(self.release_ms);
+        self.detector_release = 1.0 - self.coefficient(30.0);
+    }
+}
+
+impl Dsp for DuckerDsp {
+    fn prepare(&mut self, config: &ActivateConfig) {
+        self.sample_rate = config.sample_rate as f32;
+        self.gains = vec![1.0; config.max_block];
+        self.update();
+    }
+
+    fn set_param(&mut self, id: u32, value: f64) {
+        match id {
+            ducker::THRESHOLD => self.threshold_db = ducker::normalized_to_threshold(value),
+            ducker::AMOUNT => self.amount_db = ducker::normalized_to_amount(value),
+            ducker::ATTACK => self.attack_ms = ducker::normalized_to_attack(value),
+            ducker::RELEASE => self.release_ms = ducker::normalized_to_release(value),
+            _ => return,
+        }
+        self.update();
+    }
+
+    fn process(&mut self, audio: &mut AudioBuffer, sidechain: Option<&AudioBuffer>) {
+        let frames = audio.frames().min(self.gains.len());
+        // Follow the key: the sidechain if there is one, else the signal.
+        let key: &AudioBuffer = match sidechain {
+            Some(key) if key.channels() > 0 && key.frames() >= frames => key,
+            _ => audio,
+        };
+        for (frame, gain) in self.gains[..frames].iter_mut().enumerate() {
+            let mut level = 0.0_f32;
+            for channel in key.iter() {
+                level = level.max(channel[frame].abs());
+            }
+            self.envelope = level.max(self.envelope * self.detector_release);
+            let target = if self.envelope > self.threshold {
+                self.ducked
+            } else {
+                1.0
+            };
+            let rate = if target < self.gain {
+                self.attack
+            } else {
+                self.release
+            };
+            self.gain += (target - self.gain) * rate;
+            *gain = self.gain;
+        }
+        for channel in audio.iter_mut() {
+            for (sample, gain) in channel[..frames].iter_mut().zip(&self.gains) {
+                *sample *= gain;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.envelope = 0.0;
+        self.gain = 1.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugin::{Event, EventQueue, Transport};
 
     fn run(proc: &mut dyn PluginProcessor, audio: &mut AudioBuffer, events: &[Event]) {
+        run_keyed(proc, audio, None, events);
+    }
+
+    fn run_keyed(
+        proc: &mut dyn PluginProcessor,
+        audio: &mut AudioBuffer,
+        sidechain: Option<&AudioBuffer>,
+        events: &[Event],
+    ) {
         let mut out = EventQueue::with_capacity(8);
         let transport = Transport::default();
         proc.process(&mut ProcessContext {
             audio,
+            sidechain,
             events_in: events,
             events_out: &mut out,
             transport: &transport,
@@ -664,6 +909,7 @@ mod tests {
             sample_rate: 48_000.0,
             max_block: 256,
             channels,
+            sidechain_channels: 0,
         }
     }
 
@@ -714,6 +960,112 @@ mod tests {
             run(proc.as_mut(), &mut audio, &[]);
         }
         assert!(audio.channel(0)[255].abs() < 1e-4);
+    }
+
+    #[test]
+    fn only_the_ducker_has_a_sidechain() {
+        for desc in descriptors() {
+            let mut inst = BuiltinLoader.instantiate(&desc).unwrap();
+            let expected = if desc.id == "ducker" {
+                (1, 2, 2)
+            } else {
+                (0, 0, 0)
+            };
+            assert_eq!(
+                (
+                    inst.sidechain_channels(1),
+                    inst.sidechain_channels(2),
+                    inst.sidechain_channels(8)
+                ),
+                expected,
+                "{}",
+                desc.name
+            );
+        }
+    }
+
+    /// Run `blocks` blocks of a constant signal and key through a ducker and
+    /// return the last output sample.
+    fn duck(proc: &mut dyn PluginProcessor, signal: f32, key: Option<f32>, blocks: usize) -> f32 {
+        let mut audio = AudioBuffer::new(2, 256);
+        let mut sidechain = AudioBuffer::new(1, 256);
+        for _ in 0..blocks {
+            audio.channel_mut(0).fill(signal);
+            audio.channel_mut(1).fill(signal);
+            if let Some(level) = key {
+                sidechain.channel_mut(0).fill(level);
+            }
+            run_keyed(proc, &mut audio, key.map(|_| &sidechain), &[]);
+        }
+        audio.channel(1)[255]
+    }
+
+    #[test]
+    fn the_ducker_turns_the_signal_down_while_the_key_is_loud() {
+        let mut inst = instance("ducker");
+        inst.param_changed_by_host(ducker::THRESHOLD, ducker::threshold_to_normalized(-30.0));
+        inst.param_changed_by_host(ducker::AMOUNT, ducker::amount_to_normalized(12.0));
+        inst.param_changed_by_host(ducker::ATTACK, ducker::attack_to_normalized(5.0));
+        inst.param_changed_by_host(ducker::RELEASE, ducker::release_to_normalized(50.0));
+        let mut proc = inst
+            .activate(&ActivateConfig {
+                sidechain_channels: 1,
+                ..config(2)
+            })
+            .unwrap();
+
+        // A quiet key: the signal passes untouched, however loud it is.
+        let out = duck(proc.as_mut(), 0.5, Some(0.001), 20);
+        assert!((out - 0.5).abs() < 1e-4, "{out}");
+
+        // The key comes up: the signal settles 12 dB down.
+        let out = duck(proc.as_mut(), 0.5, Some(0.5), 40);
+        let ducked = 0.5 * db_to_gain(-12.0);
+        assert!((out - ducked).abs() < 1e-3, "{out} instead of {ducked}");
+        // On the way there it moved smoothly, not in one step.
+        proc.reset();
+        let mut audio = AudioBuffer::new(2, 256);
+        audio.channel_mut(0).fill(0.5);
+        audio.channel_mut(1).fill(0.5);
+        let mut key = AudioBuffer::new(1, 256);
+        key.channel_mut(0).fill(0.5);
+        run_keyed(proc.as_mut(), &mut audio, Some(&key), &[]);
+        let block = audio.channel(0);
+        assert!(block[0] > 0.45 && block[255] < block[0], "{block:?}");
+        assert!(block.windows(2).all(|w| w[1] <= w[0] + 1e-6));
+
+        // The key goes away: the signal comes back.
+        duck(proc.as_mut(), 0.5, Some(0.5), 40);
+        let out = duck(proc.as_mut(), 0.5, Some(0.0), 200);
+        assert!((out - 0.5).abs() < 1e-3, "{out}");
+    }
+
+    #[test]
+    fn without_a_sidechain_the_ducker_listens_to_itself() {
+        let mut inst = instance("ducker");
+        inst.param_changed_by_host(ducker::THRESHOLD, ducker::threshold_to_normalized(-20.0));
+        inst.param_changed_by_host(ducker::AMOUNT, ducker::amount_to_normalized(6.0));
+        inst.param_changed_by_host(ducker::ATTACK, ducker::attack_to_normalized(2.0));
+        let mut proc = inst.activate(&config(2)).unwrap();
+        // Below the threshold nothing happens; above it, it turns itself down.
+        let quiet = duck(proc.as_mut(), 0.05, None, 40);
+        assert!((quiet - 0.05).abs() < 1e-4, "{quiet}");
+        let loud = duck(proc.as_mut(), 0.5, None, 80);
+        assert!((loud - 0.5 * db_to_gain(-6.0)).abs() < 2e-3, "{loud}");
+    }
+
+    #[test]
+    fn ducker_times_are_spread_over_their_range() {
+        for ms in [1.0, 10.0, 100.0, 500.0] {
+            let back = ducker::normalized_to_attack(ducker::attack_to_normalized(ms));
+            assert!((back - ms).abs() < 1e-6 * ms.max(1.0), "{ms} -> {back}");
+        }
+        for ms in [20.0, 400.0, 5000.0] {
+            let back = ducker::normalized_to_release(ducker::release_to_normalized(ms));
+            assert!((back - ms).abs() < 1e-6 * ms, "{ms} -> {back}");
+        }
+        assert_eq!(ducker::normalized_to_amount(1.0), ducker::MAX_AMOUNT_DB);
+        assert_eq!(ducker::normalized_to_threshold(1.0), 0.0);
     }
 
     #[test]

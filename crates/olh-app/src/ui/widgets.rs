@@ -4,7 +4,10 @@
 use eframe::egui::{
     self, Align2, Color32, Key, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
 };
-use olh_core::util::{db_to_fader, fader_to_db, gain_to_db, MAX_FADER_DB, MIN_DB};
+use olh_core::util::{
+    gain_db_to_position as db_to_fader, gain_to_db, position_to_gain_db as fader_to_db,
+    GAIN_MAX_DB as MAX_FADER_DB, MIN_DB,
+};
 
 use super::kit::{self, Led};
 use super::theme;

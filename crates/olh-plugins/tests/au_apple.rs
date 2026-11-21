@@ -31,12 +31,15 @@ fn config(channels: usize) -> ActivateConfig {
         sample_rate: SAMPLE_RATE,
         max_block: BLOCK,
         channels,
+        sidechain_channels: 0,
     }
 }
 
 /// Drives a processor block by block with a sine input.
 struct Runner {
     audio: AudioBuffer,
+    /// What the plugin's sidechain is fed with, if anything.
+    key: Option<AudioBuffer>,
     out_events: EventQueue,
     transport: Transport,
     phase: f64,
@@ -46,6 +49,7 @@ impl Runner {
     fn new(channels: usize) -> Self {
         Self {
             audio: AudioBuffer::new(channels, BLOCK),
+            key: None,
             out_events: EventQueue::with_capacity(64),
             transport: Transport {
                 sample_rate: SAMPLE_RATE,
@@ -82,6 +86,7 @@ impl Runner {
         self.out_events.clear();
         processor.process(&mut ProcessContext {
             audio: &mut self.audio,
+            sidechain: self.key.as_ref(),
             events_in: events,
             events_out: &mut self.out_events,
             transport: &self.transport,
@@ -296,6 +301,7 @@ fn units_can_be_reactivated_with_another_layout() {
                 sample_rate: rate,
                 max_block: BLOCK,
                 channels,
+                sidechain_channels: 0,
             })
             .unwrap_or_else(|e| panic!("activate {channels} ch @ {rate}: {e}"));
         let mut runner = Runner::new(channels);
@@ -306,6 +312,98 @@ fn units_can_be_reactivated_with_another_layout() {
             "{channels} ch @ {rate}: latency {} samples",
             instance.latency_samples()
         );
+        instance.deactivate(processor);
+    }
+}
+
+/// A constant on every channel: easy to recognise at a mixer's output.
+fn steady(channels: usize, level: f32) -> AudioBuffer {
+    let mut buffer = AudioBuffer::new(channels, BLOCK);
+    for ch in 0..channels {
+        buffer.channel_mut(ch).fill(level);
+    }
+    buffer
+}
+
+#[test]
+fn a_second_input_bus_is_fed_as_the_sidechain() {
+    // None of Apple's effects has a sidechain, but its mixer has more than
+    // one input bus, and what arrives on the second one comes out of it:
+    // that is the same plumbing a compressor's key input uses.
+    let mut instance = au::instantiate(&apple("aumx", "mcmx")).expect("AUMultiChannelMixer");
+    let width = instance.sidechain_channels(2);
+    println!("the mixer's second input bus: {width} channels");
+    assert!((1..=2).contains(&width), "no second input bus");
+
+    let settle = |runner: &mut Runner, processor: &mut dyn PluginProcessor, hz: f64| -> f32 {
+        let mut out = 0.0;
+        for _ in 0..12 {
+            out = runner.block(processor, hz, &[]).1;
+        }
+        out
+    };
+
+    // Not connected: only the main input is heard.
+    let mut processor = instance.activate(&config(2)).expect("activate");
+    let mut runner = Runner::new(2);
+    assert!(settle(&mut runner, processor.as_mut(), 0.0) < 1e-4);
+    runner.key = Some(steady(width, 0.25));
+    let ignored = settle(&mut runner, processor.as_mut(), 0.0);
+    println!("unconnected, key present: {ignored}");
+    assert!(ignored < 1e-4, "a sidechain that is switched off was heard");
+    let main_only = settle(&mut runner, processor.as_mut(), 440.0);
+    assert!(main_only > 0.05, "the main input went missing: {main_only}");
+    instance.deactivate(processor);
+
+    // Connected: silence on the main input, a signal on the second bus.
+    for key_channels in [width, 1] {
+        let keyed = ActivateConfig {
+            sidechain_channels: key_channels,
+            ..config(2)
+        };
+        let mut processor = instance
+            .activate(&keyed)
+            .expect("activate with a sidechain");
+        let mut runner = Runner::new(2);
+        runner.key = Some(steady(key_channels, 0.25));
+        let heard = settle(&mut runner, processor.as_mut(), 0.0);
+        println!("connected, {key_channels} key channel(s): {heard}");
+        assert!(heard > 0.05, "the second input bus was not fed: {heard}");
+
+        // Nothing arriving for a block is silence, not stale samples.
+        runner.key = None;
+        let quiet = settle(&mut runner, processor.as_mut(), 0.0);
+        assert!(quiet < 1e-4, "stale sidechain samples: {quiet}");
+        instance.deactivate(processor);
+    }
+
+    // And disconnected again.
+    let mut processor = instance.activate(&config(2)).expect("reactivate");
+    let mut runner = Runner::new(2);
+    runner.key = Some(steady(width, 0.25));
+    assert!(settle(&mut runner, processor.as_mut(), 0.0) < 1e-4);
+    instance.deactivate(processor);
+}
+
+#[test]
+fn asking_an_effect_for_a_sidechain_it_may_not_have_is_harmless() {
+    for subtype in ["lpas", "dely", "dcmp"] {
+        let mut instance = au::instantiate(&apple("aufx", subtype)).expect(subtype);
+        let width = instance.sidechain_channels(2);
+        println!("{subtype}: sidechain of {width} channel(s)");
+        if subtype != "dcmp" {
+            assert_eq!(width, 0, "{subtype}");
+        }
+        // Asking for one anyway still renders.
+        let keyed = ActivateConfig {
+            sidechain_channels: 2,
+            ..config(2)
+        };
+        let mut processor = instance.activate(&keyed).expect("activate");
+        let mut runner = Runner::new(2);
+        runner.key = Some(steady(2, 0.25));
+        let (input, output) = runner.block(processor.as_mut(), 200.0, &[]);
+        assert!(input > 0.0 && output.is_finite());
         instance.deactivate(processor);
     }
 }

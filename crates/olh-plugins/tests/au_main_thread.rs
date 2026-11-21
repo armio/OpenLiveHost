@@ -52,6 +52,7 @@ mod macos {
                 sample_rate: 48_000.0,
                 max_block: 256,
                 channels: 2,
+                sidechain_channels: 0,
             })
             .expect("activate");
         let mut audio = AudioBuffer::new(2, 256);
@@ -63,6 +64,7 @@ mod macos {
             audio.channel_mut(1).fill(0.25);
             processor.process(&mut ProcessContext {
                 audio: &mut audio,
+                sidechain: None,
                 events_in: &[],
                 events_out: &mut out_events,
                 transport: &transport,

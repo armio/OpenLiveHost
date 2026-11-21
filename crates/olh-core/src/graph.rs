@@ -48,6 +48,8 @@ pub(crate) struct SlotShared {
     pub id: SlotId,
     /// Written by the control thread, read by the audio thread.
     pub bypass: AtomicBool,
+    /// Channels of sidechain signal the plugin was activated with.
+    pub sidechain: usize,
     rt: UnsafeCell<SlotRt>,
 }
 
@@ -62,6 +64,8 @@ struct SlotRt {
     events_out: EventQueue,
     /// Copy of the unprocessed signal, for the bypass crossfade.
     dry: AudioBuffer,
+    /// The sidechain signal, mixed afresh for every block.
+    key: AudioBuffer,
     /// 0 = fully processed, 1 = fully bypassed.
     bypass_mix: f32,
     fade_step: f32,
@@ -74,6 +78,7 @@ impl SlotShared {
         id: SlotId,
         processor: Box<dyn PluginProcessor>,
         channels: usize,
+        sidechain: usize,
         max_block: usize,
         sample_rate: f64,
         bypass: bool,
@@ -82,12 +87,14 @@ impl SlotShared {
         let shared = Arc::new(Self {
             id,
             bypass: AtomicBool::new(bypass),
+            sidechain,
             rt: UnsafeCell::new(SlotRt {
                 processor: Some(processor),
                 params: rx,
                 events_in: Vec::with_capacity(MAX_EVENTS_PER_BLOCK),
                 events_out: EventQueue::with_capacity(MAX_EVENTS_PER_BLOCK),
                 dry: AudioBuffer::new(channels, max_block),
+                key: AudioBuffer::new(sidechain, max_block),
                 bypass_mix: if bypass { 1.0 } else { 0.0 },
                 fade_step: 1.0 / (BYPASS_FADE_SECONDS * sample_rate as f32).max(1.0),
             }),
@@ -102,11 +109,15 @@ impl SlotShared {
     }
 
     /// # Safety
-    /// Must only be called by the thread processing the graph that owns this
-    /// slot (see module documentation).
+    /// Must only be called by the thread processing `graph`, which must own
+    /// this slot (see module documentation), and `key_sources` must be the
+    /// slot's own, as checked by [`Graph::validate`].
     unsafe fn process(
         &self,
         audio: &mut AudioBuffer,
+        key_sources: &[Vec<MixSource>],
+        graph: &Graph,
+        hw_in: &AudioBuffer,
         transport: &Transport,
         messages: &mut Producer<RtMessage>,
     ) {
@@ -138,9 +149,24 @@ impl SlotShared {
             rt.dry.copy_from(audio);
         }
 
+        // The sidechain is mixed like a chain's input, from hardware inputs
+        // and from chains that have already been processed in this block.
+        let keyed = rt.key.channels() > 0;
+        if keyed {
+            rt.key.set_frames(audio.frames());
+            for ch in 0..rt.key.channels() {
+                let dst = rt.key.channel_mut(ch);
+                dst.fill(0.0);
+                for source in key_sources.get(ch).into_iter().flatten() {
+                    graph.mix(dst, source, hw_in);
+                }
+            }
+        }
+
         rt.events_out.clear();
         processor.process(&mut ProcessContext {
             audio,
+            sidechain: keyed.then_some(&rt.key),
             events_in: &rt.events_in,
             events_out: &mut rt.events_out,
             transport,
@@ -184,8 +210,11 @@ impl SlotShared {
 /// Real-time state of one chain, shared by every graph that contains it.
 pub(crate) struct ChainShared {
     pub channels: usize,
-    /// Linear fader gain. Written by the control thread.
-    pub gain: AtomicF32,
+    /// Linear gain applied before the first plugin. Written by the control
+    /// thread.
+    pub input_gain: AtomicF32,
+    /// Linear gain applied after the last plugin.
+    pub output_gain: AtomicF32,
     pub mute: AtomicBool,
     /// Peak per channel since the control thread last read it.
     pub input_peaks: Vec<AtomicF32>,
@@ -201,22 +230,32 @@ unsafe impl Sync for ChainShared {}
 
 struct ChainRt {
     buffer: AudioBuffer,
-    /// Gain applied at the end of the previous block.
-    gain: f32,
+    /// Gains reached at the end of the previous block; each block ramps
+    /// from these to the current targets.
+    input_gain: f32,
+    output_gain: f32,
 }
 
 impl ChainShared {
-    pub fn new(channels: usize, max_block: usize, gain: f32, mute: bool) -> Arc<Self> {
+    pub fn new(
+        channels: usize,
+        max_block: usize,
+        input_gain: f32,
+        output_gain: f32,
+        mute: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             channels,
-            gain: AtomicF32::new(gain),
+            input_gain: AtomicF32::new(input_gain),
+            output_gain: AtomicF32::new(output_gain),
             mute: AtomicBool::new(mute),
             input_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
             output_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
             faults: AtomicU32::new(0),
             rt: UnsafeCell::new(ChainRt {
                 buffer: AudioBuffer::new(channels, max_block),
-                gain: if mute { 0.0 } else { gain },
+                input_gain,
+                output_gain: if mute { 0.0 } else { output_gain },
             }),
         })
     }
@@ -238,9 +277,17 @@ pub(crate) struct MixSource {
     pub gain: f32,
 }
 
+/// A plugin as one graph sees it.
+pub(crate) struct GraphSlot {
+    pub shared: Arc<SlotShared>,
+    /// Sources summed into each sidechain channel. Chain sources sit
+    /// *earlier* in the graph's order than the chain this slot is in.
+    pub sidechain: Vec<Vec<MixSource>>,
+}
+
 pub(crate) struct GraphChain {
     pub shared: Arc<ChainShared>,
-    pub slots: Vec<Arc<SlotShared>>,
+    pub slots: Vec<GraphSlot>,
     /// Sources summed into each chain input channel.
     pub inputs: Vec<Vec<MixSource>>,
 }
@@ -271,6 +318,13 @@ impl Graph {
             let capacity = unsafe { (*chain.shared.rt.get()).buffer.capacity() };
             assert!(capacity >= max_block);
             chain.inputs.iter().flatten().for_each(|s| check(s, index));
+            for slot in &chain.slots {
+                assert!(slot.sidechain.len() <= slot.shared.sidechain);
+                slot.sidechain
+                    .iter()
+                    .flatten()
+                    .for_each(|s| check(s, index));
+            }
         }
         self.outputs
             .iter()
@@ -295,26 +349,39 @@ impl Graph {
             let rt = &mut *shared.rt.get();
             rt.buffer.set_frames(frames);
 
+            // The input gain comes before the meter: the meter shows what
+            // the first plugin is given.
+            let input_from = rt.input_gain;
+            let input_to = shared.input_gain.get();
+            rt.input_gain = input_to;
             for (ch, sources) in chain.inputs.iter().enumerate() {
                 let dst = rt.buffer.channel_mut(ch);
                 dst.fill(0.0);
                 for source in sources {
                     self.mix(dst, source, hw_in);
                 }
+                apply_gain_ramp(dst, input_from, input_to);
                 shared.input_peaks[ch].raise(crate::buffer::peak(dst));
             }
 
             for slot in &chain.slots {
-                slot.process(&mut rt.buffer, transport, messages);
+                slot.shared.process(
+                    &mut rt.buffer,
+                    &slot.sidechain,
+                    self,
+                    hw_in,
+                    transport,
+                    messages,
+                );
             }
 
             let target = if shared.mute.load(Ordering::Relaxed) {
                 0.0
             } else {
-                shared.gain.get()
+                shared.output_gain.get()
             };
-            let from = rt.gain;
-            rt.gain = target;
+            let from = rt.output_gain;
+            rt.output_gain = target;
 
             let mut fault = false;
             for (ch, samples) in rt.buffer.iter_mut().enumerate() {

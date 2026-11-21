@@ -30,6 +30,8 @@ const AUDIO: MediaType = 0;
 const EVENT: MediaType = 1;
 const INPUT: BusDirection = 0;
 const OUTPUT: BusDirection = 1;
+/// `kAux`: the bus type of a sidechain.
+const AUX: BusType = 1;
 /// `kSample32`
 const SAMPLE_32: i32 = 0;
 /// `kRealtime`
@@ -213,6 +215,19 @@ impl Vst3Instance {
             .collect()
     }
 
+    /// The plugin's sidechain: its first auxiliary audio input, and the
+    /// channel count the plugin gives it by default.
+    unsafe fn sidechain_bus(&self) -> Option<(i32, usize)> {
+        let count = self.component.getBusCount(AUDIO, INPUT);
+        (1..count).find_map(|index| {
+            let mut info: BusInfo = std::mem::zeroed();
+            let found = self.component.getBusInfo(AUDIO, INPUT, index, &mut info) == kResultOk
+                && info.busType == AUX
+                && info.channelCount > 0;
+            found.then_some((index, info.channelCount as usize))
+        })
+    }
+
     /// Stop processing if active. Safe to call repeatedly.
     unsafe fn shut_down_processing(&mut self) {
         if self.active {
@@ -265,12 +280,23 @@ impl PluginInstance for Vst3Instance {
                     widths.push(fallback);
                 }
             }
+            // The sidechain is only used when the host has something to feed
+            // it with; the plugin is asked for the width the host will supply
+            // and keeps its own if it refuses.
+            let sidechain = if config.sidechain_channels > 0 {
+                self.sidechain_bus().map(|(index, _)| index)
+            } else {
+                None
+            };
             for width in widths {
                 let mut inputs = self.current_arrangements(INPUT, input_buses);
                 let mut outputs = self.current_arrangements(OUTPUT, output_buses);
                 let wanted = arrangement_for(width);
                 if let Some(main) = inputs.first_mut() {
                     *main = wanted;
+                }
+                if let Some(key) = sidechain.and_then(|index| inputs.get_mut(index as usize)) {
+                    *key = arrangement_for(config.sidechain_channels);
                 }
                 outputs[0] = wanted;
                 let accepted = self.processor.setBusArrangements(
@@ -300,10 +326,14 @@ impl PluginInstance for Vst3Instance {
                 ));
             }
 
-            // Only the main buses are used; side-chains stay switched off.
+            // The main buses are always on. The sidechain is on only while
+            // it is fed: switched off, the plugin keys from its own input.
+            let sidechain = sidechain
+                .map(|index| (index as usize, self.bus_channels(INPUT, index)))
+                .filter(|(_, channels)| *channels > 0);
             for index in 0..input_buses {
-                self.component
-                    .activateBus(AUDIO, INPUT, index, (index == 0) as TBool);
+                let on = index == 0 || sidechain.is_some_and(|(key, _)| key == index as usize);
+                self.component.activateBus(AUDIO, INPUT, index, on as TBool);
             }
             for index in 0..output_buses {
                 self.component
@@ -346,6 +376,7 @@ impl PluginInstance for Vst3Instance {
                 main_outputs,
                 input_buses as usize,
                 output_buses as usize,
+                sidechain,
                 has_event_input,
                 config,
                 edits_rx,
@@ -363,6 +394,15 @@ impl PluginInstance for Vst3Instance {
     fn latency_samples(&mut self) -> u32 {
         // SAFETY: plain getter on a valid processor.
         unsafe { self.processor.getLatencySamples() }
+    }
+
+    fn sidechain_channels(&mut self, _channels: usize) -> usize {
+        // SAFETY: bus queries on a valid component, with a zeroed out-struct.
+        match unsafe { self.sidechain_bus() } {
+            // Wider sidechains exist, but a key is mono or stereo.
+            Some((_, channels)) => channels.min(2),
+            None => 0,
+        }
     }
 
     fn params(&mut self) -> Vec<ParamInfo> {
@@ -637,9 +677,13 @@ impl Drop for Vst3Instance {
 pub(super) struct Vst3Processor {
     processor: ComPtr<IAudioProcessor>,
     ports: PortBuffers,
+    /// The sidechain bus, if it is switched on: its channels are the plugin's,
+    /// and the host's key signal is adapted to them like the main input.
+    key: Option<PortBuffers>,
     // Pointer tables the bus descriptions refer to.
     _input_pointers: Vec<*mut f32>,
     _output_pointers: Vec<*mut f32>,
+    _key_pointers: Vec<*mut f32>,
     input_buses: Vec<AudioBusBuffers>,
     output_buses: Vec<AudioBusBuffers>,
     input_changes: ComWrapper<ParamChanges>,
@@ -666,12 +710,21 @@ impl Vst3Processor {
         main_outputs: usize,
         input_bus_count: usize,
         output_bus_count: usize,
+        sidechain: Option<(usize, usize)>,
         has_event_input: bool,
         config: &ActivateConfig,
         edits: Consumer<(u32, f64)>,
         feedback: Producer<(u32, f64)>,
     ) -> Self {
         let mut ports = PortBuffers::new(main_inputs, main_outputs, config.max_block);
+        let mut key =
+            sidechain.map(|(_, channels)| PortBuffers::new(channels, 0, config.max_block));
+        let mut key_pointers: Vec<*mut f32> = match key.as_mut() {
+            Some(key) => (0..key.inputs.channels())
+                .map(|ch| key.inputs.channel_ptr(ch))
+                .collect(),
+            None => Vec::new(),
+        };
         let mut input_pointers: Vec<*mut f32> = (0..main_inputs)
             .map(|ch| ports.inputs.channel_ptr(ch))
             .collect();
@@ -679,14 +732,14 @@ impl Vst3Processor {
             .map(|ch| ports.outputs.channel_ptr(ch))
             .collect();
 
-        // The main bus carries audio; every other bus is switched off and
-        // described as empty.
+        // The main bus carries audio, and the sidechain if it is on; every
+        // other bus is switched off and described as empty.
         let empty: *mut *mut f32 = NonNull::dangling().as_ptr();
-        let bus = |index: usize, channels: usize, pointers: &mut Vec<*mut f32>| AudioBusBuffers {
-            numChannels: if index == 0 { channels as i32 } else { 0 },
+        let bus = |channels: usize, pointers: &mut Vec<*mut f32>| AudioBusBuffers {
+            numChannels: channels as i32,
             silenceFlags: 0,
             __field0: AudioBusBuffers__type0 {
-                channelBuffers32: if index == 0 && channels > 0 {
+                channelBuffers32: if channels > 0 {
                     pointers.as_mut_ptr()
                 } else {
                     empty
@@ -694,10 +747,17 @@ impl Vst3Processor {
             },
         };
         let input_buses = (0..input_bus_count)
-            .map(|i| bus(i, main_inputs, &mut input_pointers))
+            .map(|index| match sidechain {
+                _ if index == 0 => bus(main_inputs, &mut input_pointers),
+                Some((key_bus, channels)) if key_bus == index => bus(channels, &mut key_pointers),
+                _ => bus(0, &mut input_pointers),
+            })
             .collect();
         let output_buses = (0..output_bus_count)
-            .map(|i| bus(i, main_outputs, &mut output_pointers))
+            .map(|index| {
+                let channels = if index == 0 { main_outputs } else { 0 };
+                bus(channels, &mut output_pointers)
+            })
             .collect();
 
         // SAFETY: `ProcessContext` is plain data, valid when zeroed.
@@ -708,8 +768,10 @@ impl Vst3Processor {
         Self {
             processor,
             ports,
+            key,
             _input_pointers: input_pointers,
             _output_pointers: output_pointers,
+            _key_pointers: key_pointers,
             input_buses,
             output_buses,
             input_changes: ParamChanges::new(),
@@ -783,6 +845,15 @@ impl PluginProcessor for Vst3Processor {
         }
 
         self.ports.load(ctx.audio);
+        if let Some(key) = self.key.as_mut() {
+            match ctx.sidechain {
+                Some(signal) => key.load(signal),
+                None => {
+                    key.inputs.set_frames(frames);
+                    key.inputs.clear();
+                }
+            }
+        }
         for bus in self
             .input_buses
             .iter_mut()

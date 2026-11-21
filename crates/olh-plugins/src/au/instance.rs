@@ -89,11 +89,18 @@ pub struct AuInstance {
     params: Vec<AuParam>,
     is_v3: bool,
     has_input: bool,
+    /// The unit has a second input bus: its sidechain.
+    has_sidechain: bool,
+    /// The sidechain is connected (it has a render callback to clear).
+    keyed: bool,
     wants_midi: bool,
     initialized: bool,
     sample_rate: f64,
     editor: Option<AuEditor>,
 }
+
+/// The input bus a sidechain arrives on. Bus 0 is the main input.
+const SIDECHAIN_BUS: u32 = 1;
 
 /// Find a component by plugin id and instantiate it.
 pub fn instantiate(descriptor: &PluginDescriptor) -> Result<Box<dyn PluginInstance>, PluginError> {
@@ -160,6 +167,8 @@ fn instantiate_with(
         params: Vec::new(),
         is_v3,
         has_input: false,
+        has_sidechain: false,
+        keyed: false,
         wants_midi: component_type == TYPE_INSTRUMENT || component_type == TYPE_MUSIC_EFFECT,
         initialized: false,
         sample_rate: 48_000.0,
@@ -437,6 +446,7 @@ impl AuInstance {
         )
         .unwrap_or(0);
         self.has_input = input_buses > 0;
+        self.has_sidechain = input_buses > SIDECHAIN_BUS;
 
         // Tempo for delay/modulation plugins that sync to the host.
         let callbacks = HostCallbackInfo {
@@ -591,14 +601,79 @@ impl AuInstance {
     /// # Safety
     /// `self.unit` must be valid.
     unsafe fn current_channels(&self, scope: AudioUnitScope) -> usize {
+        self.bus_channels(scope, 0)
+    }
+
+    /// Channel count the unit currently has on one of its buses.
+    ///
+    /// # Safety
+    /// `self.unit` must be valid.
+    unsafe fn bus_channels(&self, scope: AudioUnitScope, bus: u32) -> usize {
         get_property::<AudioStreamBasicDescription>(
             self.unit,
             kAudioUnitProperty_StreamFormat,
             scope,
-            0,
+            bus,
         )
         .map(|f| f.mChannelsPerFrame as usize)
         .unwrap_or(0)
+    }
+
+    /// Configure the sidechain bus for a key `wanted` channels wide, or as
+    /// wide as the unit insists on. Returns the width it ended up with; zero
+    /// if the unit will not take a sidechain at this sample rate.
+    ///
+    /// # Safety
+    /// `self.unit` must be valid and uninitialized.
+    unsafe fn set_sidechain_format(&self, sample_rate: f64, wanted: usize) -> usize {
+        let own = self.bus_channels(kAudioUnitScope_Input, SIDECHAIN_BUS);
+        for channels in [wanted, own] {
+            if channels == 0 {
+                continue;
+            }
+            let format = stream_format(sample_rate, channels);
+            if set_property(
+                self.unit,
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Input,
+                SIDECHAIN_BUS,
+                &format,
+            )
+            .is_ok()
+            {
+                return channels;
+            }
+        }
+        0
+    }
+
+    /// Connect or disconnect one input bus. A unit with nothing connected to
+    /// its sidechain bus keys from its main input.
+    ///
+    /// # Safety
+    /// `self.unit` must be valid and not rendering; `state`, if given, must
+    /// stay valid until the bus is disconnected.
+    unsafe fn connect_input(&self, bus: u32, state: Option<&mut RenderState>) -> OSStatus {
+        let callback = match state {
+            Some(state) => AURenderCallbackStruct {
+                inputProc: Some(input_callback),
+                inputProcRefCon: (state as *mut RenderState).cast::<c_void>(),
+            },
+            None => AURenderCallbackStruct {
+                inputProc: None,
+                inputProcRefCon: ptr::null_mut(),
+            },
+        };
+        match set_property(
+            self.unit,
+            kAudioUnitProperty_SetRenderCallback,
+            kAudioUnitScope_Input,
+            bus,
+            &callback,
+        ) {
+            Ok(()) => 0,
+            Err(status) => status,
+        }
     }
 }
 
@@ -769,33 +844,45 @@ impl PluginInstance for AuInstance {
                 );
             }
 
+            // The sidechain is connected only while the host has something
+            // to feed it with.
+            let key_channels = if config.sidechain_channels > 0 && self.has_sidechain {
+                self.set_sidechain_format(config.sample_rate, config.sidechain_channels)
+            } else {
+                0
+            };
+
             let mut processor = Box::new(AuProcessor::new(
                 self.unit,
                 self.shared.clone(),
                 inputs,
                 outputs,
+                key_channels,
                 config,
                 self.wants_midi,
             ));
 
             if inputs > 0 {
-                let callback = AURenderCallbackStruct {
-                    inputProc: Some(input_callback),
-                    inputProcRefCon: (&mut *processor.render as *mut RenderState).cast::<c_void>(),
-                };
-                set_property(
-                    self.unit,
-                    kAudioUnitProperty_SetRenderCallback,
-                    kAudioUnitScope_Input,
-                    0,
-                    &callback,
-                )
-                .map_err(|status| {
-                    PluginError::failed(format!(
+                let status = self.connect_input(0, Some(&mut *processor.render));
+                if status != 0 {
+                    return Err(PluginError::failed(format!(
                         "could not connect the input ({})",
                         status_string(status)
-                    ))
-                })?;
+                    )));
+                }
+            }
+            if key_channels > 0 {
+                let status = self.connect_input(SIDECHAIN_BUS, Some(&mut *processor.render));
+                if status == 0 {
+                    self.keyed = true;
+                } else {
+                    // The plugin still works, keyed from its own input.
+                    log::warn!(
+                        "{}: could not connect the sidechain ({})",
+                        self.descriptor.name,
+                        status_string(status)
+                    );
+                }
             }
 
             let status = AudioUnitInitialize(self.unit);
@@ -818,22 +905,26 @@ impl PluginInstance for AuInstance {
                 AudioUnitUninitialize(self.unit);
                 self.initialized = false;
             }
+            // The callback context dies with the processor.
             if self.has_input {
-                // The callback context dies with the processor.
-                let callback = AURenderCallbackStruct {
-                    inputProc: None,
-                    inputProcRefCon: ptr::null_mut(),
-                };
-                let _ = set_property(
-                    self.unit,
-                    kAudioUnitProperty_SetRenderCallback,
-                    kAudioUnitScope_Input,
-                    0,
-                    &callback,
-                );
+                let _ = self.connect_input(0, None);
+            }
+            if self.keyed {
+                let _ = self.connect_input(SIDECHAIN_BUS, None);
+                self.keyed = false;
             }
         }
         drop(processor);
+    }
+
+    fn sidechain_channels(&mut self, _channels: usize) -> usize {
+        if !self.has_sidechain {
+            return 0;
+        }
+        // SAFETY: `self.unit` is valid.
+        let own = unsafe { self.bus_channels(kAudioUnitScope_Input, SIDECHAIN_BUS) };
+        // Wider sidechains exist, but a key is mono or stereo.
+        own.clamp(1, 2)
     }
 
     fn latency_samples(&mut self) -> u32 {
@@ -1179,6 +1270,8 @@ impl BufferList {
 /// What the input render callback needs: where this block's input lives.
 struct RenderState {
     channels: Vec<*const f32>,
+    /// The same for the sidechain bus; empty if it is not connected.
+    key: Vec<*const f32>,
     frames: u32,
 }
 
@@ -1188,7 +1281,7 @@ unsafe extern "C-unwind" fn input_callback(
     refcon: NonNull<c_void>,
     _flags: NonNull<AudioUnitRenderActionFlags>,
     _timestamp: NonNull<AudioTimeStamp>,
-    _bus: u32,
+    bus: u32,
     frames: u32,
     io_data: *mut AudioBufferList,
 ) -> OSStatus {
@@ -1196,12 +1289,17 @@ unsafe extern "C-unwind" fn input_callback(
     if io_data.is_null() {
         return 0;
     }
+    let channels = if bus == SIDECHAIN_BUS {
+        &state.key
+    } else {
+        &state.channels
+    };
     let count = (*io_data).mNumberBuffers as usize;
     let first = ptr::addr_of_mut!((*io_data).mBuffers).cast::<AudioBuffer>();
     let buffers = std::slice::from_raw_parts_mut(first, count);
     let bytes = frames as usize * size_of::<f32>();
     for (index, buffer) in buffers.iter_mut().enumerate() {
-        match state.channels.get(index) {
+        match channels.get(index) {
             Some(&source) if frames <= state.frames => {
                 if buffer.mData.is_null() {
                     // The unit asks us to supply the memory.
@@ -1227,6 +1325,9 @@ pub(super) struct AuProcessor {
     unit: AudioUnit,
     shared: Arc<Shared>,
     ports: PortBuffers,
+    /// The sidechain bus, if it is connected: its channels are the unit's,
+    /// and the host's key signal is adapted to them like the main input.
+    key: Option<PortBuffers>,
     output: BufferList,
     render: Box<RenderState>,
     timestamp: AudioTimeStamp,
@@ -1245,6 +1346,7 @@ impl AuProcessor {
         shared: Arc<Shared>,
         inputs: usize,
         outputs: usize,
+        key_channels: usize,
         config: &ActivateConfig,
         wants_midi: bool,
     ) -> Self {
@@ -1252,6 +1354,14 @@ impl AuProcessor {
         let channels = (0..inputs)
             .map(|ch| ports.inputs.channel_ptr(ch) as *const f32)
             .collect();
+        let mut key =
+            (key_channels > 0).then(|| PortBuffers::new(key_channels, 0, config.max_block));
+        let key_pointers = match key.as_mut() {
+            Some(key) => (0..key_channels)
+                .map(|ch| key.inputs.channel_ptr(ch) as *const f32)
+                .collect(),
+            None => Vec::new(),
+        };
         // SAFETY: an all-zero `AudioTimeStamp` is valid.
         let mut timestamp: AudioTimeStamp = unsafe { std::mem::zeroed() };
         timestamp.mFlags = AudioTimeStampFlags::SampleTimeValid;
@@ -1259,9 +1369,11 @@ impl AuProcessor {
             unit,
             shared,
             ports,
+            key,
             output: BufferList::new(outputs),
             render: Box::new(RenderState {
                 channels,
+                key: key_pointers,
                 frames: 0,
             }),
             timestamp,
@@ -1303,6 +1415,15 @@ impl PluginProcessor for AuProcessor {
             .set(transport.sample_pos as f64 / transport.sample_rate * transport.tempo_bpm / 60.0);
 
         self.ports.load(ctx.audio);
+        if let Some(key) = self.key.as_mut() {
+            match ctx.sidechain {
+                Some(signal) => key.load(signal),
+                None => {
+                    key.inputs.set_frames(frames);
+                    key.inputs.clear();
+                }
+            }
+        }
         self.render.frames = frames as u32;
 
         let bytes = (frames * size_of::<f32>()) as u32;
