@@ -425,6 +425,30 @@ impl App {
                 self.state.meters.remove(&id);
                 done(self.engine.remove_chain(id))
             }
+            Action::DuplicateChain(id) => {
+                let name = self
+                    .engine
+                    .chain(id)
+                    .map_or_else(String::new, |c| c.name().to_string());
+                match self.engine.duplicate_chain(id) {
+                    Ok((copy, warnings)) => {
+                        self.state.selected_chain = Some(copy);
+                        for warning in &warnings {
+                            log::warn!("duplicating {name}: {warning}");
+                        }
+                        Ok(Some(if warnings.is_empty() {
+                            format!("Duplicated {name}: the copy is muted until you unmute it")
+                        } else {
+                            format!(
+                                "Duplicated {name}, muted; {} did not copy cleanly: {}",
+                                warnings.len(),
+                                warnings.join("; ")
+                            )
+                        }))
+                    }
+                    Err(err) => Err(format!("{name}: {err}")),
+                }
+            }
             Action::RenameChain(id, name) => done(self.engine.rename_chain(id, name)),
             Action::SetChainChannels(id, channels) => {
                 done(self.engine.set_chain_channels(id, channels))

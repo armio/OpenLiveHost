@@ -170,6 +170,22 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
                     ui.close();
                 }
             }
+            ui.separator();
+            let selected = state.selected_chain;
+            if ui
+                .add_enabled(
+                    selected.is_some(),
+                    egui::Button::new("Duplicate selected chain"),
+                )
+                .on_hover_text("A muted copy, right after it")
+                .on_disabled_hover_text("Select a chain first")
+                .clicked()
+            {
+                if let Some(id) = selected {
+                    actions.push(Action::DuplicateChain(id));
+                }
+                ui.close();
+            }
         });
         ui.menu_button(label("Setup"), |ui| {
             kit::menu_spacing(ui);

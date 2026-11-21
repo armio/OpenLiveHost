@@ -427,6 +427,17 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
         state.renaming_chain = Some((chain.id, chain.name.clone()));
         ui.close();
     }
+    if ui
+        .button("Duplicate")
+        .on_hover_text(
+            "A copy right after it: the same plugins and settings, fed from and playing \
+             to the same places. It starts muted, so nothing changes until you unmute it.",
+        )
+        .clicked()
+    {
+        actions.push(Action::DuplicateChain(chain.id));
+        ui.close();
+    }
     ui.menu_button("Width", |ui| {
         kit::menu_spacing(ui);
         for channels in [1, 2, 4, 6, 8] {

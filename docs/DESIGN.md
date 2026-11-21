@@ -17,12 +17,14 @@ controls large enough to hit with a finger without looking twice.
 
 Someone running sound for a show: in a dim room, often an arm's length from
 a touch screen, with their attention on the stage. They glance, they do not
-read. Four things follow.
+read. Five things follow.
 
 - **State before decoration.** What is live, what is muted and what is wrong
   must be readable in a glance. Everything else is quiet.
 - **Nothing that cannot be undone happens on one click.** Removing a chain or
   a plugin, deleting a snapshot and discarding unsaved changes ask first.
+- **A copy is never heard twice by surprise.** A duplicated chain starts
+  muted, and the status bar says so, so making one never doubles a sound.
 - **It holds still.** Figures that change are set in fixed-width digits and
   refresh a few times a second. Nothing bounces, slides or blinks off.
 - **A finger is enough.** Everything that is pressed is a fingertip across,

@@ -248,6 +248,8 @@ pub enum Action {
     },
     RemoveChain(ChainId),
     RenameChain(ChainId, String),
+    /// Make a muted copy of a chain, right after it.
+    DuplicateChain(ChainId),
     SetChainChannels(ChainId, usize),
     /// Move a chain one place left (-1) or right (+1).
     MoveChain(ChainId, isize),

@@ -151,12 +151,18 @@ Notes for macOS:
    *Bypass chain* in its `⋯` menu, or a MIDI control). Every plugin is
    taken out, crossfaded like a plugin's own bypass; the gains and the mute
    still apply. Snapshots store it.
-6. Set things up for a song, type a name under *Snapshots* and press
+6. **Duplicate a chain** with *Duplicate* in its `⋯` menu (or *Chain →
+   Duplicate selected chain*). The copy appears right after it with the same
+   plugins in the same state, the same gains, inputs, outputs and keys, and
+   starts **muted**, so making one never changes what is heard. A plugin
+   elsewhere that the original keys keeps its one key, and snapshots and MIDI
+   controls leave the copy alone until they are told about it.
+7. Set things up for a song, type a name under *Snapshots* and press
    **Store**. Select a snapshot and press **Recall**; a green light marks the
    one recalled last.
-7. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
+8. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
    with **GO**. The button says which cue it is about to fire.
-8. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
+9. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
    parameter, snapshot or the cue list, and the panel of a gain): choose it
    and move a control.
 
