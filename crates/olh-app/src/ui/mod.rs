@@ -20,6 +20,7 @@ use olh_core::{
 
 pub mod browser;
 pub mod chains;
+pub mod drag;
 pub mod kit;
 pub mod processing;
 pub mod questions;
@@ -222,6 +223,8 @@ pub struct UiState {
     pub new_snapshot_name: String,
     /// Chain being renamed and the text typed so far.
     pub renaming_chain: Option<(ChainId, String)>,
+    /// Where what is being dragged would land if it were let go now.
+    pub drop_target: Option<drag::DropTarget>,
     pub renaming_snapshot: Option<(SnapshotId, String)>,
     pub meters: HashMap<ChainId, MeterState>,
     pub param_windows: Vec<ParamWindow>,
@@ -255,6 +258,8 @@ pub enum Action {
     SetChainChannels(ChainId, usize),
     /// Move a chain one place left (-1) or right (+1).
     MoveChain(ChainId, isize),
+    /// Move a chain to this index, counted once it has been taken out.
+    MoveChainTo(ChainId, usize),
     SetInputGain(ChainId, f32),
     SetOutputGain(ChainId, f32),
     SetMute(ChainId, bool),

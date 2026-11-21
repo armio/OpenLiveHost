@@ -116,7 +116,13 @@ platform guidelines does not compile.
   rename a chain (its menu).
 - **A drag has a way around it.** A gain is dragged, and can also be stepped
   with buttons or the arrow keys; the timeline is dragged, and has range
-  buttons.
+  buttons; chains and plugins are dragged by their names to rearrange them,
+  and their menus move them too. Picked up, a thing dims where it was, its
+  name follows the finger, and a white bar shows where it will land.
+  Letting go anywhere else, or Escape, puts it back.
+- **A swipe is not a drag.** On a touch screen, something that can be moved
+  is only picked up once a finger has rested on it for a moment
+  (`drag::HOLD_SECONDS`), so a swipe to scroll never rearranges a show.
 - **A press is answered at once.** What is pressed darkens or lifts while
   the finger is on it, without moving anything around it. Nothing acts until
   the finger is lifted, so a press that turns into a scroll does nothing.

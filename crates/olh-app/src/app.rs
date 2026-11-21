@@ -467,6 +467,7 @@ impl App {
                     None => Ok(None),
                 }
             }
+            Action::MoveChainTo(id, index) => done(self.engine.move_chain(id, index)),
             Action::SetInputGain(id, db) => done(self.engine.set_chain_input_gain_db(id, db)),
             Action::SetOutputGain(id, db) => done(self.engine.set_chain_output_gain_db(id, db)),
             Action::SetMute(id, mute) => done(self.engine.set_chain_mute(id, mute)),

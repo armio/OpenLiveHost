@@ -153,6 +153,12 @@ Notes for macOS:
    `⋯` menu, which also reorders and removes it). Under its name are its IN
    and OUT meters and the latency it adds; under the plugins, the chain's
    total, and how late its output is after the hardware inputs.
+   **Drag a plugin by its name** to move it: up or down its chain, or onto
+   another chain. **Drag a chain by its name** to put it somewhere else in
+   the row. A bar shows where it will land; let go anywhere else, or press
+   Escape, and nothing moves. On a touch screen, rest your finger on the
+   name for a moment before dragging, so a swipe meant to scroll never moves
+   anything.
 4. **Key a plugin from somewhere else** with *Sidechain* in its `⋯` menu:
    pick a chain or a hardware input. The plugin then shows where its key
    comes from under its name. Not connected, it listens to its own chain.

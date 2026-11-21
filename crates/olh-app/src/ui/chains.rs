@@ -8,8 +8,10 @@ use eframe::egui::{
 };
 use olh_core::{
     ControlTarget, HardwarePatch, PluginDescriptor, PluginFormat, SidechainPatch, SidechainSource,
+    SlotId,
 };
 
+use super::drag;
 use super::kit::{self, Icon, Kind, Led, Pill};
 use super::widgets::{self, GainModule, Power, GAIN_MODULE_HEIGHT};
 use super::{
@@ -85,13 +87,18 @@ pub fn chains_panel(
     // Room for the frame's own padding and the scroll bar.
     let inner_height =
         (ui.available_height() - 2.0 * f32::from(theme::PAD) - 12.0).max(MIN_INNER_HEIGHT);
+    let carried = drag::carried(ui.ctx());
+    if carried.is_none() {
+        state.drop_target = None;
+    }
     ScrollArea::both()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = theme::GAP;
+                let mut rects = Vec::with_capacity(chains.len());
                 for (index, chain) in chains.iter().enumerate() {
-                    strip(
+                    rects.push(strip(
                         ui,
                         Strip {
                             chain,
@@ -101,12 +108,115 @@ pub fn chains_panel(
                         },
                         plugins,
                         hardware,
+                        carried.as_ref(),
                         state,
                         actions,
-                    );
+                    ));
+                }
+                if let Some(carried) = &carried {
+                    carry_over_strips(ui, carried, chains, &rects, state);
                 }
             });
         });
+
+    let Some(carried) = carried else {
+        return;
+    };
+    // Escape puts it back where it was.
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        state.drop_target = None;
+        return;
+    }
+    drag::ghost(ui.ctx(), &carried);
+    if ui.input(|i| i.pointer.any_released()) {
+        egui::DragAndDrop::clear_payload(ui.ctx());
+        if let Some(target) = state.drop_target.take() {
+            if let Some(action) = drop_action(&carried, target, chains) {
+                actions.push(action);
+            }
+        }
+    }
+}
+
+/// While something is carried over the strips: where a chain would land,
+/// and scrolling when it is held near either edge.
+fn carry_over_strips(
+    ui: &mut Ui,
+    carried: &drag::Carried,
+    chains: &[ChainView],
+    rects: &[Rect],
+    state: &mut UiState,
+) {
+    // A finger that has just been lifted has no position: keep the last
+    // target, which is where it was let go.
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+        return;
+    };
+    let visible = ui.clip_rect();
+    let edge = 48.0;
+    if visible.y_range().contains(pointer.y) {
+        let speed = if pointer.x < visible.left() + edge {
+            12.0
+        } else if pointer.x > visible.right() - edge {
+            -12.0
+        } else {
+            0.0
+        };
+        if speed != 0.0 {
+            ui.scroll_with_delta(egui::vec2(speed, 0.0));
+            ui.ctx().request_repaint();
+        }
+    }
+    let drag::Carried::Chain { id, .. } = carried else {
+        return;
+    };
+    if !visible.contains(pointer) {
+        state.drop_target = None;
+        return;
+    }
+    let gap = drag::gap_for(rects.iter().map(|r| r.center().x), pointer.x);
+    let from = chains.iter().position(|c| c.id == *id);
+    if drag::landing(from, gap).is_none() {
+        state.drop_target = None;
+        return;
+    }
+    state.drop_target = Some(drag::DropTarget::Chain { gap });
+    // The bar stands in the gap between two strips.
+    let x = match (
+        gap.checked_sub(1).and_then(|i| rects.get(i)),
+        rects.get(gap),
+    ) {
+        (Some(before), Some(after)) => (before.right() + after.left()) / 2.0,
+        (Some(before), None) => before.right() + theme::GAP / 2.0,
+        (None, Some(after)) => after.left() - theme::GAP / 2.0,
+        (None, None) => return,
+    }
+    // At either end, inside what can be seen.
+    .clamp(visible.left() + 2.0, visible.right() - 2.0);
+    let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+    let bottom = rects.iter().map(|r| r.bottom()).fold(0.0, f32::max);
+    drag::paint_bar(ui, egui::pos2(x, top), egui::pos2(x, bottom));
+}
+
+/// The move that letting go of `carried` at `target` makes, if any.
+pub fn drop_action(
+    carried: &drag::Carried,
+    target: drag::DropTarget,
+    chains: &[ChainView],
+) -> Option<Action> {
+    match (carried, target) {
+        (drag::Carried::Chain { id, .. }, drag::DropTarget::Chain { gap }) => {
+            let from = chains.iter().position(|c| c.id == *id)?;
+            drag::landing(Some(from), gap).map(|to| Action::MoveChainTo(*id, to))
+        }
+        (drag::Carried::Plugin { slot, .. }, drag::DropTarget::Plugin { chain, gap }) => {
+            let into = chains.iter().find(|c| c.id == chain)?;
+            let from = into.slots.iter().position(|s| s.id == *slot);
+            drag::landing(from, gap).map(|to| Action::MovePlugin(*slot, chain, to))
+        }
+        _ => None,
+    }
 }
 
 fn empty(ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -155,15 +265,21 @@ struct Strip<'a> {
     inner_height: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn strip(
     ui: &mut Ui,
     strip: Strip<'_>,
     plugins: &[PluginDescriptor],
     hardware: HardwareView,
+    carried: Option<&drag::Carried>,
     state: &mut UiState,
     actions: &mut Vec<Action>,
-) {
+) -> Rect {
     let chain = strip.chain;
+    // Where each plugin row is, and the list they are in, for dropping a
+    // plugin between them.
+    let mut rows: Vec<Rect> = Vec::with_capacity(chain.slots.len());
+    let mut list_rect = Rect::NOTHING;
     let selected = state.selected_chain == Some(chain.id);
     // The selected chain is where plugins from the browser go: a ring, and
     // a slightly lighter card, say which one it is.
@@ -190,23 +306,30 @@ fn strip(
                         end_module(ui, End::Input, chain, hardware, state, actions);
 
                         let list = list_height(strip.inner_height);
-                        ui.allocate_ui(egui::vec2(STRIP_WIDTH, list), |ui| {
-                            ScrollArea::vertical()
-                                .id_salt(("slots", chain.id))
-                                .min_scrolled_height(SLOT_HEIGHT)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = SLOT_GAP;
-                                    let meters = state.meters.get(&chain.id);
-                                    for (slot_index, slot) in chain.slots.iter().enumerate() {
-                                        let bars = meters.and_then(|m| m.plugins.get(&slot.id));
-                                        slot_row(
-                                            ui, &strip, slot, slot_index, bars, hardware, actions,
-                                        );
-                                    }
-                                    add_plugin(ui, chain, plugins, state, actions);
-                                });
-                        });
+                        list_rect = ui
+                            .allocate_ui(egui::vec2(STRIP_WIDTH, list), |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt(("slots", chain.id))
+                                    .min_scrolled_height(SLOT_HEIGHT)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = SLOT_GAP;
+                                        let meters = state.meters.get(&chain.id);
+                                        for (slot_index, slot) in chain.slots.iter().enumerate() {
+                                            let bars = meters.and_then(|m| m.plugins.get(&slot.id));
+                                            rows.push(slot_row(
+                                                ui, &strip, slot, slot_index, bars, hardware,
+                                                carried, actions,
+                                            ));
+                                        }
+                                        add_plugin(ui, chain, plugins, state, actions);
+                                        if matches!(carried, Some(drag::Carried::Plugin { .. })) {
+                                            scroll_near_ends(ui);
+                                        }
+                                    });
+                            })
+                            .response
+                            .rect;
                         latency_total(ui, chain, hardware);
 
                         end_module(ui, End::Output, chain, hardware, state, actions);
@@ -229,6 +352,91 @@ fn strip(
     if response.clicked() {
         state.selected_chain = Some(chain.id);
     }
+    match carried {
+        Some(drag::Carried::Chain { id, .. }) if *id == chain.id => {
+            drag::paint_lifted(ui, response.rect, f32::from(theme::RADIUS_CARD));
+        }
+        Some(drag::Carried::Plugin { slot, .. }) => {
+            carry_over_plugins(ui, chain, *slot, response.rect, list_rect, &rows, state);
+        }
+        _ => {}
+    }
+    response.rect
+}
+
+/// While a plugin is carried over a strip: where it would land among the
+/// strip's plugins. Over the list, in the gap it is over; anywhere else on
+/// the strip, after the last.
+fn carry_over_plugins(
+    ui: &Ui,
+    chain: &ChainView,
+    slot: SlotId,
+    strip_rect: Rect,
+    list_rect: Rect,
+    rows: &[Rect],
+    state: &mut UiState,
+) {
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+        return;
+    };
+    let over_strip = strip_rect.contains(pointer) && ui.clip_rect().contains(pointer);
+    let here = matches!(state.drop_target, Some(drag::DropTarget::Plugin { chain: c, .. }) if c == chain.id);
+    if !over_strip {
+        // Only the strip that set the target clears it.
+        if here {
+            state.drop_target = None;
+        }
+        return;
+    }
+    let gap = if list_rect.contains(pointer) {
+        drag::gap_for(rows.iter().map(|r| r.center().y), pointer.y)
+    } else {
+        rows.len()
+    };
+    let from = chain.slots.iter().position(|s| s.id == slot);
+    if drag::landing(from, gap).is_none() {
+        state.drop_target = None;
+        return;
+    }
+    state.drop_target = Some(drag::DropTarget::Plugin {
+        chain: chain.id,
+        gap,
+    });
+    // The bar lies in the gap between two plugins, kept inside the list.
+    let y = match (gap.checked_sub(1).and_then(|i| rows.get(i)), rows.get(gap)) {
+        (Some(above), Some(below)) => (above.bottom() + below.top()) / 2.0,
+        (Some(above), None) => above.bottom() + SLOT_GAP / 2.0,
+        (None, Some(below)) => below.top() - SLOT_GAP / 2.0,
+        (None, None) => list_rect.top() + SLOT_GAP / 2.0,
+    }
+    .clamp(list_rect.top() + 2.0, list_rect.bottom() - 2.0);
+    let inset = 6.0;
+    drag::paint_bar(
+        ui,
+        egui::pos2(list_rect.left() + inset, y),
+        egui::pos2(list_rect.right() - inset, y),
+    );
+}
+
+/// Scroll a list while something is held near its top or bottom.
+fn scroll_near_ends(ui: &mut Ui) {
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else {
+        return;
+    };
+    let visible = ui.clip_rect();
+    if !visible.x_range().contains(pointer.x) {
+        return;
+    }
+    let edge = 28.0;
+    let speed = if pointer.y < visible.top() + edge && pointer.y > visible.top() - edge {
+        8.0
+    } else if pointer.y > visible.bottom() - edge && pointer.y < visible.bottom() + edge {
+        -8.0
+    } else {
+        return;
+    };
+    ui.scroll_with_delta(egui::vec2(0.0, speed));
+    ui.ctx().request_repaint();
 }
 
 fn header(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
@@ -267,25 +475,47 @@ fn header(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut Vec
                 return;
             }
 
-            // The name over a line of facts about the chain.
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(3.0);
-                let name = ui.add(
-                    Label::new(kit::heading(&chain.name))
-                        .truncate()
-                        .selectable(false)
-                        .sense(Sense::click()),
-                );
-                if name.clicked() {
-                    state.selected_chain = Some(chain.id);
-                }
-                if name.double_clicked() {
-                    state.renaming_chain = Some((chain.id, chain.name.clone()));
-                }
-                name.on_hover_text("Press to select · Rename is in the menu");
-                facts(ui, chain, state);
-            });
+            // The name over a line of facts about the chain: also what the
+            // chain is dragged by.
+            let grip = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("chain-grip", chain.id))
+                        .layout(Layout::top_down(Align::Min))
+                        .sense(Sense::click_and_drag()),
+                    |ui| {
+                        ui.set_min_size(ui.available_size());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add_space(3.0);
+                        let name = ui.add(
+                            Label::new(kit::heading(&chain.name))
+                                .truncate()
+                                .selectable(false)
+                                .sense(Sense::click()),
+                        );
+                        if name.clicked() {
+                            state.selected_chain = Some(chain.id);
+                        }
+                        if name.double_clicked() {
+                            state.renaming_chain = Some((chain.id, chain.name.clone()));
+                        }
+                        name.on_hover_text(
+                            "Press to select · drag to move · Rename is in the menu",
+                        );
+                        facts(ui, chain, state);
+                    },
+                )
+                .response;
+            if grip.clicked() {
+                state.selected_chain = Some(chain.id);
+            }
+            drag::pick_up(
+                &grip,
+                drag::Carried::Chain {
+                    id: chain.id,
+                    name: chain.name.clone(),
+                },
+            );
         },
     );
 }
@@ -766,6 +996,7 @@ impl SlotState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slot_row(
     ui: &mut Ui,
     strip: &Strip<'_>,
@@ -773,8 +1004,9 @@ fn slot_row(
     index: usize,
     bars: Option<&PluginBars>,
     hardware: HardwareView,
+    carried: Option<&drag::Carried>,
     actions: &mut Vec<Action>,
-) {
+) -> Rect {
     let state = SlotState::of(slot);
     let out_of_play = state != SlotState::Active;
     let stroke = if slot.error.is_some() {
@@ -785,7 +1017,7 @@ fn slot_row(
         Stroke::NONE
     };
     let key = sidechain_label(slot.sidechain, slot.sidechain_inputs, strip.chains);
-    kit::row_frame(false, out_of_play)
+    let row = kit::row_frame(false, out_of_play)
         .stroke(stroke)
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
@@ -815,15 +1047,28 @@ fn slot_row(
                             Some(word) => Second::State(word),
                             None => key.as_deref().map_or(Second::None, Second::Key),
                         };
-                        if slot_name(ui, slot, second, key.as_deref(), out_of_play).clicked() {
+                        let name = slot_name(ui, slot, second, key.as_deref(), out_of_play);
+                        if name.clicked() {
                             actions.push(Action::OpenEditor(slot.id));
                         }
+                        drag::pick_up(
+                            &name,
+                            drag::Carried::Plugin {
+                                slot: slot.id,
+                                name: slot.name.clone(),
+                            },
+                        );
                     });
                 },
             );
             slot_meters(ui, slot, state, bars, hardware);
             ui.add_space(SLOT_PAD);
-        });
+        })
+        .response;
+    if matches!(carried, Some(drag::Carried::Plugin { slot: s, .. }) if *s == slot.id) {
+        drag::paint_lifted(ui, row.rect, f32::from(theme::RADIUS_ROW));
+    }
+    row.rect
 }
 
 /// The second line under a plugin's name.
@@ -845,7 +1090,7 @@ fn slot_name(
     key: Option<&str>,
     out_of_play: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Button,
@@ -862,7 +1107,7 @@ fn slot_name(
             theme::INK_BODY
         };
         let painter = ui.painter();
-        if response.is_pointer_button_down_on() {
+        if response.is_pointer_button_down_on() && !response.dragged() {
             painter.rect_filled(rect, 6.0, theme::ROW_HOVER);
         }
         let width = rect.width() - 2.0;
@@ -941,7 +1186,7 @@ fn slot_name(
                     ui.label(kit::strong(error));
                 });
             }
-            ui.label(kit::hint("Press to open the editor"));
+            ui.label(kit::hint("Press to open the editor · drag to move"));
         })
 }
 
@@ -1521,6 +1766,85 @@ mod tests {
             delayed_into: Vec::new(),
             slots: Vec::new(),
         }
+    }
+
+    fn slot(id: u64, name: &str) -> SlotView {
+        SlotView {
+            id: SlotId(id),
+            name: name.to_string(),
+            vendor: String::new(),
+            format: PluginFormat::Builtin,
+            bypass: false,
+            snapshot_safe: false,
+            loaded: true,
+            active: true,
+            restarting: false,
+            error: None,
+            latency: 0,
+            editor_open: false,
+            sidechain_inputs: 0,
+            sidechain: SidechainPatch::None,
+            channels: 2,
+            chain_bypass: false,
+        }
+    }
+
+    #[test]
+    fn letting_go_moves_to_where_the_bar_was() {
+        use drag::{Carried, DropTarget};
+        let mut keys = chain(2, "Keys", &[]);
+        keys.slots = vec![slot(10, "Tone"), slot(11, "Ducker"), slot(12, "Trim")];
+        let chains = [chain(1, "Vox", &[]), keys, chain(3, "Main", &[])];
+        let carry_chain = |id| Carried::Chain {
+            id: ChainId(id),
+            name: String::new(),
+        };
+        let carry_plugin = |id| Carried::Plugin {
+            slot: SlotId(id),
+            name: String::new(),
+        };
+
+        // Main to the front; Vox to the end (counted once it is out).
+        let to_front = drop_action(&carry_chain(3), DropTarget::Chain { gap: 0 }, &chains);
+        assert!(matches!(to_front, Some(Action::MoveChainTo(ChainId(3), 0))));
+        let to_end = drop_action(&carry_chain(1), DropTarget::Chain { gap: 3 }, &chains);
+        assert!(matches!(to_end, Some(Action::MoveChainTo(ChainId(1), 2))));
+        // Let go beside itself: nothing moves.
+        assert!(drop_action(&carry_chain(2), DropTarget::Chain { gap: 2 }, &chains).is_none());
+
+        // Tone below Trim, in its own chain.
+        let down = drop_action(
+            &carry_plugin(10),
+            DropTarget::Plugin {
+                chain: ChainId(2),
+                gap: 3,
+            },
+            &chains,
+        );
+        assert!(matches!(
+            down,
+            Some(Action::MovePlugin(SlotId(10), ChainId(2), 2))
+        ));
+        // Trim into another chain: where it is let go.
+        let across = drop_action(
+            &carry_plugin(12),
+            DropTarget::Plugin {
+                chain: ChainId(3),
+                gap: 0,
+            },
+            &chains,
+        );
+        assert!(matches!(
+            across,
+            Some(Action::MovePlugin(SlotId(12), ChainId(3), 0))
+        ));
+        // A chain cannot be let go among plugins, nor a plugin among chains.
+        let mixed = DropTarget::Plugin {
+            chain: ChainId(3),
+            gap: 0,
+        };
+        assert!(drop_action(&carry_chain(1), mixed, &chains).is_none());
+        assert!(drop_action(&carry_plugin(10), DropTarget::Chain { gap: 0 }, &chains).is_none());
     }
 
     #[test]
