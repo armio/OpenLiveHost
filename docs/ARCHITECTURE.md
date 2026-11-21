@@ -228,6 +228,39 @@ A *Rescan* asks every plugin not asked before, in a scanner process (see
 answer kept too. Until then a plugin's widths are not known
 and it is offered everywhere; trying it decides.
 
+### Mono in, stereo out
+
+A chain can be one channel in and stereo out (`layout::Shape`). It changes
+width once, at its *stereo point*: one of its plugins, or its output
+(`Chain::stereo_from`, `None` for the output).
+
+- Plugins before the stereo point run mono, one channel in and out.
+- The plugin at the point is given the mono signal. If it can take one
+  channel in and give two out (`PluginInstance::widens`: a mono-to-stereo
+  reverb, an amp) it is activated so (`ActivateConfig::input_channels` is
+  1) and widens the signal itself. Otherwise the host copies the mono
+  signal to both sides first, and the plugin runs stereo.
+- Plugins after it run stereo. With the point at the output, every plugin
+  runs mono and the signal is copied to both sides after the last.
+
+`layout::plan` works out where each plugin runs, or why it cannot run
+there. `layout::check_insert` decides whether a plugin can go somewhere:
+the engine refuses an add, move or copy that would leave it, or another
+plugin whose width it changes, unable to run, and the interface asks the
+same question before offering one. The point follows simple rules: a plugin
+that cannot run mono put where the chain is still mono becomes the point;
+one that widens, put at the end of a chain mono all the way, becomes the
+point; removing the point passes it to the plugin after it. A plugin that
+changes place is restarted at its new one (`Engine::settle_chain`).
+
+In the graph a mono-in chain keeps a mono buffer beside its stereo one:
+its inputs are mixed into it, the plugins before the point run on it, and
+it is copied to both sides of the stereo buffer once, before the point.
+Its input is one channel everywhere: the hardware patch, the routing
+matrix, and feeds from other chains (a stereo chain feeding it is summed,
+each side 6 dB down). Sessions keep the input width and the point;
+whether a plugin widens is kept with its widths (`olh_plugins::widths`).
+
 A plugin says how wide its sidechain is (`sidechain_channels`, zero for
 none), is told at activation whether it will be fed
 (`ActivateConfig::sidechain_channels`), and finds the key beside its audio in

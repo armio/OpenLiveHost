@@ -1497,15 +1497,7 @@ impl Engine {
         let target = &self.chains[ci];
         let index = index.unwrap_or(target.slots.len()).min(target.slots.len());
         // A plugin only goes where it can run at the width of its place.
-        let point = Self::plan_insert(
-            target,
-            &target.caps(),
-            target.stereo_from(),
-            &slot.caps(),
-            index,
-            false,
-        )
-        .map_err(EngineError::Width)?;
+        let point = Self::plan_insert(target, &slot.caps(), index).map_err(EngineError::Width)?;
         let chain = &mut self.chains[ci];
         chain.slots.insert(index, slot);
         chain.stereo_from = point;
@@ -1518,47 +1510,13 @@ impl Engine {
         Ok(id)
     }
 
-    /// Whether a plugin with `caps` can go at `index` among `others` (the
-    /// plugins of `chain` without it) whose stereo point is `stereo_from`:
-    /// the chain's stereo point afterwards (on the plugin itself if
-    /// `keep_point_on_it`), or why not, in plain words. A plugin of the
-    /// chain that could run before and could not afterwards refuses it too.
-    fn plan_insert(
-        chain: &Chain,
-        others: &[SlotCaps],
-        stereo_from: Option<SlotId>,
-        caps: &SlotCaps,
-        index: usize,
-        keep_point_on_it: bool,
-    ) -> Result<Option<SlotId>, String> {
+    /// Where the stereo point of `chain` is once `caps` is put at `index`,
+    /// or why it can't go there (see [`layout::check_insert`]).
+    fn plan_insert(chain: &Chain, caps: &SlotCaps, index: usize) -> Result<Option<SlotId>, String> {
         let shape = chain.shape();
-        let index = index.min(others.len());
-        let point = if !shape.widens() {
-            None
-        } else if keep_point_on_it {
-            Some(caps.id)
-        } else {
-            layout::point_after_insert(others, shape, stereo_from, caps, index)
-        };
-        let failing_before: HashSet<SlotId> = chain
-            .caps()
-            .iter()
-            .zip(chain.plan())
-            .filter(|(_, place)| place.is_err())
-            .map(|(slot, _)| slot.id)
-            .collect();
-        let mut slots = others.to_vec();
-        slots.insert(index, caps.clone());
-        let after = layout::plan(&slots, shape, point);
-        for (slot, place) in slots.iter().zip(&after) {
-            let Err(problem) = place else {
-                continue;
-            };
-            if slot.id != caps.id && failing_before.contains(&slot.id) {
-                continue;
-            }
+        layout::check_insert(&chain.caps(), shape, chain.stereo_from(), caps, index).map_err(
             // The plain words of an even chain; a mono-in chain says where.
-            return Err(match (shape.widens(), slot.id == caps.id, caps.widths) {
+            |misfit| match (shape.widens(), misfit.id == caps.id, caps.widths) {
                 (false, true, Some(widths)) => format!(
                     "{} {}: it can't go on {}, which {}.",
                     caps.name,
@@ -1567,12 +1525,11 @@ impl Engine {
                     chain_width_words(shape.output)
                 ),
                 _ => format!(
-                    "{} can't go there on {}: {} {problem}.",
-                    caps.name, chain.name, slot.name
+                    "{} can't go there on {}: {} {}.",
+                    caps.name, chain.name, misfit.name, misfit.problem
                 ),
-            });
-        }
-        Ok(point)
+            },
+        )
     }
 
     /// Bring a chain's plugins in line with its plan: a plugin running at a
@@ -1662,18 +1619,8 @@ impl Engine {
         // It only goes where it can run at the width of its place. Within
         // its own chain, a plugin that is the stereo point stays it.
         let moving = self.chains[ci].slots[si].caps();
-        let target = &self.chains[to_ci];
-        let others: Vec<SlotCaps> = target.caps().into_iter().filter(|c| c.id != id).collect();
-        let is_point = ci == to_ci && target.stereo_from() == Some(id);
-        let point = Self::plan_insert(
-            target,
-            &others,
-            target.stereo_from(),
-            &moving,
-            to_index,
-            is_point,
-        )
-        .map_err(EngineError::Width)?;
+        let point = Self::plan_insert(&self.chains[to_ci], &moving, to_index)
+            .map_err(EngineError::Width)?;
 
         let source = &mut self.chains[ci];
         if ci != to_ci {
@@ -1719,15 +1666,7 @@ impl Engine {
         let target = &self.chains[to_ci];
         let mut caps = self.chains[ci].slots[si].caps();
         caps.id = SlotId(u64::MAX);
-        let point = Self::plan_insert(
-            target,
-            &target.caps(),
-            target.stereo_from(),
-            &caps,
-            to_index,
-            false,
-        )
-        .map_err(EngineError::Width)?;
+        let point = Self::plan_insert(target, &caps, to_index).map_err(EngineError::Width)?;
         let source = &mut self.chains[ci].slots[si];
         let Some(instance) = source.instance.as_mut() else {
             return Err(EngineError::PluginMissing);

@@ -20,7 +20,7 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **Chains** — a row of plugins with a gain before them and a gain after
   them, a level meter at each end, a mute, and a bypass that takes every
   plugin out at once (each keeps its own bypass for when the chain goes back
-  in). Mono, stereo or up to 64 channels wide.
+  in). Mono, stereo, mono in and stereo out, or up to 64 channels wide.
 - **Plugins only where they fit** — a plugin runs at the width of its chain
   or not at all: nothing is summed to mono, spread or passed around it. The
   *Add plugin* list greys out what a chain cannot take and says why
@@ -30,6 +30,14 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   the wrong width opens with that plugin not running, saying why. Widths are
   found by *Rescan* (each plugin is loaded once) or when a plugin is first
   loaded, and remembered.
+- **Mono in, stereo out** — a chain can take one channel (a vocal, a
+  guitar) and play in stereo. The plugins before its stereo point run
+  mono, those from it on stereo; a line in the plugin list shows where it
+  is, and any plugin's menu moves it (*Stereo from here*). A plugin that
+  takes mono in and gives stereo out, like a mono-to-stereo reverb or an amp
+  simulator, widens the signal itself; otherwise the signal is copied to
+  both sides there. A plugin that only runs in stereo, added where the chain
+  is still mono, becomes the stereo point by itself.
 - **Every plugin, at a glance** — a power button that bypasses it, meters
   for the level going in and the level coming out, and the latency it adds
   in milliseconds. Under the plugins, the chain's total plugin latency and

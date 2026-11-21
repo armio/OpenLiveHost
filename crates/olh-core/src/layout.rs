@@ -20,6 +20,8 @@
 //! engine refuses an edit that would leave a plugin unable to run, and the
 //! interface asks the same question before offering one.
 
+use std::collections::HashSet;
+
 use crate::plugin::{chain_width_words, Widths};
 use crate::session::SlotId;
 
@@ -191,6 +193,63 @@ pub fn point_after_insert(
     stereo_from
 }
 
+/// A plugin that could not run where it would be, and why: the rest of a
+/// sentence about it (*is stereo only, and the chain is mono*).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Misfit {
+    pub id: SlotId,
+    pub name: String,
+    pub problem: String,
+}
+
+/// Whether `added` can go at `index` of a chain whose plugins are `slots`.
+///
+/// `slots` are the chain's plugins as they are now, `added` among them if it
+/// is being moved within the chain (`index` is then counted once it has been
+/// taken out; a plugin that is the stereo point stays it). Returns where the
+/// stereo point is afterwards, or the first plugin that could not run then:
+/// `added`, or one whose width it would change. Plugins that cannot run now
+/// are not held against it.
+pub fn check_insert(
+    slots: &[SlotCaps],
+    shape: Shape,
+    stereo_from: Option<SlotId>,
+    added: &SlotCaps,
+    index: usize,
+) -> Result<Option<SlotId>, Misfit> {
+    let failing_before: HashSet<SlotId> = slots
+        .iter()
+        .zip(plan(slots, shape, stereo_from))
+        .filter(|(_, place)| place.is_err())
+        .map(|(slot, _)| slot.id)
+        .collect();
+    let moving = slots.iter().any(|s| s.id == added.id);
+    let mut after: Vec<SlotCaps> = slots.iter().filter(|s| s.id != added.id).cloned().collect();
+    let index = index.min(after.len());
+    let point = if !shape.widens() {
+        None
+    } else if moving && stereo_from == Some(added.id) {
+        Some(added.id)
+    } else {
+        point_after_insert(&after, shape, stereo_from, added, index)
+    };
+    after.insert(index, added.clone());
+    for (slot, place) in after.iter().zip(plan(&after, shape, point)) {
+        let Err(problem) = place else {
+            continue;
+        };
+        if slot.id != added.id && failing_before.contains(&slot.id) {
+            continue;
+        }
+        return Err(Misfit {
+            id: slot.id,
+            name: slot.name.clone(),
+            problem,
+        });
+    }
+    Ok(point)
+}
+
 /// Where the stereo point goes when the plugin `removed` leaves the chain:
 /// to the plugin after it if it was the point, or nowhere (the output) if
 /// it was the last.
@@ -311,6 +370,44 @@ mod tests {
             point_after_insert(&mono, Shape::even(2), None, &stereo, 0),
             None
         );
+    }
+
+    #[test]
+    fn an_insert_is_checked_against_every_plugin_it_moves() {
+        let shape = Shape::mono_in(2);
+        let slots = [caps(1, Some(&[1, 2]), None), caps(2, Some(&[2]), None)];
+        // P2 is the stereo point; a mono-only plugin can go before it...
+        let mono = caps(9, Some(&[1]), None);
+        assert_eq!(
+            check_insert(&slots, shape, Some(SlotId(2)), &mono, 0),
+            Ok(Some(SlotId(2)))
+        );
+        // ...but not after it, where the chain is stereo.
+        let misfit = check_insert(&slots, shape, Some(SlotId(2)), &mono, 2).unwrap_err();
+        assert_eq!(misfit.id, SlotId(9));
+        assert!(misfit.problem.contains("from the stereo point on"));
+        // A stereo-only plugin put first becomes the point, which makes P1
+        // stereo: fine, it runs either way.
+        let stereo = caps(8, Some(&[2]), None);
+        assert_eq!(
+            check_insert(&slots, shape, Some(SlotId(2)), &stereo, 0),
+            Ok(Some(SlotId(8)))
+        );
+        // A mono-only plugin first, then a stereo-only one put before it
+        // would push it past the point: refused, naming it.
+        let slots = [caps(1, Some(&[1]), None), caps(2, Some(&[2]), None)];
+        let misfit = check_insert(&slots, shape, Some(SlotId(2)), &stereo, 0).unwrap_err();
+        assert_eq!(misfit.id, SlotId(1));
+        // Moving the point within its chain keeps it the point.
+        let point = slots[1].clone();
+        assert_eq!(
+            check_insert(&slots, shape, Some(SlotId(2)), &point, 1),
+            Ok(Some(SlotId(2)))
+        );
+        // What could not run before is not held against an insert.
+        let even = [caps(1, Some(&[2]), None)];
+        let any = caps(9, None, None);
+        assert_eq!(check_insert(&even, Shape::even(1), None, &any, 1), Ok(None));
     }
 
     #[test]

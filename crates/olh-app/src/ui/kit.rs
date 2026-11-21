@@ -137,6 +137,29 @@ pub fn notice(ui: &mut Ui, tone: Tone, add: impl FnOnce(&mut Ui)) {
 
 /// What a list shows when it has nothing in it: what belongs here and how to
 /// put it there.
+/// A line across a list with a few words in its middle, marking where
+/// something changes in it.
+pub fn labeled_rule(ui: &mut Ui, text: &str) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(
+        text.to_uppercase(),
+        theme::semibold(theme::SIZE_CAPTION),
+        theme::INK_SOFT,
+    );
+    let size = galley.size();
+    let left = rect.center().x - size.x / 2.0;
+    let y = rect.center().y;
+    let gap = 6.0;
+    let stroke = Stroke::new(1.0, theme::RING);
+    painter.hline(rect.left()..=left - gap, y, stroke);
+    painter.hline(left + size.x + gap..=rect.right(), y, stroke);
+    painter.galley(egui::pos2(left, y - size.y / 2.0), galley, theme::INK_SOFT);
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    response
+}
+
 /// A thin bar for how far something that takes a while has got, from 0 to
 /// 1. `spoken` says the same in words.
 pub fn progress_bar(ui: &mut Ui, fraction: f32, spoken: &str) -> Response {

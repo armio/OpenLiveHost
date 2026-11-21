@@ -30,6 +30,8 @@ pub enum Carried {
         name: String,
         /// The chain widths it can run at, if known.
         widths: Option<Widths>,
+        /// Whether it takes one channel in and gives two out, if known.
+        widens: Option<bool>,
     },
 }
 

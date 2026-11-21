@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use olh_audio::StreamRequest;
+use olh_core::layout::{self, Shape, SlotCaps};
 use olh_core::session::{CueId, Dest, RecallMode, SnapshotId, Source};
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
@@ -55,13 +56,32 @@ pub struct SlotView {
     pub chain_bypass: bool,
     /// The chain widths it can run at, if known.
     pub widths: Option<Widths>,
+    /// Whether it takes one channel in and gives two out, if known.
+    pub widens: Option<bool>,
+}
+
+impl SlotView {
+    /// What the layout of a chain needs to know about it.
+    pub fn caps(&self) -> SlotCaps {
+        SlotCaps {
+            id: self.id,
+            name: self.name.clone(),
+            widths: self.widths,
+            widens: self.widens,
+        }
+    }
 }
 
 /// What a panel needs to know about a chain.
 pub struct ChainView {
     pub id: ChainId,
     pub name: String,
+    /// How wide it is: at its output, and from its stereo point on.
     pub channels: usize,
+    /// How wide its input is: `channels`, or one for a mono-in chain.
+    pub input_channels: usize,
+    /// The plugin a mono-in chain turns stereo at (`None`: its output).
+    pub stereo_from: Option<SlotId>,
     /// The gain before the plugins, and the one after them.
     pub input_gain_db: f32,
     pub output_gain_db: f32,
@@ -87,6 +107,29 @@ pub struct ChainView {
     /// much: a chain's name or an output's.
     pub delayed_into: Vec<(String, u32)>,
     pub slots: Vec<SlotView>,
+}
+
+impl ChainView {
+    pub fn shape(&self) -> Shape {
+        Shape {
+            input: self.input_channels,
+            output: self.channels,
+        }
+    }
+
+    pub fn caps(&self) -> Vec<SlotCaps> {
+        self.slots.iter().map(SlotView::caps).collect()
+    }
+
+    /// Where it turns stereo, as the index of the plugin (the number of
+    /// plugins if at its output); `None` for a chain as wide in as out.
+    pub fn stereo_index(&self) -> Option<usize> {
+        self.shape().widens().then(|| {
+            self.stereo_from
+                .and_then(|id| self.slots.iter().position(|s| s.id == id))
+                .unwrap_or(self.slots.len())
+        })
+    }
 }
 
 /// What feeds a plugin's sidechain, in words; `None` if nothing does.
@@ -255,14 +298,15 @@ pub enum Action {
     SaveSession,
     SaveSessionAs,
 
-    AddChain {
-        channels: usize,
-    },
+    AddChain(Shape),
     RemoveChain(ChainId),
     RenameChain(ChainId, String),
     /// Make a muted copy of a chain, right after it.
     DuplicateChain(ChainId),
-    SetChainChannels(ChainId, usize),
+    /// Make a chain this wide in and out (see [`Shape`]).
+    SetChainShape(ChainId, Shape),
+    /// Turn a mono-in chain stereo at this plugin (`None`: at its output).
+    SetStereoFrom(ChainId, Option<SlotId>),
     /// Move a chain one place left (-1) or right (+1).
     MoveChain(ChainId, isize),
     /// Move a chain to this index, counted once it has been taken out.
@@ -373,24 +417,82 @@ pub fn samples_text(samples: u32) -> String {
     }
 }
 
-/// Short label for a chain's width.
-/// Why a plugin cannot go on a chain `channels` wide, in a few words
-/// (*Stereo only*); `None` if it can, or if what it takes is not known.
-pub fn width_refusal(widths: Option<Widths>, channels: usize) -> Option<String> {
-    widths
-        .filter(|w| !w.contains(channels))
-        .map(Widths::describe)
+/// What a mono in, stereo out chain is, for the menus that offer one.
+pub const MONO_IN_HINT: &str =
+    "One channel in, stereo out. The plugins up to its stereo point run \
+     mono, those from it on stereo. A plugin that takes mono in and gives stereo out (a reverb, \
+     an amp) can be the stereo point and widen the signal itself; otherwise the signal is \
+     copied to both sides there.";
+
+/// Why a plugin can't go somewhere: a few words for a list (*Stereo only*)
+/// and the whole reason, for a tooltip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub label: String,
+    pub reason: String,
 }
 
-/// Why a chain cannot become `channels` wide: the plugins on it that cannot
-/// run at that width, by name.
-pub fn width_change_refusal(chain: &ChainView, channels: usize) -> Option<String> {
-    let misfits: Vec<String> = chain
-        .slots
+/// The id a plugin not on any chain yet is checked under.
+pub const NEW_PLUGIN: SlotId = SlotId(u64::MAX);
+
+/// What the layout of a chain needs to know about a plugin from the list.
+pub fn new_plugin_caps(plugin: &PluginDescriptor) -> SlotCaps {
+    SlotCaps {
+        id: NEW_PLUGIN,
+        name: plugin.name.clone(),
+        widths: plugin.widths,
+        widens: plugin.widens,
+    }
+}
+
+/// Why `plugin` can't go at `index` of `chain` (at the end if `None`):
+/// because it can't run there, or because another plugin of the chain could
+/// no longer run. `None` if it can, or if what it takes is not known. The
+/// same check as the engine's, which refuses what this refuses.
+pub fn insert_refusal(
+    chain: &ChainView,
+    plugin: &SlotCaps,
+    index: Option<usize>,
+) -> Option<Refusal> {
+    let slots = chain.caps();
+    let index = index.unwrap_or(slots.len());
+    let misfit =
+        layout::check_insert(&slots, chain.shape(), chain.stereo_from, plugin, index).err()?;
+    Some(if misfit.id == plugin.id {
+        Refusal {
+            label: plugin
+                .widths
+                .map_or_else(|| "Doesn't fit".to_string(), Widths::describe),
+            reason: format!("{} {}", plugin.name, misfit.problem),
+        }
+    } else {
+        Refusal {
+            label: "Doesn't fit here".to_string(),
+            reason: format!(
+                "{} can't go there: {} {}",
+                plugin.name, misfit.name, misfit.problem
+            ),
+        }
+    })
+}
+
+/// Why a chain can't take `shape`: the plugins on it that could not run, by
+/// name. A chain turned mono in, stereo out turns stereo at its first
+/// plugin, as the engine does.
+pub fn shape_refusal(chain: &ChainView, shape: Shape) -> Option<String> {
+    let point = match (shape.widens(), chain.shape().widens()) {
+        (false, _) => None,
+        (true, true) => chain.stereo_from,
+        (true, false) => chain.slots.first().map(|s| s.id),
+    };
+    let slots = chain.caps();
+    let misfits: Vec<String> = slots
         .iter()
-        .filter_map(|slot| {
-            let widths = slot.widths.filter(|w| !w.contains(channels))?;
-            Some(format!("{} {}", slot.name, widths.sentence()))
+        .zip(layout::plan(&slots, shape, point))
+        .filter_map(|(slot, place)| {
+            place
+                .err()
+                .map(|problem| format!("{} {problem}", slot.name))
         })
         .collect();
     match misfits.as_slice() {
@@ -398,6 +500,22 @@ pub fn width_change_refusal(chain: &ChainView, channels: usize) -> Option<String
         [one] => Some(capitalised(one)),
         [one, rest @ ..] => Some(format!("{} (and {} more)", capitalised(one), rest.len())),
     }
+}
+
+/// Why a mono-in chain can't turn stereo at `point` (`None`: its output):
+/// the first plugin that could not run then, and why. Plugins that cannot
+/// run now are not held against it.
+pub fn stereo_point_refusal(chain: &ChainView, point: Option<SlotId>) -> Option<String> {
+    let slots = chain.caps();
+    let now = layout::plan(&slots, chain.shape(), chain.stereo_from);
+    let then = layout::plan(&slots, chain.shape(), point);
+    slots
+        .iter()
+        .zip(now.iter().zip(then))
+        .find_map(|(slot, (now, then))| match (now, then) {
+            (Ok(_), Err(problem)) => Some(capitalised(&format!("{} {problem}", slot.name))),
+            _ => None,
+        })
 }
 
 fn capitalised(text: &str) -> String {
@@ -416,6 +534,15 @@ pub fn width_label(channels: usize) -> String {
     }
 }
 
+/// Short label for a chain's shape: its width, or `MONO → STEREO`.
+pub fn shape_label(shape: Shape) -> String {
+    if shape.widens() {
+        format!("MONO → {}", width_label(shape.output))
+    } else {
+        width_label(shape.output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,9 +558,9 @@ mod tests {
         assert!(!latency_is_high(100_000, 0.0));
     }
 
-    fn slot(name: &str, widths: Option<Widths>) -> SlotView {
+    fn slot(id: u64, name: &str, widths: Option<Widths>) -> SlotView {
         SlotView {
-            id: SlotId(1),
+            id: SlotId(id),
             name: name.into(),
             vendor: String::new(),
             format: PluginFormat::Vst3,
@@ -450,23 +577,17 @@ mod tests {
             channels: 2,
             chain_bypass: false,
             widths,
+            widens: None,
         }
     }
 
-    #[test]
-    fn a_width_that_does_not_fit_says_why() {
-        assert_eq!(
-            width_refusal(Some(Widths::of([2])), 8).as_deref(),
-            Some("Stereo only")
-        );
-        assert_eq!(width_refusal(Some(Widths::of([2])), 2), None);
-        // Not known: offered, and trying it decides.
-        assert_eq!(width_refusal(None, 8), None);
-
-        let chain = ChainView {
+    fn chain(input_channels: usize, channels: usize, slots: Vec<SlotView>) -> ChainView {
+        ChainView {
             id: ChainId(1),
             name: "Keys".into(),
-            channels: 2,
+            channels,
+            input_channels,
+            stereo_from: None,
             input_gain_db: 0.0,
             output_gain_db: 0.0,
             mute: false,
@@ -480,21 +601,98 @@ mod tests {
             timing: Default::default(),
             input_delay: 0,
             delayed_into: Vec::new(),
-            slots: vec![
-                slot("Pro-Q", Some(Widths::of([1, 2]))),
-                slot("Saturn", Some(Widths::of([2]))),
-                slot("Mystery", None),
+            slots,
+        }
+    }
+
+    fn plugin(name: &str, widths: Option<Widths>) -> SlotCaps {
+        SlotCaps {
+            id: NEW_PLUGIN,
+            name: name.into(),
+            widths,
+            widens: None,
+        }
+    }
+
+    #[test]
+    fn a_width_that_does_not_fit_says_why() {
+        let eight = chain(8, 8, Vec::new());
+        let refusal =
+            insert_refusal(&eight, &plugin("Saturn", Some(Widths::of([2]))), None).unwrap();
+        assert_eq!(refusal.label, "Stereo only");
+        assert_eq!(
+            refusal.reason,
+            "Saturn is stereo only, and the chain has 8 channels"
+        );
+        let stereo = chain(2, 2, Vec::new());
+        assert_eq!(
+            insert_refusal(&stereo, &plugin("Saturn", Some(Widths::of([2]))), None),
+            None
+        );
+        // Not known: offered, and trying it decides.
+        assert_eq!(insert_refusal(&eight, &plugin("Mystery", None), None), None);
+
+        let keys = chain(
+            2,
+            2,
+            vec![
+                slot(1, "Pro-Q", Some(Widths::of([1, 2]))),
+                slot(2, "Saturn", Some(Widths::of([2]))),
+                slot(3, "Mystery", None),
             ],
-        };
-        assert_eq!(width_change_refusal(&chain, 2), None);
+        );
+        assert_eq!(shape_refusal(&keys, Shape::even(2)), None);
         assert_eq!(
-            width_change_refusal(&chain, 1).as_deref(),
-            Some("Saturn is stereo only")
+            shape_refusal(&keys, Shape::even(1)).as_deref(),
+            Some("Saturn is stereo only, and the chain is mono")
         );
         assert_eq!(
-            width_change_refusal(&chain, 8).as_deref(),
-            Some("Pro-Q is mono or stereo (and 1 more)")
+            shape_refusal(&keys, Shape::even(8)).as_deref(),
+            Some("Pro-Q is mono or stereo, and the chain has 8 channels (and 1 more)")
         );
+        // Mono in, stereo out turns stereo at the first plugin: all fit.
+        assert_eq!(shape_refusal(&keys, Shape::mono_in(2)), None);
+    }
+
+    #[test]
+    fn a_mono_in_chain_checks_where_a_plugin_would_go() {
+        let mut vox = chain(
+            1,
+            2,
+            vec![
+                slot(1, "Gate", Some(Widths::of([1]))),
+                slot(2, "Reverb", Some(Widths::of([2]))),
+            ],
+        );
+        vox.stereo_from = Some(SlotId(2));
+        assert_eq!(vox.stereo_index(), Some(1));
+        let mono = plugin("De-esser", Some(Widths::of([1])));
+        // Before the stereo point a mono-only plugin fits; at the end it
+        // would be stereo.
+        assert_eq!(insert_refusal(&vox, &mono, Some(0)), None);
+        let refusal = insert_refusal(&vox, &mono, None).unwrap();
+        assert_eq!(refusal.label, "Mono only");
+        assert!(
+            refusal.reason.contains("from the stereo point on"),
+            "{}",
+            refusal.reason
+        );
+        // A stereo-only plugin put first would push the gate past the point.
+        let stereo = plugin("Doubler", Some(Widths::of([2])));
+        let refusal = insert_refusal(&vox, &stereo, Some(0)).unwrap();
+        assert_eq!(refusal.label, "Doesn't fit here");
+        assert!(refusal
+            .reason
+            .starts_with("Doubler can't go there: Gate is mono only"));
+        // Turning stereo at the gate would make it stereo: refused, by name.
+        assert_eq!(
+            stereo_point_refusal(&vox, Some(SlotId(1))).as_deref(),
+            Some("Gate is mono only, and from the stereo point on the chain is stereo")
+        );
+        // At the output the reverb would be mono.
+        assert!(stereo_point_refusal(&vox, None).is_some());
+        assert_eq!(shape_label(vox.shape()), "MONO → STEREO");
+        assert_eq!(shape_label(Shape::even(2)), "STEREO");
     }
 
     #[test]
