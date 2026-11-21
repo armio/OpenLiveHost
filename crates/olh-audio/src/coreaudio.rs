@@ -17,10 +17,11 @@ use objc2_core_audio::{
     kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyBufferFrameSizeRange,
     kAudioDevicePropertyDeviceIsAlive, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyLatency,
     kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertySafetyOffset,
-    kAudioDevicePropertyStreamConfiguration, kAudioHardwarePropertyDefaultInputDevice,
-    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
+    kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyStreams,
+    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice,
+    kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMain, kAudioObjectPropertyName,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioStreamPropertyLatency,
     AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProc, AudioDeviceIOProcID,
     AudioDeviceStart, AudioDeviceStop, AudioObjectAddPropertyListener, AudioObjectGetPropertyData,
     AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
@@ -31,7 +32,7 @@ use objc2_core_audio_types::{AudioBuffer, AudioBufferList, AudioTimeStamp, Audio
 use objc2_core_foundation::{CFRetained, CFString};
 use olh_core::RtProcessor;
 
-use crate::{AudioError, AudioStream, DeviceInfo, StreamInfo, StreamRequest};
+use crate::{AudioError, AudioStream, DeviceInfo, Latency, StreamInfo, StreamRequest};
 
 type OSStatus = i32;
 
@@ -277,6 +278,19 @@ unsafe fn describe(
         mMinimum: 16.0,
         mMaximum: 4096.0,
     });
+    let buffer_size: u32 = get(
+        device,
+        kAudioDevicePropertyBufferFrameSize,
+        kAudioObjectPropertyScopeGlobal,
+    )
+    .unwrap_or(0);
+    let direction = |channels: usize, scope| {
+        if channels > 0 {
+            latency(device, scope, buffer_size)
+        } else {
+            Latency::default()
+        }
+    };
     Some(DeviceInfo {
         id,
         name,
@@ -293,14 +307,11 @@ unsafe fn describe(
             kAudioObjectPropertyScopeGlobal,
         )
         .unwrap_or(0.0),
-        buffer_size: get(
-            device,
-            kAudioDevicePropertyBufferFrameSize,
-            kAudioObjectPropertyScopeGlobal,
-        )
-        .unwrap_or(0),
+        buffer_size,
         is_default_input: default_input == Some(device),
         is_default_output: default_output == Some(device),
+        input_latency: direction(inputs, kAudioObjectPropertyScopeInput),
+        output_latency: direction(outputs, kAudioObjectPropertyScopeOutput),
     })
 }
 
@@ -331,11 +342,31 @@ unsafe fn nominal_rate(device: AudioObjectID) -> Option<f64> {
     )
 }
 
-/// Device latency plus safety offset for one direction, in frames.
-unsafe fn latency(device: AudioObjectID, scope: AudioObjectPropertyScope) -> u32 {
-    let device_latency: u32 = get(device, kAudioDevicePropertyLatency, scope).unwrap_or(0);
-    let safety: u32 = get(device, kAudioDevicePropertySafetyOffset, scope).unwrap_or(0);
-    device_latency + safety
+/// What the driver reports for one direction at `buffer` frames: Apple's
+/// own sum for when a sample is heard, of the device's latency, its safety
+/// offset, the latency of its streams (where converters are reported), and
+/// the buffer.
+unsafe fn latency(device: AudioObjectID, scope: AudioObjectPropertyScope, buffer: u32) -> Latency {
+    // A device with several streams in one direction plays them together;
+    // the latest of them is the one that counts.
+    let streams: Vec<AudioObjectID> = get_vec(device, kAudioDevicePropertyStreams, scope);
+    let converter = streams
+        .iter()
+        .filter_map(|stream| {
+            get::<u32>(
+                *stream,
+                kAudioStreamPropertyLatency,
+                kAudioObjectPropertyScopeGlobal,
+            )
+        })
+        .max()
+        .unwrap_or(0);
+    Latency {
+        converter,
+        device: get(device, kAudioDevicePropertyLatency, scope).unwrap_or(0),
+        safety_offset: get(device, kAudioDevicePropertySafetyOffset, scope).unwrap_or(0),
+        buffer,
+    }
 }
 
 /// A configured, not yet running device.
@@ -438,14 +469,14 @@ pub fn prepare(request: &StreamRequest) -> Result<(StreamInfo, Prepared), AudioE
             inputs,
             outputs,
             input_latency: if inputs > 0 {
-                latency(device, kAudioObjectPropertyScopeInput) + buffer_size
+                latency(device, kAudioObjectPropertyScopeInput, buffer_size)
             } else {
-                0
+                Latency::default()
             },
             output_latency: if outputs > 0 {
-                latency(device, kAudioObjectPropertyScopeOutput) + buffer_size
+                latency(device, kAudioObjectPropertyScopeOutput, buffer_size)
             } else {
-                0
+                Latency::default()
             },
         };
         Ok((info, Prepared { device }))

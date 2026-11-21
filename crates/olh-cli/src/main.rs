@@ -183,6 +183,23 @@ fn devices() -> Result<()> {
             "    buffer sizes: {}..{} frames",
             d.buffer_size_range.0, d.buffer_size_range.1
         );
+        for (direction, latency, channels) in [
+            ("in ", d.input_latency, d.inputs),
+            ("out", d.output_latency, d.outputs),
+        ] {
+            if channels > 0 {
+                println!(
+                    "    latency {direction}:  {:.2} ms = {} frames (converters {}, device {}, \
+                     safety offset {}, buffer {})",
+                    latency.ms(d.sample_rate),
+                    latency.total(),
+                    latency.converter,
+                    latency.device,
+                    latency.safety_offset,
+                    latency.buffer
+                );
+            }
+        }
         if !flags.is_empty() {
             println!("    {}", flags.join(", "));
         }
@@ -303,13 +320,16 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
     let processor = engine.start(info.engine_config())?;
     let stream = prepared.start(processor)?;
     println!(
-        "Audio: {} · {:.0} Hz · {} frames · {} in / {} out · round trip {:.1} ms",
+        "Audio: {} · {:.0} Hz · {} frames · {} in / {} out · round trip {:.2} ms \
+         (in {:.2}, out {:.2})",
         info.device_name,
         info.sample_rate,
         info.buffer_size,
         info.inputs,
         info.outputs,
-        info.round_trip_ms()
+        info.round_trip_ms(),
+        info.input_latency.ms(info.sample_rate),
+        info.output_latency.ms(info.sample_rate)
     );
 
     for warning in load(path, &mut engine)? {

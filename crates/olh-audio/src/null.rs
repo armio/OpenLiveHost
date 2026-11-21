@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use olh_core::RtProcessor;
 
-use crate::{AudioStream, DeviceInfo, StreamInfo, StreamRequest, NULL_DEVICE_ID};
+use crate::{AudioStream, DeviceInfo, Latency, StreamInfo, StreamRequest, NULL_DEVICE_ID};
 
 const NAME: &str = "No audio device";
 const CHANNELS: usize = 2;
@@ -29,6 +29,16 @@ pub fn device_info() -> DeviceInfo {
         buffer_size: DEFAULT_BUFFER,
         is_default_input: false,
         is_default_output: false,
+        input_latency: buffer_only(DEFAULT_BUFFER),
+        output_latency: buffer_only(DEFAULT_BUFFER),
+    }
+}
+
+/// The null driver has no converters and no device: only its buffer.
+fn buffer_only(buffer: u32) -> Latency {
+    Latency {
+        buffer,
+        ..Latency::default()
     }
 }
 
@@ -50,8 +60,8 @@ pub fn prepare(request: &StreamRequest) -> (StreamInfo, Prepared) {
         buffer_size,
         inputs: CHANNELS,
         outputs: CHANNELS,
-        input_latency: buffer_size,
-        output_latency: buffer_size,
+        input_latency: buffer_only(buffer_size),
+        output_latency: buffer_only(buffer_size),
     };
     (info, Prepared)
 }

@@ -37,6 +37,22 @@ fn devices_are_listed_with_their_capabilities() {
         assert!(!d.id.is_empty());
         assert!(!d.name.is_empty());
         assert!(d.inputs + d.outputs > 0);
+        println!(
+            "      latency in {:?} = {:.2} ms, out {:?} = {:.2} ms",
+            d.input_latency,
+            d.input_latency.ms(d.sample_rate),
+            d.output_latency,
+            d.output_latency.ms(d.sample_rate)
+        );
+        // A direction the device has includes its buffer; one it lacks is
+        // nothing at all.
+        for (latency, channels) in [(d.input_latency, d.inputs), (d.output_latency, d.outputs)] {
+            if channels > 0 {
+                assert_eq!(latency.buffer, d.buffer_size, "{}", d.name);
+            } else {
+                assert_eq!(latency.total(), 0, "{}", d.name);
+            }
+        }
     }
     assert_eq!(list.last().unwrap().id, NULL_DEVICE_ID);
 }
@@ -47,7 +63,20 @@ fn the_default_device_runs_the_engine() {
     let prepared = prepare(&StreamRequest::default()).expect("prepare default device");
     let info = prepared.info().clone();
     println!("opened: {info:?}");
-    println!("round trip: {:.2} ms", info.round_trip_ms());
+    println!(
+        "round trip: {:.2} ms (in {:?}, out {:?})",
+        info.round_trip_ms(),
+        info.input_latency,
+        info.output_latency
+    );
+    // The buffer is part of each way it runs, and nothing more is assumed.
+    if info.inputs > 0 {
+        assert_eq!(info.input_latency.buffer, info.buffer_size);
+    }
+    if info.outputs > 0 {
+        assert_eq!(info.output_latency.buffer, info.buffer_size);
+    }
+    assert!(info.round_trip() >= info.buffer_size);
     if !has_hardware {
         println!("no audio hardware on this machine; the null driver was used");
         assert_eq!(info.device_id, NULL_DEVICE_ID);

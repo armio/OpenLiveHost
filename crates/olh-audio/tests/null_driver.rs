@@ -35,6 +35,13 @@ fn engine_runs_on_the_null_driver() {
     assert_eq!(info.sample_rate, 44_100.0);
     assert_eq!(info.buffer_size, 64);
     assert!(info.round_trip_ms() > 0.0);
+    // No converters and no device: only its buffer, each way.
+    assert_eq!(info.input_latency.total(), 64);
+    assert_eq!(info.output_latency.buffer, 64);
+    assert_eq!(info.round_trip(), 128);
+    let listed = olh_audio::devices();
+    let null = listed.iter().find(|d| d.id == NULL_DEVICE_ID).unwrap();
+    assert_eq!(null.input_latency.buffer, null.buffer_size);
     let config = info.engine_config();
     assert!(config.max_block >= 64);
 
