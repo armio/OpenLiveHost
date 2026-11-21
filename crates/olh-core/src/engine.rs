@@ -20,8 +20,8 @@ use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
 use crate::parallel::Schedule;
 use crate::plugin::{
-    ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent,
-    PluginInstance, PluginLoader,
+    chain_width_words, ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError,
+    PluginEvent, PluginInstance, PluginLoader, Widths,
 };
 use crate::session::{
     Blob, ChainId, ChainSnapshot, ChainState, Cue, CueId, Dest, ParamValue, RecallMode, Route,
@@ -50,6 +50,10 @@ pub enum EngineError {
     InvalidRoute(String),
     #[error("the plugin in this slot is not loaded")]
     PluginMissing,
+    /// A plugin and a chain whose widths do not match: the message says
+    /// which, in plain words.
+    #[error("{0}")]
+    Width(String),
     #[error(transparent)]
     Plugin(#[from] PluginError),
 }
@@ -112,6 +116,9 @@ pub struct Slot {
     latency: u32,
     /// Sidechain channels the plugin offers on a chain of this width.
     sidechain_inputs: usize,
+    /// The chain widths the plugin can run at, as it said when it was
+    /// loaded; `None` if it could not say.
+    widths: Option<Widths>,
 }
 
 impl Slot {
@@ -130,7 +137,39 @@ impl Slot {
             error: None,
             latency: 0,
             sidechain_inputs: 0,
+            widths: None,
         }
+    }
+
+    /// Give the slot its plugin, and ask which widths it can run at.
+    fn set_instance(&mut self, mut instance: Box<dyn PluginInstance>) {
+        self.widths = instance.channel_widths();
+        if self.widths.is_some() {
+            self.descriptor.widths = self.widths;
+        }
+        self.instance = Some(instance);
+    }
+
+    /// The chain widths the plugin can run at, if it said.
+    pub fn widths(&self) -> Option<Widths> {
+        self.widths
+    }
+
+    /// Whether the plugin can run on a chain `channels` wide; `true` when it
+    /// did not say (trying is then the only way to find out).
+    pub fn fits(&self, channels: usize) -> bool {
+        self.widths.is_none_or(|w| w.contains(channels))
+    }
+
+    /// Why the plugin is not running on a chain `channels` wide, if that is
+    /// the reason.
+    fn width_problem(&self, channels: usize) -> Option<String> {
+        let widths = self.widths.filter(|w| !w.contains(channels))?;
+        Some(format!(
+            "Not running: it {}, and this chain {}",
+            widths.sentence(),
+            chain_width_words(channels)
+        ))
     }
 
     pub fn id(&self) -> SlotId {
@@ -242,6 +281,11 @@ impl Slot {
     /// its sidechain: only then is it activated with one.
     fn activate(&mut self, channels: usize, config: &AudioConfig, keyed: bool) {
         self.probe_sidechain(channels);
+        // A plugin only runs at the width of its chain.
+        if let Some(problem) = self.width_problem(channels) {
+            self.error = Some(problem);
+            return;
+        }
         let sidechain = if keyed { self.sidechain_inputs } else { 0 };
         let Some(instance) = self.instance.as_mut() else {
             return;
@@ -1143,6 +1187,10 @@ impl Engine {
         if self.chains[index].channels == channels {
             return Ok(());
         }
+        // Every plugin on it has to be able to run at the new width.
+        if let Some(problem) = Self::width_change_problem(&self.chains[index], channels) {
+            return Err(EngineError::Width(problem));
+        }
         let config = self.config;
         let chain = &mut self.chains[index];
         for slot in &mut chain.slots {
@@ -1179,6 +1227,31 @@ impl Engine {
         self.modified = true;
         self.commit();
         Ok(())
+    }
+
+    /// Why `chain` cannot become `channels` wide, if a plugin on it cannot
+    /// run at that width: the plugins, by name, and what they take.
+    pub fn width_change_problem(chain: &Chain, channels: usize) -> Option<String> {
+        let misfits: Vec<String> = chain
+            .slots
+            .iter()
+            .filter_map(|slot| {
+                let widths = slot.widths.filter(|w| !w.contains(channels))?;
+                Some(format!("{} {}", slot.descriptor.name, widths.sentence()))
+            })
+            .collect();
+        let width = match channels {
+            1 => "mono".to_string(),
+            2 => "stereo".to_string(),
+            n => format!("{n} channels"),
+        };
+        let reasons = match misfits.as_slice() {
+            [] => return None,
+            [one] => one.clone(),
+            [one, two] => format!("{one}, and {two}"),
+            [one, two, rest @ ..] => format!("{one}, {two}, and {} more cannot", rest.len()),
+        };
+        Some(format!("{} can't be {width}: {reasons}.", chain.name))
     }
 
     /// Read and reset the peak meters of a chain and of its plugins.
@@ -1244,8 +1317,18 @@ impl Engine {
         let instance = self.loader.instantiate(descriptor)?;
         let id = SlotId(self.alloc_id());
         let mut slot = Slot::new(id, instance.descriptor().clone());
-        slot.instance = Some(instance);
+        slot.set_instance(instance);
         let channels = self.chains[ci].channels;
+        // A plugin only goes on a chain it can run at the width of.
+        if let Some(widths) = slot.widths.filter(|w| !w.contains(channels)) {
+            return Err(EngineError::Width(format!(
+                "{} {}: it can't go on {}, which {}.",
+                slot.descriptor.name,
+                widths.sentence(),
+                self.chains[ci].name,
+                chain_width_words(channels)
+            )));
+        }
         slot.probe_sidechain(channels);
         if let Some(config) = self.config {
             // Nothing can be connected to a new plugin's sidechain yet.
@@ -1285,6 +1368,18 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let (ci, si) = self.slot_pos(id)?;
         let to_ci = self.chain_index(to_chain)?;
+        // It only goes on a chain it can run at the width of.
+        let channels = self.chains[to_ci].channels;
+        let slot = &self.chains[ci].slots[si];
+        if let Some(widths) = slot.widths.filter(|w| !w.contains(channels)) {
+            return Err(EngineError::Width(format!(
+                "{} {}: it can't go on {}, which {}.",
+                slot.descriptor.name,
+                widths.sentence(),
+                self.chains[to_ci].name,
+                chain_width_words(channels)
+            )));
+        }
         if ci != to_ci {
             // Its sidechain must not end up fed, directly or through other
             // chains, by the chain it is moving into.
@@ -1327,6 +1422,79 @@ impl Engine {
         self.modified = true;
         self.commit();
         Ok(())
+    }
+
+    /// Put a copy of a plugin at a position, in its own chain or another:
+    /// the same plugin with its complete state, bypass and snapshot safety,
+    /// keyed from the same source where that is still allowed. Like a
+    /// move, only onto a chain whose width it can run at. Returns the copy.
+    pub fn copy_plugin(
+        &mut self,
+        id: SlotId,
+        to_chain: ChainId,
+        to_index: usize,
+    ) -> Result<SlotId, EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let to_ci = self.chain_index(to_chain)?;
+        let channels = self.chains[to_ci].channels;
+        let to_name = self.chains[to_ci].name.clone();
+        let source = &mut self.chains[ci].slots[si];
+        if let Some(widths) = source.widths.filter(|w| !w.contains(channels)) {
+            return Err(EngineError::Width(format!(
+                "{} {}: it can't go on {to_name}, which {}.",
+                source.descriptor.name,
+                widths.sentence(),
+                chain_width_words(channels)
+            )));
+        }
+        let Some(instance) = source.instance.as_mut() else {
+            return Err(EngineError::PluginMissing);
+        };
+        let state = instance.save_state()?;
+        let descriptor = source.descriptor.clone();
+        let (bypass, snapshot_safe) = (source.bypass, source.snapshot_safe);
+
+        let mut instance = self.loader.instantiate(&descriptor)?;
+        instance.load_state(&state)?;
+        let copy = SlotId(self.alloc_id());
+        let mut slot = Slot::new(copy, instance.descriptor().clone());
+        slot.set_instance(instance);
+        slot.bypass = bypass;
+        slot.snapshot_safe = snapshot_safe;
+        slot.probe_sidechain(channels);
+        let keys: Vec<Route> = self
+            .routes
+            .iter()
+            .filter_map(|r| match r.to {
+                Dest::Sidechain { slot, channel } if slot == id => Some(Route {
+                    to: Dest::Sidechain {
+                        slot: copy,
+                        channel,
+                    },
+                    ..*r
+                }),
+                _ => None,
+            })
+            .collect();
+
+        self.begin_batch();
+        let slots = &mut self.chains[to_ci].slots;
+        let index = to_index.min(slots.len());
+        slots.insert(index, slot);
+        // Its key comes along unless it would now feed back on itself.
+        for route in keys {
+            if self.validate_route(&route).is_ok() {
+                self.routes.push(route);
+            }
+        }
+        let keyed = self.is_keyed(copy);
+        if let Some(config) = self.config {
+            self.chains[to_ci].slots[index].activate(channels, &config, keyed);
+        }
+        self.modified = true;
+        self.commit_needed = true;
+        self.end_batch();
+        Ok(copy)
     }
 
     pub fn set_bypass(&mut self, id: SlotId, bypass: bool) -> Result<(), EngineError> {
@@ -2684,9 +2852,21 @@ impl Engine {
                             ));
                         }
                     }
-                    slot.instance = Some(instance);
+                    slot.set_instance(instance);
                     slot.probe_sidechain(chain.channels);
-                    if let Some(config) = self.config {
+                    // On a chain it cannot run at the width of, it stays in
+                    // the session, not running, and says why.
+                    if let Some(widths) = slot.widths.filter(|w| !w.contains(chain.channels)) {
+                        warnings.push(format!(
+                            "{} on {} is not running: it {}, and {} {}",
+                            ss.plugin.name,
+                            chain.name,
+                            widths.sentence(),
+                            chain.name,
+                            chain_width_words(chain.channels)
+                        ));
+                        slot.error = slot.width_problem(chain.channels);
+                    } else if let Some(config) = self.config {
                         slot.activate(chain.channels, &config, keyed.contains(&slot.id));
                         if let Some(err) = &slot.error {
                             warnings.push(format!("{}: {err}", ss.plugin.name));

@@ -66,10 +66,189 @@ pub struct PluginDescriptor {
     pub path: PathBuf,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_instrument: bool,
+    /// The chain widths it can run at, if they are known: found by a scan,
+    /// or when the plugin was last loaded. `None` until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widths: Option<Widths>,
 }
 
 fn path_is_empty(path: &Path) -> bool {
     path.as_os_str().is_empty()
+}
+
+/// The widest chain there is, and so the widest a plugin is asked to be.
+pub const MAX_WIDTH: usize = 64;
+
+/// The chain widths a plugin can run at: the channel counts its main input
+/// and its main output can both have (only its output, for a plugin with no
+/// input), from 1 to [`MAX_WIDTH`].
+///
+/// A plugin only ever runs at the width of its chain. Nothing is summed,
+/// spread or passed around it: a stereo plugin does not go on an 8-channel
+/// chain, and a mono one does not go on a stereo chain.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Widths(u64);
+
+impl Widths {
+    pub const NONE: Self = Self(0);
+    /// Every width from 1 to [`MAX_WIDTH`].
+    pub const ANY: Self = Self(u64::MAX);
+
+    /// Exactly these widths; anything outside 1..=[`MAX_WIDTH`] is ignored.
+    pub fn of(widths: impl IntoIterator<Item = usize>) -> Self {
+        widths
+            .into_iter()
+            .filter(|n| (1..=MAX_WIDTH).contains(n))
+            .fold(Self::NONE, |set, n| Self(set.0 | 1 << (n - 1)))
+    }
+
+    /// The widths for which `fits` says yes, asked for each in turn.
+    pub fn probe(mut fits: impl FnMut(usize) -> bool) -> Self {
+        Self::of((1..=MAX_WIDTH).filter(|n| fits(*n)))
+    }
+
+    pub fn contains(self, channels: usize) -> bool {
+        (1..=MAX_WIDTH).contains(&channels) && self.0 & (1 << (channels - 1)) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = usize> {
+        (1..=MAX_WIDTH).filter(move |n| self.contains(*n))
+    }
+
+    /// Runs of consecutive widths, as (first, last).
+    fn runs(self) -> Vec<(usize, usize)> {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for n in self.iter() {
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == n => *last = n,
+                _ => runs.push((n, n)),
+            }
+        }
+        runs
+    }
+
+    /// What it takes, in a few words for a list: *Stereo only*, *Mono or
+    /// stereo*, *Up to 8 channels*, *2 or 6 channels*, *Any width*.
+    pub fn describe(self) -> String {
+        if self == Self::ANY {
+            return "Any width".into();
+        }
+        match self.runs().as_slice() {
+            [] => "No usable width".into(),
+            [(1, 1)] => "Mono only".into(),
+            [(2, 2)] => "Stereo only".into(),
+            [(1, 2)] => "Mono or stereo".into(),
+            [(1, last)] => format!("Up to {last} channels"),
+            runs => {
+                let parts: Vec<String> = runs
+                    .iter()
+                    .map(|(first, last)| match last - first {
+                        0 => first.to_string(),
+                        1 => format!("{first}, {last}"),
+                        _ => format!("{first}–{last}"),
+                    })
+                    .collect();
+                let (last, rest) = parts.split_last().expect("not empty");
+                if rest.is_empty() {
+                    format!("{last} channels")
+                } else {
+                    format!("{} or {last} channels", rest.join(", "))
+                }
+            }
+        }
+    }
+
+    /// The same as a statement about the plugin: *is stereo only*, *is mono
+    /// or stereo*, *takes up to 8 channels*, *takes 2 or 6 channels*.
+    pub fn sentence(self) -> String {
+        let description = self.describe();
+        let lower = description[..1].to_lowercase() + &description[1..];
+        if self == Self::ANY {
+            "runs at any width".into()
+        } else if self.is_empty() {
+            "has no width it can run at".into()
+        } else if lower.starts_with("mono") || lower.starts_with("stereo") {
+            format!("is {lower}")
+        } else {
+            format!("takes {lower}")
+        }
+    }
+}
+
+impl std::fmt::Debug for Widths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Widths({})", self.to_text())
+    }
+}
+
+impl Widths {
+    /// `any`, or the widths as runs: `1-2`, `2,6-8`; empty for none.
+    fn to_text(self) -> String {
+        if self == Self::ANY {
+            return "any".into();
+        }
+        self.runs()
+            .iter()
+            .map(|(first, last)| {
+                if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}-{last}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text == "any" {
+            return Some(Self::ANY);
+        }
+        let mut widths = Self::NONE;
+        for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (first, last) = match part.split_once('-') {
+                Some((a, b)) => (a.trim().parse().ok()?, b.trim().parse().ok()?),
+                None => {
+                    let n: usize = part.parse().ok()?;
+                    (n, n)
+                }
+            };
+            if first == 0 || first > last || last > MAX_WIDTH {
+                return None;
+            }
+            widths = Self(widths.0 | Self::of(first..=last).0);
+        }
+        Some(widths)
+    }
+}
+
+impl Serialize for Widths {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_text())
+    }
+}
+
+impl<'de> Deserialize<'de> for Widths {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::from_text(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("not a list of widths: {text}")))
+    }
+}
+
+/// How wide a chain is, as the end of a sentence: *is mono*, *is stereo*,
+/// *has 8 channels*.
+pub fn chain_width_words(channels: usize) -> String {
+    match channels {
+        1 => "is mono".into(),
+        2 => "is stereo".into(),
+        n => format!("has {n} channels"),
+    }
 }
 
 impl PluginDescriptor {
@@ -128,8 +307,9 @@ pub struct ActivateConfig {
     pub sample_rate: f64,
     /// Largest block `process` will ever be called with.
     pub max_block: usize,
-    /// Channel count of the chain the plugin sits in. Adapters try to
-    /// configure the plugin's main buses to match and convert if they cannot.
+    /// Channel count of the chain the plugin sits in. The plugin's main
+    /// input and output must both be this wide (its output, if it has no
+    /// input); an adapter that cannot set that up refuses to activate.
     pub channels: usize,
     /// Channels of sidechain (key) signal the host will supply with every
     /// block, or 0 if nothing is connected to the plugin's sidechain. Never
@@ -357,6 +537,13 @@ pub trait PluginInstance {
         0
     }
 
+    /// The chain widths it can run at, worked out without activating it;
+    /// `None` if that cannot be known before trying. [`activate`]
+    /// (Self::activate) must refuse any other width.
+    fn channel_widths(&mut self) -> Option<Widths> {
+        None
+    }
+
     fn params(&mut self) -> Vec<ParamInfo>;
 
     /// Current normalized value of a parameter.
@@ -414,10 +601,13 @@ pub trait PluginLoader {
     ) -> Result<Box<dyn PluginInstance>, PluginError>;
 }
 
-/// Scratch buffers that adapt a chain's channel count to a plugin's main
-/// input and output buses.
+/// The plugin's own input and output buffers, filled from the chain's and
+/// copied back.
 ///
-/// Format adapters own one of these, point the plugin at
+/// A plugin runs at the width of its chain (see [`Widths`]), so channels
+/// map one to one: nothing is summed, spread or left to pass around the
+/// plugin. A plugin with no input (an instrument, a generator) has only
+/// outputs. Format adapters own one of these, point the plugin at
 /// [`inputs`](Self::inputs) / [`outputs`](Self::outputs), and call
 /// [`load`](Self::load) before and [`store`](Self::store) after processing.
 #[derive(Debug)]
@@ -427,71 +617,37 @@ pub struct PortBuffers {
 }
 
 impl PortBuffers {
+    /// Buffers for a plugin with `plugin_inputs` and `plugin_outputs` on its
+    /// main buses: each the chain's width, or no inputs at all. (A sidechain
+    /// key has inputs only.)
     pub fn new(plugin_inputs: usize, plugin_outputs: usize, max_block: usize) -> Self {
+        debug_assert!(plugin_inputs == 0 || plugin_outputs == 0 || plugin_inputs == plugin_outputs);
         Self {
             inputs: AudioBuffer::new(plugin_inputs, max_block),
             outputs: AudioBuffer::new(plugin_outputs, max_block),
         }
     }
 
-    /// Fill the plugin's input channels from the chain buffer.
-    ///
-    /// * Matching channels are copied 1:1.
-    /// * A mono chain feeds every plugin input.
-    /// * A mono plugin on a wider chain receives the average of the first two
-    ///   chain channels.
-    /// * Extra plugin inputs are silent.
+    /// Copy the chain's channels to the plugin's inputs.
     pub fn load(&mut self, chain: &AudioBuffer) {
         let frames = chain.frames();
-        let chain_ch = chain.channels();
-        let plug_ch = self.inputs.channels();
         self.inputs.set_frames(frames);
         self.outputs.set_frames(frames);
-
-        if plug_ch == 1 && chain_ch >= 2 {
-            let (a, b) = (chain.channel(0), chain.channel(1));
-            for ((dst, a), b) in self.inputs.channel_mut(0).iter_mut().zip(a).zip(b) {
-                *dst = 0.5 * (*a + *b);
-            }
-            return;
-        }
-
-        for ch in 0..plug_ch {
-            if ch < chain_ch {
-                self.inputs
-                    .channel_mut(ch)
-                    .copy_from_slice(chain.channel(ch));
-            } else if chain_ch == 1 {
-                self.inputs
-                    .channel_mut(ch)
-                    .copy_from_slice(chain.channel(0));
-            } else {
-                self.inputs.clear_channel(ch);
-            }
+        debug_assert!(self.inputs.channels() == 0 || self.inputs.channels() == chain.channels());
+        for ch in 0..self.inputs.channels().min(chain.channels()) {
+            self.inputs
+                .channel_mut(ch)
+                .copy_from_slice(chain.channel(ch));
         }
     }
 
-    /// Write the plugin's output channels back to the chain buffer.
-    ///
-    /// * Matching channels are copied 1:1.
-    /// * A mono plugin output feeds every chain channel.
-    /// * Chain channels the plugin has no output for pass through untouched.
+    /// Copy the plugin's outputs back over the chain's channels.
     pub fn store(&self, chain: &mut AudioBuffer) {
-        let chain_ch = chain.channels();
-        let plug_ch = self.outputs.channels();
-        if plug_ch == 0 {
-            return;
-        }
-        for ch in 0..chain_ch {
-            if ch < plug_ch {
-                chain
-                    .channel_mut(ch)
-                    .copy_from_slice(self.outputs.channel(ch));
-            } else if plug_ch == 1 {
-                chain
-                    .channel_mut(ch)
-                    .copy_from_slice(self.outputs.channel(0));
-            }
+        debug_assert_eq!(self.outputs.channels(), chain.channels());
+        for ch in 0..self.outputs.channels().min(chain.channels()) {
+            chain
+                .channel_mut(ch)
+                .copy_from_slice(self.outputs.channel(ch));
         }
     }
 }
@@ -509,41 +665,83 @@ mod tests {
     }
 
     #[test]
-    fn stereo_chain_into_mono_plugin_and_back() {
-        let mut c = chain(2, &[1.0, 0.0]);
-        let mut ports = PortBuffers::new(1, 1, 4);
+    fn channels_go_through_one_to_one() {
+        let mut c = chain(2, &[1.0, 0.25]);
+        let mut ports = PortBuffers::new(2, 2, 4);
         ports.load(&c);
-        assert_eq!(ports.inputs.channel(0), &[0.5; 4]);
-        ports.outputs.channel_mut(0).fill(0.25);
+        assert_eq!(ports.inputs.channel(0), &[1.0; 4]);
+        assert_eq!(ports.inputs.channel(1), &[0.25; 4]);
+        ports.outputs.channel_mut(0).fill(0.5);
+        ports.outputs.channel_mut(1).fill(0.75);
         ports.store(&mut c);
-        assert_eq!(c.channel(0), &[0.25; 4]);
-        assert_eq!(c.channel(1), &[0.25; 4]);
+        assert_eq!(c.channel(0), &[0.5; 4]);
+        assert_eq!(c.channel(1), &[0.75; 4]);
     }
 
     #[test]
-    fn mono_chain_into_stereo_plugin() {
-        let mut c = chain(1, &[0.5]);
-        let mut ports = PortBuffers::new(2, 2, 4);
+    fn an_instrument_has_outputs_only() {
+        let mut c = chain(2, &[0.3, 0.3]);
+        let mut ports = PortBuffers::new(0, 2, 4);
         ports.load(&c);
-        assert_eq!(ports.inputs.channel(0), &[0.5; 4]);
-        assert_eq!(ports.inputs.channel(1), &[0.5; 4]);
         ports.outputs.channel_mut(0).fill(0.1);
-        ports.outputs.channel_mut(1).fill(0.9);
+        ports.outputs.channel_mut(1).fill(0.2);
         ports.store(&mut c);
         assert_eq!(c.channel(0), &[0.1; 4]);
+        assert_eq!(c.channel(1), &[0.2; 4]);
     }
 
     #[test]
-    fn extra_chain_channels_pass_through() {
-        let mut c = chain(4, &[1.0, 2.0, 3.0, 4.0]);
-        let mut ports = PortBuffers::new(2, 2, 4);
-        ports.load(&c);
-        ports.outputs.clear();
-        ports.store(&mut c);
-        assert_eq!(c.channel(0), &[0.0; 4]);
-        assert_eq!(c.channel(1), &[0.0; 4]);
-        assert_eq!(c.channel(2), &[3.0; 4]);
-        assert_eq!(c.channel(3), &[4.0; 4]);
+    fn widths_read_naturally() {
+        assert_eq!(Widths::of([1]).describe(), "Mono only");
+        assert_eq!(Widths::of([2]).describe(), "Stereo only");
+        assert_eq!(Widths::of([1, 2]).describe(), "Mono or stereo");
+        assert_eq!(Widths::of(1..=8).describe(), "Up to 8 channels");
+        assert_eq!(Widths::of([2, 6]).describe(), "2 or 6 channels");
+        assert_eq!(Widths::of([2, 6, 7, 8]).describe(), "2 or 6–8 channels");
+        assert_eq!(Widths::of([4]).describe(), "4 channels");
+        assert_eq!(Widths::ANY.describe(), "Any width");
+        assert_eq!(Widths::NONE.describe(), "No usable width");
+        assert_eq!(Widths::of([2]).sentence(), "is stereo only");
+        assert_eq!(Widths::of([1, 2]).sentence(), "is mono or stereo");
+        assert_eq!(Widths::of(1..=8).sentence(), "takes up to 8 channels");
+        assert_eq!(Widths::ANY.sentence(), "runs at any width");
+        assert_eq!(chain_width_words(1), "is mono");
+        assert_eq!(chain_width_words(8), "has 8 channels");
+    }
+
+    #[test]
+    fn widths_hold_one_to_sixty_four_and_round_trip_as_text() {
+        let set = Widths::of([0, 1, 2, 64, 65]);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![1, 2, 64]);
+        assert!(set.contains(64) && !set.contains(0) && !set.contains(65));
+        assert_eq!(Widths::probe(|n| n % 2 == 0).iter().count(), 32);
+        for widths in [
+            Widths::ANY,
+            Widths::of([2]),
+            Widths::of([1, 2, 6, 7, 8]),
+            Widths::NONE,
+        ] {
+            let json = serde_json::to_string(&widths).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Widths>(&json).unwrap(),
+                widths,
+                "{json}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&Widths::of([1, 2, 6, 7, 8])).unwrap(),
+            "\"1-2,6-8\""
+        );
+        assert!(serde_json::from_str::<Widths>("\"0-2\"").is_err());
+        assert!(serde_json::from_str::<Widths>("\"stereo\"").is_err());
+        // A descriptor saved before widths were known reads as not known.
+        let old = r#"{"format":"vst3","id":"X","name":"Y"}"#;
+        assert_eq!(
+            serde_json::from_str::<PluginDescriptor>(old)
+                .unwrap()
+                .widths,
+            None
+        );
     }
 
     #[test]

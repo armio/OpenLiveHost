@@ -17,7 +17,7 @@ use olh_core::plugin::{
 };
 use olh_core::session::{Dest, RecallMode, Route, Session, Source};
 use olh_core::util::db_to_gain;
-use olh_core::{AudioConfig, ChainId, RtProcessor};
+use olh_core::{AudioConfig, ChainId, RtProcessor, Widths};
 
 const BLOCK: usize = 64;
 
@@ -58,6 +58,8 @@ struct Probe {
     /// when until when.
     trace: AtomicBool,
     traces: Mutex<Vec<(std::thread::ThreadId, Instant, Instant)>>,
+    /// The widths the next probe says it can run at; `None`: it does not say.
+    widths: Mutex<Option<Widths>>,
 }
 
 struct ProbeInstance {
@@ -82,6 +84,14 @@ impl PluginInstance for ProbeInstance {
         if self.probe.fail_activation.load(Ordering::SeqCst) {
             return Err(PluginError::failed("probe refuses to activate"));
         }
+        // Like every adapter, it refuses a width it said it cannot run at.
+        if let Some(widths) = *self.probe.widths.lock().unwrap() {
+            assert!(
+                widths.contains(config.channels),
+                "activated at {} channels, which it said it cannot take",
+                config.channels
+            );
+        }
         self.probe.activations.fetch_add(1, Ordering::SeqCst);
         self.probe
             .last_channels
@@ -92,6 +102,10 @@ impl PluginInstance for ProbeInstance {
         Ok(Box::new(ProbeProcessor {
             probe: self.probe.clone(),
         }))
+    }
+
+    fn channel_widths(&mut self) -> Option<Widths> {
+        *self.probe.widths.lock().unwrap()
     }
 
     fn deactivate(&mut self, processor: Box<dyn PluginProcessor>) {
@@ -214,6 +228,7 @@ fn probe_descriptor() -> PluginDescriptor {
         category: String::new(),
         path: Default::default(),
         is_instrument: false,
+        widths: None,
     }
 }
 
@@ -2814,4 +2829,243 @@ fn a_single_chain_or_a_line_of_chains_never_wakes_a_helper() {
     let threads: std::collections::HashSet<_> =
         probe.traces.lock().unwrap().iter().map(|t| t.0).collect();
     assert_eq!(threads.len(), 1, "a helper was woken for nothing");
+}
+
+// --- plugins and chain widths -------------------------------------------------
+
+/// A probe that says it is stereo only, an engine running, and a stereo
+/// chain and an 8-channel one.
+fn stereo_only_probe() -> (Engine, Arc<Probe>, RtProcessor, ChainId, ChainId) {
+    let (mut engine, probe) = engine_with_probe();
+    *probe.widths.lock().unwrap() = Some(Widths::of([2]));
+    let vox = stereo_chain(&mut engine, "Vox");
+    let surround = engine.add_chain("Surround", 8);
+    let rt = engine.start(config(2, 2)).unwrap();
+    (engine, probe, rt, vox, surround)
+}
+
+#[test]
+fn a_plugin_is_only_added_to_a_chain_of_a_width_it_takes() {
+    let (mut engine, probe, _rt, vox, surround) = stereo_only_probe();
+    let err = engine
+        .add_plugin(surround, None, &probe_descriptor())
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Width(_)));
+    assert_eq!(
+        err.to_string(),
+        "Probe is stereo only: it can't go on Surround, which has 8 channels."
+    );
+    assert!(engine.chain(surround).unwrap().slots().is_empty());
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 0);
+
+    // On a stereo chain it goes in and runs, and says what it takes.
+    let slot = engine.add_plugin(vox, None, &probe_descriptor()).unwrap();
+    let slot = engine.slot(slot).unwrap();
+    assert!(slot.is_active());
+    assert_eq!(slot.widths(), Some(Widths::of([2])));
+    assert_eq!(slot.descriptor().widths, Some(Widths::of([2])));
+    assert!(slot.fits(2) && !slot.fits(8));
+}
+
+#[test]
+fn a_plugin_cannot_be_moved_onto_a_chain_of_another_width() {
+    let (mut engine, probe, _rt, vox, surround) = stereo_only_probe();
+    let slot = engine.add_plugin(vox, None, &probe_descriptor()).unwrap();
+    let activations = probe.activations.load(Ordering::SeqCst);
+    let err = engine.move_plugin(slot, surround, 0).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Probe is stereo only: it can't go on Surround, which has 8 channels."
+    );
+    // Where it was, still running, never restarted.
+    assert_eq!(engine.chain_of(slot), Some(vox));
+    assert!(engine.slot(slot).unwrap().is_active());
+    assert_eq!(probe.activations.load(Ordering::SeqCst), activations);
+
+    // Onto another stereo chain it goes.
+    let keys = stereo_chain(&mut engine, "Keys");
+    engine.move_plugin(slot, keys, 0).unwrap();
+    assert_eq!(engine.chain_of(slot), Some(keys));
+}
+
+#[test]
+fn a_chain_cannot_take_a_width_one_of_its_plugins_cannot() {
+    let (mut engine, probe, _rt, vox, _) = stereo_only_probe();
+    let slot = engine.add_plugin(vox, None, &probe_descriptor()).unwrap();
+    engine
+        .add_plugin(vox, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    let err = engine.set_chain_channels(vox, 8).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Vox can't be 8 channels: Probe is stereo only."
+    );
+    let err = engine.set_chain_channels(vox, 1).unwrap_err();
+    assert_eq!(err.to_string(), "Vox can't be mono: Probe is stereo only.");
+    assert_eq!(engine.chain(vox).unwrap().channels(), 2);
+    assert!(engine.slot(slot).unwrap().is_active());
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 1);
+
+    // Two that cannot are both named.
+    engine.add_plugin(vox, None, &probe_descriptor()).unwrap();
+    let err = engine.set_chain_channels(vox, 8).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Vox can't be 8 channels: Probe is stereo only, and Probe is stereo only."
+    );
+    // Without them, the trim alone goes to any width.
+    for slot in engine
+        .chain(vox)
+        .unwrap()
+        .slots()
+        .iter()
+        .map(|s| s.id())
+        .collect::<Vec<_>>()
+    {
+        if engine.slot(slot).unwrap().descriptor().id == "test.probe" {
+            engine.remove_plugin(slot).unwrap();
+        }
+    }
+    engine.set_chain_channels(vox, 8).unwrap();
+}
+
+#[test]
+fn a_session_with_a_plugin_on_the_wrong_width_opens_with_it_not_running() {
+    // Saved where the probe still took any width.
+    let (mut engine, probe) = engine_with_probe();
+    let surround = engine.add_chain("Surround", 8);
+    let slot = engine
+        .add_plugin(surround, None, &probe_descriptor())
+        .unwrap();
+    engine.set_param(slot, 0, 0.3).unwrap();
+    let session = Session::from_json(&engine.to_session().to_json().unwrap()).unwrap();
+
+    // Now it says it is stereo only.
+    *probe.widths.lock().unwrap() = Some(Widths::of([2]));
+    let mut engine = Engine::new(Box::new(TestLoader {
+        probe: probe.clone(),
+        builtin: BuiltinLoader,
+    }));
+    let warnings = engine.load_session(session.clone());
+    assert_eq!(
+        warnings,
+        vec![
+            "Probe on Surround is not running: it is stereo only, and Surround has 8 channels"
+                .to_string()
+        ]
+    );
+    let slot = &engine.chain(surround).unwrap().slots()[0];
+    assert!(slot.is_loaded());
+    assert_eq!(
+        slot.error(),
+        Some("Not running: it is stereo only, and this chain has 8 channels")
+    );
+    // Starting audio does not run it either, and saving keeps it.
+    let _rt = engine.start(config(2, 2)).unwrap();
+    let slot = &engine.chain(surround).unwrap().slots()[0];
+    assert!(!slot.is_active());
+    assert!(slot.error().unwrap().contains("stereo only"));
+    assert_eq!(probe.activations.load(Ordering::SeqCst), 0);
+    let saved = engine.to_session();
+    assert_eq!(saved.chains[0].slots.len(), 1);
+
+    // Made stereo, the chain runs it.
+    let id = engine.chain(surround).unwrap().slots()[0].id();
+    engine.set_chain_channels(surround, 2).unwrap();
+    let slot = engine.slot(id).unwrap();
+    assert!(slot.is_active(), "{:?}", slot.error());
+    assert_eq!(slot.error(), None);
+}
+
+#[test]
+fn a_plugin_that_does_not_say_its_widths_is_tried() {
+    // The probe says nothing by default: the engine lets it try any width.
+    let (mut engine, probe) = engine_with_probe();
+    let surround = engine.add_chain("Surround", 8);
+    let _rt = engine.start(config(2, 2)).unwrap();
+    let slot = engine
+        .add_plugin(surround, None, &probe_descriptor())
+        .unwrap();
+    assert!(engine.slot(slot).unwrap().is_active());
+    assert_eq!(probe.last_channels.load(Ordering::SeqCst), 8);
+    assert!(engine.slot(slot).unwrap().fits(5));
+}
+
+// --- copying a plugin -----------------------------------------------------------
+
+#[test]
+fn a_copied_plugin_has_the_same_settings_wherever_it_goes() {
+    let mut engine = engine();
+    let vox = stereo_chain(&mut engine, "Vox");
+    let keys = stereo_chain(&mut engine, "Keys");
+    let _rt = engine.start(config(2, 2)).unwrap();
+    let trim = builtin::descriptor("gain").unwrap();
+    let first = engine.add_plugin(vox, None, &trim).unwrap();
+    let second = engine.add_plugin(vox, None, &trim).unwrap();
+    engine
+        .set_param(first, gain::GAIN, gain::db_to_normalized(-9.0))
+        .unwrap();
+    engine.set_bypass(first, true).unwrap();
+    engine.set_slot_snapshot_safe(first, true).unwrap();
+
+    // Beside itself in its own chain...
+    let beside = engine.copy_plugin(first, vox, 1).unwrap();
+    let order: Vec<_> = engine
+        .chain(vox)
+        .unwrap()
+        .slots()
+        .iter()
+        .map(|s| s.id())
+        .collect();
+    assert_eq!(order, vec![first, beside, second]);
+    // ...and onto another chain.
+    let across = engine.copy_plugin(first, keys, 0).unwrap();
+    assert_eq!(engine.chain_of(across), Some(keys));
+    for copy in [beside, across] {
+        let value = engine.param_value(copy, gain::GAIN).unwrap();
+        assert!((value - gain::db_to_normalized(-9.0)).abs() < 1e-9);
+        let slot = engine.slot(copy).unwrap();
+        assert!(slot.bypass() && slot.snapshot_safe() && slot.is_active());
+    }
+    // The original is where it was, as it was.
+    assert_eq!(engine.chain_of(first), Some(vox));
+    assert!(engine.slot(first).unwrap().bypass());
+}
+
+#[test]
+fn a_copy_goes_only_onto_a_chain_of_a_width_it_takes() {
+    let (mut engine, _probe, _rt, vox, surround) = stereo_only_probe();
+    let slot = engine.add_plugin(vox, None, &probe_descriptor()).unwrap();
+    let err = engine.copy_plugin(slot, surround, 0).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Probe is stereo only: it can't go on Surround, which has 8 channels."
+    );
+    assert!(engine.chain(surround).unwrap().slots().is_empty());
+}
+
+#[test]
+fn a_copy_keeps_its_key_unless_that_would_feed_back() {
+    let mut engine = engine();
+    let vox = stereo_chain(&mut engine, "Vox");
+    let keys = stereo_chain(&mut engine, "Keys");
+    let pads = stereo_chain(&mut engine, "Pads");
+    let ducker = builtin::descriptor("ducker").unwrap();
+    let duck = engine.add_plugin(keys, None, &ducker).unwrap();
+    engine
+        .set_sidechain(duck, Some(SidechainSource::Chain(vox)))
+        .unwrap();
+    let on_pads = engine.copy_plugin(duck, pads, 0).unwrap();
+    assert_eq!(
+        engine.sidechain(on_pads),
+        SidechainPatch::From(SidechainSource::Chain(vox))
+    );
+    // Onto the chain that keys it, the key would feed the chain itself.
+    let on_vox = engine.copy_plugin(duck, vox, 0).unwrap();
+    assert_eq!(engine.sidechain(on_vox), SidechainPatch::None);
+    // The original keeps its key either way.
+    assert_eq!(
+        engine.sidechain(duck),
+        SidechainPatch::From(SidechainSource::Chain(vox))
+    );
 }

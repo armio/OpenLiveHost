@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::buffer::AudioBuffer;
 use crate::plugin::{
     ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginFormat,
-    PluginInstance, PluginLoader, PluginProcessor, ProcessContext,
+    PluginInstance, PluginLoader, PluginProcessor, ProcessContext, Widths,
 };
 use crate::util::db_to_gain;
 
@@ -98,6 +98,8 @@ fn descriptor_of(spec: &BuiltinSpec) -> PluginDescriptor {
         category: spec.category.to_string(),
         path: Default::default(),
         is_instrument: false,
+        // Every built-in works on the chain's own buffer, at any width.
+        widths: Some(Widths::ANY),
     }
 }
 
@@ -169,6 +171,10 @@ impl PluginInstance for BuiltinInstance {
     }
 
     fn deactivate(&mut self, _processor: Box<dyn PluginProcessor>) {}
+
+    fn channel_widths(&mut self) -> Option<Widths> {
+        Some(Widths::ANY)
+    }
 
     fn sidechain_channels(&mut self, channels: usize) -> usize {
         if self.spec.sidechain {
