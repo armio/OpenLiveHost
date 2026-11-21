@@ -75,23 +75,38 @@ pub fn share_height(total: f32, cues: usize, gap: f32) -> (f32, f32) {
     (cues_height, (total - gap - cues_height).max(SNAPSHOTS_MIN))
 }
 
+/// The snapshots card's height once the cue card has taken `cues_used`:
+/// the rest of the column, or its least if that is less (the column then
+/// scrolls).
+pub fn snapshots_share(total: f32, cues_used: f32, gap: f32) -> f32 {
+    (total - gap - cues_used).max(SNAPSHOTS_MIN)
+}
+
 pub fn show_panel(
     ui: &mut Ui,
     info: &ShowInfo<'_>,
     state: &mut UiState,
     actions: &mut Vec<Action>,
 ) {
-    let (cues_height, snapshots_height) =
-        share_height(ui.available_height(), info.cues.len(), theme::GAP);
+    let total = ui.available_height();
+    let (cues_height, _) = share_height(total, info.cues.len(), theme::GAP);
     ScrollArea::vertical()
         .id_salt("show-column")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = theme::GAP;
             let width = ui.available_width();
-            ui.allocate_ui(egui::vec2(width, cues_height), |ui| {
-                kit::card(ui, |ui| cues_card(ui, info, actions));
-            });
+            // The cue card can come out taller than planned (its empty
+            // state is a few lines of text): the snapshots get what it
+            // actually leaves, so their controls stay in view.
+            let cues_used = ui
+                .allocate_ui(egui::vec2(width, cues_height), |ui| {
+                    kit::card(ui, |ui| cues_card(ui, info, actions));
+                })
+                .response
+                .rect
+                .height();
+            let snapshots_height = snapshots_share(total, cues_used, theme::GAP);
             ui.allocate_ui(egui::vec2(width, snapshots_height), |ui| {
                 kit::card(ui, |ui| snapshots_card(ui, info, state, actions));
             });
@@ -563,6 +578,20 @@ mod tests {
         assert_eq!((cues, snapshots), (CUES_MIN, SNAPSHOTS_MIN));
         // No cues: only room to say how to add them.
         assert_eq!(share_height(900.0, 0, gap).0, CUES_MIN);
+    }
+
+    #[test]
+    fn the_snapshots_get_what_the_cue_card_really_leaves() {
+        let gap = 8.0;
+        // The empty cue list's few lines of text make its card taller than
+        // planned: the snapshots shrink by as much, so the column still
+        // adds up and nothing is pushed below its bottom.
+        let (planned, _) = share_height(700.0, 0, gap);
+        let used = planned + 26.0;
+        let snapshots = snapshots_share(700.0, used, gap);
+        assert_eq!(used + gap + snapshots, 700.0);
+        // Never below their least: then the column scrolls instead.
+        assert_eq!(snapshots_share(300.0, 200.0, gap), SNAPSHOTS_MIN);
     }
 
     #[test]
