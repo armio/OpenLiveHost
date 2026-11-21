@@ -204,6 +204,8 @@ pub struct AudioSettingsDraft {
     pub output: Option<String>,
     pub sample_rate: Option<f64>,
     pub buffer_size: Option<u32>,
+    /// Cores to process audio on; `None` for automatic.
+    pub threads: Option<usize>,
 }
 
 /// UI state that is not part of the session.

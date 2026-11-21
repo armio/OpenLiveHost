@@ -231,6 +231,33 @@ pub fn shared_buffer_range(devices: &[&DeviceInfo]) -> (u32, u32) {
     (low, high.max(low))
 }
 
+/// How many cores audio runs on, in words.
+pub fn cores_label(threads: usize) -> String {
+    match threads {
+        1 => "1 core".to_string(),
+        n => format!("{n} cores"),
+    }
+}
+
+/// A choice of cores in the audio settings.
+pub fn cores_choice(threads: usize) -> String {
+    match threads {
+        1 => "1 core · one chain at a time".to_string(),
+        n => cores_label(n),
+    }
+}
+
+/// The automatic choice, saying what it comes to on this machine.
+pub fn automatic_label(threads: usize, performance_cores: Option<usize>) -> String {
+    match performance_cores {
+        Some(p) if p == threads => format!(
+            "Automatic · {threads} performance {}",
+            if threads == 1 { "core" } else { "cores" }
+        ),
+        _ => format!("Automatic · {}", cores_label(threads)),
+    }
+}
+
 pub fn audio_settings_window(
     ctx: &egui::Context,
     devices: &[DeviceInfo],
@@ -268,6 +295,7 @@ pub fn audio_settings_window(
                     .or_else(|| running(stream.and_then(|s| s.output_device.as_ref())));
                 draft.sample_rate = request.sample_rate.or(stream.map(|s| s.sample_rate));
                 draft.buffer_size = request.buffer_size.or(stream.map(|s| s.buffer_size));
+                draft.threads = request.threads;
             }
             let find = |id: &Option<String>| {
                 devices
@@ -307,12 +335,13 @@ pub fn audio_settings_window(
                         });
                         ui.label(
                             RichText::new(format!(
-                                "{} Hz · {} · {} in / {} out · round trip {:.1} ms",
+                                "{} Hz · {} · {} in / {} out · round trip {:.1} ms · {}",
                                 stream.sample_rate,
                                 buffer_label(stream.buffer_size, stream.sample_rate),
                                 stream.inputs,
                                 stream.outputs,
-                                stream.round_trip_ms()
+                                stream.round_trip_ms(),
+                                cores_label(stream.threads)
                             ))
                             .color(theme::INK_SOFT),
                         );
@@ -474,6 +503,50 @@ pub fn audio_settings_window(
                             ));
                         });
                         ui.end_row();
+
+                        ui.label("Cores");
+                        ui.vertical(|ui| {
+                            let automatic = olh_audio::cores::automatic_threads();
+                            let performance = olh_audio::cores::performance_cores();
+                            let automatic_text = automatic_label(automatic, performance);
+                            ComboBox::from_id_salt("cores")
+                                .width(270.0)
+                                .selected_text(match draft.threads {
+                                    None => automatic_text.clone(),
+                                    Some(n) => cores_choice(n),
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(draft.threads.is_none(), automatic_text)
+                                        .clicked()
+                                    {
+                                        draft.threads = None;
+                                    }
+                                    for n in 1..=olh_audio::cores::max_threads() {
+                                        if ui
+                                            .selectable_label(
+                                                draft.threads == Some(n),
+                                                cores_choice(n),
+                                            )
+                                            .clicked()
+                                        {
+                                            draft.threads = Some(n);
+                                        }
+                                    }
+                                });
+                            ui.add(
+                                Label::new(kit::hint(if performance.is_some() {
+                                    "Chains that do not feed each other are processed at \
+                                     the same time, each on a core of its own. Automatic \
+                                     uses one per performance core."
+                                } else {
+                                    "Chains that do not feed each other are processed at \
+                                     the same time, each on a core of its own."
+                                }))
+                                .wrap(),
+                            );
+                        });
+                        ui.end_row();
                     });
             });
 
@@ -567,6 +640,7 @@ pub fn audio_settings_window(
                         output: draft.output.clone(),
                         sample_rate: draft.sample_rate,
                         buffer_size: draft.buffer_size,
+                        threads: draft.threads,
                     }));
                 }
                 if Pill::new("Refresh devices")
@@ -1026,6 +1100,25 @@ pub fn mappings_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_counts_read_naturally() {
+        assert_eq!(cores_label(1), "1 core");
+        assert_eq!(cores_label(4), "4 cores");
+        assert_eq!(cores_choice(1), "1 core · one chain at a time");
+        assert_eq!(cores_choice(6), "6 cores");
+        assert_eq!(
+            automatic_label(4, Some(4)),
+            "Automatic · 4 performance cores"
+        );
+        assert_eq!(
+            automatic_label(1, Some(1)),
+            "Automatic · 1 performance core"
+        );
+        // Capped below the performance cores, or no two kinds of core.
+        assert_eq!(automatic_label(2, Some(4)), "Automatic · 2 cores");
+        assert_eq!(automatic_label(8, None), "Automatic · 8 cores");
+    }
 
     fn device(id: &str, rates: &[f64], buffers: (u32, u32)) -> DeviceInfo {
         DeviceInfo {

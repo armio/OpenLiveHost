@@ -51,8 +51,9 @@ a meter, keyboard focus. There is one lit *button* on screen at a time. A
 button that cannot be used yet is unlit glass, never a dimmed green.
 
 **Amber and red are for trouble.** A level near the top, a busy processor, a
-dropout, a plugin fault, a chain that is bypassed (amber), a mute that is
-engaged (red). A screen with nothing wrong has no amber or red on it apart
+dropout, a plugin fault, audio that ran on an efficiency core (amber marks
+along the floor of the CPU timeline), a chain that is bypassed (amber), a
+mute that is engaged (red). A screen with nothing wrong has no amber or red on it apart
 from those two switches, which is why they are seen when they appear.
 
 **Red is a light and a fill, never a word.** It does not reach the contrast

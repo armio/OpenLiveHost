@@ -52,6 +52,8 @@ struct Status {
 }
 
 pub struct App {
+    /// Keeps macOS from napping the app or sleeping while a show runs.
+    _show: olh_audio::cores::ShowActivity,
     engine: Engine,
     audio: AudioManager,
     midi: MidiInputs,
@@ -89,6 +91,7 @@ impl App {
                 output: settings.output_device.clone(),
                 sample_rate: settings.sample_rate,
                 buffer_size: settings.buffer_size,
+                threads: settings.processing_threads,
             }
         };
 
@@ -98,6 +101,7 @@ impl App {
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
         let mut app = Self {
+            _show: olh_audio::cores::ShowActivity::begin(),
             engine: Engine::new(Box::new(HostLoader::new())),
             audio: AudioManager::new(request.clone()),
             midi,
@@ -579,6 +583,7 @@ impl App {
                 self.settings.output_device = request.output.clone();
                 self.settings.sample_rate = request.sample_rate;
                 self.settings.buffer_size = request.buffer_size;
+                self.settings.processing_threads = request.threads;
                 self.settings.save();
                 self.state.audio_draft = Default::default();
                 self.audio

@@ -418,6 +418,15 @@ fn cpu_light_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
             load * 100.0,
             peak * 100.0
         ));
+        if info.stats.running {
+            ui.label(match info.stats.threads {
+                1 => "Every chain on one core.".to_string(),
+                n => format!(
+                    "Chains that do not feed each other are processed at the same \
+                     time, on up to {n} cores."
+                ),
+            });
+        }
         ui.label(kit::hint("Click to show or hide the CPU timeline"));
     });
     if response.clicked() {
@@ -575,6 +584,7 @@ mod tests {
                 buffer: 512,
                 ..Latency::default()
             },
+            threads: 4,
         }
     }
 

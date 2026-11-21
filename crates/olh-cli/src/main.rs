@@ -62,6 +62,10 @@ enum Command {
         /// Buffer size in frames (default: the device's current size)
         #[arg(long)]
         buffer: Option<u32>,
+        /// Cores to process audio on: chains that do not feed each other run
+        /// at the same time (default: one per performance core)
+        #[arg(long)]
+        cores: Option<usize>,
         /// Stop after this many seconds (default: run until interrupted)
         #[arg(long)]
         seconds: Option<f64>,
@@ -92,6 +96,7 @@ fn dispatch(command: Command) -> Result<()> {
             null_audio,
             rate,
             buffer,
+            cores,
             seconds,
         } => {
             let (input, output) = match (null_audio, device) {
@@ -109,6 +114,7 @@ fn dispatch(command: Command) -> Result<()> {
                     output,
                     sample_rate: rate,
                     buffer_size: buffer,
+                    threads: cores,
                 },
                 seconds,
             )
@@ -328,6 +334,8 @@ fn check(path: &Path) -> Result<()> {
 }
 
 fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> {
+    // No napping and no idle sleep while the show runs.
+    let _show = olh_audio::cores::ShowActivity::begin();
     let mut engine = Engine::new(Box::new(HostLoader::new()));
 
     let prepared = olh_audio::prepare(&request)?;
@@ -336,7 +344,7 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
     let stream = prepared.start(processor)?;
     println!(
         "Audio: {} · {:.0} Hz · {} frames · {} in / {} out · round trip {:.2} ms \
-         (in {:.2}, out {:.2})",
+         (in {:.2}, out {:.2}) · {} {}",
         info.device_name,
         info.sample_rate,
         info.buffer_size,
@@ -344,7 +352,9 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         info.outputs,
         info.round_trip_ms(),
         info.input_latency.ms(info.sample_rate),
-        info.output_latency.ms(info.sample_rate)
+        info.output_latency.ms(info.sample_rate),
+        info.threads,
+        if info.threads == 1 { "core" } else { "cores" }
     );
 
     for warning in load(path, &mut engine)? {

@@ -67,6 +67,15 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   another buffer size would give before you apply it. Each chain's tooltip
   adds it all up, from the microphone to the speaker. `olh devices` prints
   the same breakdown.
+- **Several cores, performance cores first** — chains that do not feed each
+  other are processed at the same time, each on a core of its own; a chain
+  that reads others waits only for those. The output is bit for bit what one
+  core would give. On Apple silicon the extra audio threads are real-time
+  threads in the audio device's workgroup, like CoreAudio's own, which is
+  what keeps them on performance cores; automatically there is one per
+  performance core. *Setup → Audio device → Cores* sets another number (1
+  processes one chain at a time). The CPU timeline says how much audio ran
+  on an efficiency core, if any, and marks where.
 - **CPU timeline** — DSP load is recorded for the whole session, not just
   shown as a number: the average and the worst single block of every 100 ms,
   measured on the audio thread and kept for up to twelve hours. Dropouts,
@@ -191,7 +200,9 @@ the average; the dimmer bars above them are the worst single block in that
 stretch of time, which is what causes a dropout. They stay plain while there
 is headroom and turn amber, then red, as a block gets close to its limit.
 White markers are snapshot recalls and cues, red ones are dropouts reported
-by the audio device.
+by the audio device. On Apple silicon, amber marks along the floor show
+where audio ran on an efficiency core, and the figures above the graph say
+how much of the time (*Performance cores only* when none did).
 
 - **Drag** the graph to look back in time; double-click or press *Live* to
   return to the present. The light beside *Live* is lit while the graph
@@ -251,6 +262,9 @@ cargo run --release -p olh-cli -- check examples/line-check.olh
 ```bash
 cargo run --release -p olh-cli -- run examples/line-check.olh
 ```
+
+`olh run --cores 2` processes on two cores instead of one per performance
+core; `--cores 1` processes one chain at a time.
 
 ## Session files
 

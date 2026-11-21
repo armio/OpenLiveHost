@@ -22,6 +22,9 @@ pub struct AppSettings {
     pub sample_rate: Option<f64>,
     #[serde(default)]
     pub buffer_size: Option<u32>,
+    /// Cores to process audio on; `None` for automatic.
+    #[serde(default)]
+    pub processing_threads: Option<usize>,
     /// Session reopened on launch.
     #[serde(default)]
     pub last_session: Option<PathBuf>,
@@ -45,6 +48,7 @@ impl Default for AppSettings {
             device: None,
             sample_rate: None,
             buffer_size: None,
+            processing_threads: None,
             last_session: None,
             show_cpu_timeline: true,
             show_plugin_list: true,
