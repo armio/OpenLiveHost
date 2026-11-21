@@ -6,9 +6,12 @@
 //! While something is carried, a bar shows where it will land; letting go
 //! there moves it, letting go anywhere else (or pressing Escape) leaves
 //! everything where it was. Every move can also be made from a menu.
+//!
+//! A plugin carried with Option (Alt) held is copied where it is let go,
+//! instead of moved; its menu's *Duplicate* does the same without a key.
 
-use eframe::egui::{self, Context, DragAndDrop, Response};
-use olh_core::{ChainId, SlotId};
+use eframe::egui::{self, Color32, Context, DragAndDrop, Response};
+use olh_core::{ChainId, SlotId, Widths};
 
 use super::theme;
 
@@ -18,8 +21,16 @@ pub const HOLD_SECONDS: f64 = 0.3;
 /// What is being carried.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Carried {
-    Chain { id: ChainId, name: String },
-    Plugin { slot: SlotId, name: String },
+    Chain {
+        id: ChainId,
+        name: String,
+    },
+    Plugin {
+        slot: SlotId,
+        name: String,
+        /// The chain widths it can run at, if known.
+        widths: Option<Widths>,
+    },
 }
 
 impl Carried {
@@ -80,8 +91,10 @@ pub fn landing(from: Option<usize>, gap: usize) -> Option<usize> {
     }
 }
 
-/// The name of what is carried, beside the finger or the pointer.
-pub fn ghost(ctx: &Context, carried: &Carried) {
+/// The name of what is carried, beside the finger or the pointer, saying
+/// *Copy* when letting go copies it, and under it why it cannot be let go
+/// there, if it cannot.
+pub fn ghost(ctx: &Context, carried: &Carried, copying: bool, refusal: Option<&str>) {
     let Some(pointer) = ctx.pointer_latest_pos() else {
         return;
     };
@@ -96,17 +109,31 @@ pub fn ghost(ctx: &Context, carried: &Carried) {
                 .corner_radius(theme::RADIUS_ROW)
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(carried.name()).color(theme::INK));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let name = if copying {
+                        format!("Copy {}", carried.name())
+                    } else {
+                        carried.name().to_string()
+                    };
+                    ui.label(egui::RichText::new(name).color(theme::INK));
+                    if let Some(refusal) = refusal {
+                        ui.horizontal(|ui| {
+                            super::kit::led(ui, super::kit::Led::Alert);
+                            ui.label(egui::RichText::new(refusal).color(theme::INK_BODY));
+                        });
+                    }
                 });
         });
 }
 
-/// The bar that says where something will land.
-pub fn paint_bar(ui: &egui::Ui, from: egui::Pos2, to: egui::Pos2) {
+/// The bar that says where something will land: white, or red where it
+/// cannot.
+pub fn paint_bar(ui: &egui::Ui, from: egui::Pos2, to: egui::Pos2, refused: bool) {
     let rect = egui::Rect::from_two_pos(from, to).expand(1.5);
+    let color: Color32 = if refused { theme::ALERT } else { theme::INK };
     ui.painter()
         .with_clip_rect(ui.clip_rect())
-        .rect_filled(rect, 2.0, theme::INK);
+        .rect_filled(rect, 2.0, color);
 }
 
 /// Dim what has been picked up, where it was.

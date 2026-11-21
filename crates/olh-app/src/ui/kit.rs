@@ -553,7 +553,9 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str) -> Response {
         if response.has_focus() {
             painter.circle_stroke(rect.center(), disc, Stroke::new(1.5, theme::SIGNAL));
         }
-        let color = if hovered || pressed {
+        let color = if !ui.is_enabled() {
+            theme::INK_GHOST
+        } else if hovered || pressed {
             theme::INK
         } else {
             theme::INK_QUIET

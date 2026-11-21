@@ -159,16 +159,21 @@ fn plugins(filter: Option<&str>, rescan: bool) -> Result<()> {
         })
         .collect();
     println!(
-        "{:<8} {:<34} {:<20} {:<14} NAME",
-        "FORMAT", "ID", "VENDOR", "CATEGORY"
+        "{:<8} {:<34} {:<20} {:<14} {:<16} NAME",
+        "FORMAT", "ID", "VENDOR", "CATEGORY", "WIDTHS"
     );
     for p in &list {
+        // Not known until a rescan, or until the plugin has been loaded.
+        let widths = p
+            .widths
+            .map_or_else(|| "not checked".to_string(), |w| w.describe());
         println!(
-            "{:<8} {:<34} {:<20} {:<14} {}",
+            "{:<8} {:<34} {:<20} {:<14} {:<16} {}",
             format_code(p.format),
             p.id,
             p.vendor,
             p.category,
+            widths,
             p.name
         );
     }

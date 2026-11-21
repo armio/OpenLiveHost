@@ -11,8 +11,8 @@ use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
 use olh_core::session::{Dest, Route, Session, Source, SESSION_EXTENSION};
 use olh_core::{
-    ChainId, Engine, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat, SidechainSource,
-    SlotId,
+    ChainId, Engine, EngineError, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat,
+    SidechainSource, SlotId,
 };
 use olh_plugins::HostLoader;
 
@@ -200,6 +200,7 @@ impl App {
         self.editors.close_all(&mut self.engine);
         self.state.param_windows.clear();
         let warnings = self.engine.load_session(session);
+        self.learn_widths();
         if self.engine.name().is_empty() {
             self.engine.set_name(file_stem(path));
             self.engine.clear_modified();
@@ -216,6 +217,29 @@ impl App {
                 warnings.len(),
                 warnings.join(" · ")
             ));
+        }
+    }
+
+    /// Keep the widths plugins gave when they were loaded, for the plugin
+    /// list now and at the next launch.
+    fn learn_widths(&mut self) {
+        let learned: Vec<PluginDescriptor> = self
+            .engine
+            .chains()
+            .iter()
+            .flat_map(|chain| chain.slots())
+            .filter(|slot| slot.widths().is_some())
+            .map(|slot| slot.descriptor().clone())
+            .collect();
+        for descriptor in learned {
+            let listed = self
+                .plugins
+                .iter_mut()
+                .find(|p| p.same_plugin(&descriptor) && p.widths.is_none());
+            if let Some(listed) = listed {
+                listed.widths = descriptor.widths;
+                olh_plugins::widths::remember(&descriptor);
+            }
         }
     }
 
@@ -484,17 +508,29 @@ impl App {
             Action::SetChainInput(id, first) => done(self.engine.set_chain_input(id, first)),
             Action::SetChainOutput(id, first) => done(self.engine.set_chain_output(id, first)),
 
-            Action::AddPlugin(chain, descriptor) => self
-                .engine
-                .add_plugin(chain, None, &descriptor)
-                .map(|_| Some(format!("Added {}", descriptor.name)))
-                .map_err(|e| format!("{}: {e}", descriptor.name)),
+            Action::AddPlugin(chain, descriptor) => {
+                let added = self.engine.add_plugin(chain, None, &descriptor);
+                self.learn_widths();
+                match added {
+                    Ok(_) => Ok(Some(format!("Added {}", descriptor.name))),
+                    // A width refusal names the plugin itself.
+                    Err(err @ EngineError::Width(_)) => Err(err.to_string()),
+                    Err(err) => Err(format!("{}: {err}", descriptor.name)),
+                }
+            }
             Action::RemovePlugin(slot) => {
                 self.editors.close(&mut self.engine, slot);
                 done(self.engine.remove_plugin(slot))
             }
             Action::MovePlugin(slot, chain, index) => {
                 done(self.engine.move_plugin(slot, chain, index))
+            }
+            Action::CopyPlugin(slot, chain, index) => {
+                let name = self.engine.slot(slot).map(|s| s.descriptor().name.clone());
+                self.engine
+                    .copy_plugin(slot, chain, index)
+                    .map(|_| name.map(|name| format!("Copied {name}")))
+                    .map_err(|e| e.to_string())
             }
             Action::SetBypass(slot, bypass) => done(self.engine.set_bypass(slot, bypass)),
             Action::SetSlotSafe(slot, safe) => done(self.engine.set_slot_snapshot_safe(slot, safe)),
@@ -870,6 +906,7 @@ impl App {
                         sidechain: self.engine.sidechain(slot.id()),
                         channels: chain.channels(),
                         chain_bypass: chain.bypass(),
+                        widths: slot.widths(),
                     })
                     .collect(),
             });

@@ -21,6 +21,15 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   them, a level meter at each end, a mute, and a bypass that takes every
   plugin out at once (each keeps its own bypass for when the chain goes back
   in). Mono, stereo or up to 64 channels wide.
+- **Plugins only where they fit** — a plugin runs at the width of its chain
+  or not at all: nothing is summed to mono, spread or passed around it. The
+  *Add plugin* list greys out what a chain cannot take and says why
+  (*Stereo only*); moving, copying or dragging a plugin onto such a chain,
+  or changing a chain to a width one of its plugins cannot take, is refused
+  with the reason in the status bar. A session that already has a plugin on
+  the wrong width opens with that plugin not running, saying why. Widths are
+  found by *Rescan* (each plugin is loaded once) or when a plugin is first
+  loaded, and remembered.
 - **Every plugin, at a glance** — a power button that bypasses it, meters
   for the level going in and the level coming out, and the latency it adds
   in milliseconds. Under the plugins, the chain's total plugin latency and
@@ -154,7 +163,9 @@ Notes for macOS:
    and OUT meters and the latency it adds; under the plugins, the chain's
    total, and how late its output is after the hardware inputs.
    **Drag a plugin by its name** to move it: up or down its chain, or onto
-   another chain. **Drag a chain by its name** to put it somewhere else in
+   another chain; hold **Option** (Alt) as you let go to copy it there
+   instead (*Duplicate* in its `⋯` menu copies it too). A chain's plugin
+   latency turns amber at 10 ms or more. **Drag a chain by its name** to put it somewhere else in
    the row. A bar shows where it will land; let go anywhere else, or press
    Escape, and nothing moves. On a touch screen, rest your finger on the
    name for a moment before dragging, so a swipe meant to scroll never moves
@@ -256,6 +267,9 @@ cargo run --release -p olh-cli -- devices
 ```bash
 cargo run --release -p olh-cli -- plugins --rescan
 ```
+
+`olh plugins` lists the widths each plugin can run at (*Stereo only*,
+*Any width*), or *not checked* until a rescan or the plugin's first load.
 
 ```bash
 cargo run --release -p olh-cli -- describe au aufx:dely:appl

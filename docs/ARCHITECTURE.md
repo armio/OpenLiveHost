@@ -198,9 +198,35 @@ Every format is adapted to two traits in `olh_core::plugin`:
 - `PluginProcessor` — audio thread. `process` one block, in place.
 
 `activate` hands out the processor; `deactivate` takes it back. Parameters
-crossing this boundary are always normalized (0..1). A plugin sits on a
-chain of some width; the `PortBuffers` helper adapts when the plugin's
-channel count differs (mono plugin on a stereo chain, and so on).
+crossing this boundary are always normalized (0..1).
+
+### Chain widths
+
+A plugin runs at the width of its chain or not at all: its main input and
+output are both the chain's width (only its output, for an instrument or
+generator). Nothing is summed, spread or passed around a plugin, so a stereo
+plugin never sits on an 8-channel chain processing two channels of eight,
+and a mono plugin never turns a stereo chain into mono. `PortBuffers` only
+copies channels one to one; an adapter that cannot set the plugin up at the
+chain's width refuses to activate.
+
+`Widths` is the set of widths from 1 to 64 a plugin can run at.
+`PluginInstance::channel_widths` works it out before activating: an Audio
+Unit from its published channel list (`SupportedNumChannels`), or by trying
+each width on the unit when it publishes none; a VST3 plugin by asking for
+each arrangement while inactive and checking it really took it. The engine
+asks once, when a slot gets its plugin, and refuses with a plain message
+(`EngineError::Width`) to add a plugin to a chain it cannot run on, move or
+copy it onto one, or change a chain to a width one of its plugins cannot
+take. A session that already has a plugin on a chain of the wrong width
+still opens: the plugin stays, keeping its state, not running, and says why.
+
+So that the plugin list can filter without loading plugins, widths are kept
+between launches (`olh_plugins::widths`, keyed by format, id and version).
+A *Rescan* loads every plugin not asked before once and asks it, with the
+same crash marker as the VST3 scan; a plugin loaded onto a chain is asked
+anyway, and its answer kept too. Until then a plugin's widths are not known
+and it is offered everywhere; trying it decides.
 
 A plugin says how wide its sidechain is (`sidechain_channels`, zero for
 none), is told at activation whether it will be fed
@@ -219,6 +245,8 @@ units through the system's bridge.
   units that require it.
 - **Rendering** is pull-model: the host calls `AudioUnitRender` and the unit
   pulls its input through a callback that points it at the host's buffers.
+- **Channel layout**: the chain's width in and out (out only for an
+  instrument), if the unit's channel list allows it, or not at all.
 - **Sidechain**: a unit's second input bus. It is given a render callback
   only while it is fed; a unit with nothing connected there keys from its
   main input.
@@ -245,8 +273,9 @@ units through the system's bridge.
   allocated while processing), the component handler, and the message and
   attribute objects plugins use to talk between their two halves. They are
   in `com.rs`.
-- **Channel layout**: the chain's width is requested first, then stereo,
-  then mono; whatever the plugin ends up with, `PortBuffers` adapts.
+- **Channel layout**: the chain's width on the main input and output, and
+  only that; a plugin that does not take it, or says yes and keeps another,
+  is not activated.
 - **Sidechain**: the plugin's first auxiliary input bus. It is activated,
   and included in the bus arrangement asked for, only while it is fed.
 - **Scanning** has to load plugin code, so results are cached per bundle

@@ -8,15 +8,16 @@ use eframe::egui::{
 };
 use olh_core::{
     ControlTarget, HardwarePatch, PluginDescriptor, PluginFormat, SidechainPatch, SidechainSource,
-    SlotId,
+    SlotId, Widths,
 };
 
 use super::drag;
 use super::kit::{self, Icon, Kind, Led, Pill};
 use super::widgets::{self, GainModule, Power, GAIN_MODULE_HEIGHT};
 use super::{
-    channel_range_label, latency_text, samples_text, sidechain_label, theme, width_label, Action,
-    ChainView, HardwareView, MeterBars, PluginBars, SlotView, UiState,
+    channel_range_label, latency_is_high, latency_text, samples_text, sidechain_label, theme,
+    width_label, Action, ChainView, HardwareView, MeterBars, PluginBars, SlotView, UiState,
+    HIGH_LATENCY_MS,
 };
 
 /// Width of a strip's contents.
@@ -128,11 +129,13 @@ pub fn chains_panel(
         state.drop_target = None;
         return;
     }
-    drag::ghost(ui.ctx(), &carried);
+    let refusal = plugin_refusal(&carried, state.drop_target, chains);
+    let copying = copying(ui, &carried);
+    drag::ghost(ui.ctx(), &carried, copying, refusal.as_deref());
     if ui.input(|i| i.pointer.any_released()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
         if let Some(target) = state.drop_target.take() {
-            if let Some(action) = drop_action(&carried, target, chains) {
+            if let Some(action) = drop_action(&carried, target, chains, copying) {
                 actions.push(action);
             }
         }
@@ -196,7 +199,35 @@ fn carry_over_strips(
     .clamp(visible.left() + 2.0, visible.right() - 2.0);
     let top = rects.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
     let bottom = rects.iter().map(|r| r.bottom()).fold(0.0, f32::max);
-    drag::paint_bar(ui, egui::pos2(x, top), egui::pos2(x, bottom));
+    drag::paint_bar(ui, egui::pos2(x, top), egui::pos2(x, bottom), false);
+}
+
+/// Whether letting go copies rather than moves: a plugin carried with
+/// Option (Alt) held.
+fn copying(ui: &Ui, carried: &drag::Carried) -> bool {
+    matches!(carried, drag::Carried::Plugin { .. }) && ui.input(|i| i.modifiers.alt)
+}
+
+/// Why a carried plugin cannot be let go where it is over: *Stereo only ·
+/// Main has 8 channels*. Letting go there anyway is refused by the engine,
+/// which says so in the status bar.
+fn plugin_refusal(
+    carried: &drag::Carried,
+    target: Option<drag::DropTarget>,
+    chains: &[ChainView],
+) -> Option<String> {
+    let (drag::Carried::Plugin { widths, .. }, Some(drag::DropTarget::Plugin { chain, .. })) =
+        (carried, target)
+    else {
+        return None;
+    };
+    let chain = chains.iter().find(|c| c.id == chain)?;
+    let reason = super::width_refusal(*widths, chain.channels)?;
+    Some(format!(
+        "{reason} · {} {}",
+        chain.name,
+        olh_core::plugin::chain_width_words(chain.channels)
+    ))
 }
 
 /// The move that letting go of `carried` at `target` makes, if any.
@@ -204,11 +235,18 @@ pub fn drop_action(
     carried: &drag::Carried,
     target: drag::DropTarget,
     chains: &[ChainView],
+    copying: bool,
 ) -> Option<Action> {
     match (carried, target) {
         (drag::Carried::Chain { id, .. }, drag::DropTarget::Chain { gap }) => {
             let from = chains.iter().position(|c| c.id == *id)?;
             drag::landing(Some(from), gap).map(|to| Action::MoveChainTo(*id, to))
+        }
+        // A copy lands in the gap as it is, beside the original too.
+        (drag::Carried::Plugin { slot, .. }, drag::DropTarget::Plugin { chain, gap })
+            if copying =>
+        {
+            Some(Action::CopyPlugin(*slot, chain, gap))
         }
         (drag::Carried::Plugin { slot, .. }, drag::DropTarget::Plugin { chain, gap }) => {
             let into = chains.iter().find(|c| c.id == chain)?;
@@ -357,7 +395,23 @@ fn strip(
             drag::paint_lifted(ui, response.rect, f32::from(theme::RADIUS_CARD));
         }
         Some(drag::Carried::Plugin { slot, .. }) => {
-            carry_over_plugins(ui, chain, *slot, response.rect, list_rect, &rows, state);
+            let refused = super::width_refusal(
+                match carried {
+                    Some(drag::Carried::Plugin { widths, .. }) => *widths,
+                    _ => None,
+                },
+                chain.channels,
+            )
+            .is_some();
+            carry_over_plugins(
+                ui,
+                chain,
+                *slot,
+                (response.rect, list_rect),
+                &rows,
+                refused,
+                state,
+            );
         }
         _ => {}
     }
@@ -371,9 +425,9 @@ fn carry_over_plugins(
     ui: &Ui,
     chain: &ChainView,
     slot: SlotId,
-    strip_rect: Rect,
-    list_rect: Rect,
+    (strip_rect, list_rect): (Rect, Rect),
     rows: &[Rect],
+    refused: bool,
     state: &mut UiState,
 ) {
     let Some(pointer) = ui.ctx().pointer_latest_pos() else {
@@ -394,7 +448,9 @@ fn carry_over_plugins(
         rows.len()
     };
     let from = chain.slots.iter().position(|s| s.id == slot);
-    if drag::landing(from, gap).is_none() {
+    // Moved beside itself it would stay put; a copy can go there.
+    let copying = ui.input(|i| i.modifiers.alt);
+    if !copying && drag::landing(from, gap).is_none() {
         state.drop_target = None;
         return;
     }
@@ -415,6 +471,7 @@ fn carry_over_plugins(
         ui,
         egui::pos2(list_rect.left() + inset, y),
         egui::pos2(list_rect.right() - inset, y),
+        refused,
     );
 }
 
@@ -588,7 +645,10 @@ fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
             Align2::RIGHT_CENTER,
             total,
             theme::mono_medium(theme::SIZE_BODY),
-            if chain.latency == 0 {
+            // 10 ms or more is worth a look: amber.
+            if latency_is_high(chain.latency, rate) {
+                theme::CAUTION
+            } else if chain.latency == 0 {
                 theme::INK_FAINT
             } else {
                 theme::INK
@@ -619,6 +679,16 @@ fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
             latency_text(chain.latency, rate),
             samples_text(chain.latency)
         ));
+        if latency_is_high(chain.latency, rate) {
+            kit::text_row(ui, |ui| {
+                kit::led(ui, Led::Caution);
+                ui.label(format!(
+                    "{HIGH_LATENCY_MS:.0} ms or more: someone singing or playing through \
+                     this chain can feel it. Look for a plugin with a lot of latency \
+                     (a linear-phase or look-ahead mode)."
+                ));
+            });
+        }
         ui.label(format!(
             "Its output is {} after the hardware inputs: what feeds it, then its \
              own plugins.",
@@ -671,10 +741,17 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
     ui.menu_button("Width", |ui| {
         kit::menu_spacing(ui);
         for channels in [1, 2, 4, 6, 8] {
-            if ui
-                .selectable_label(chain.channels == channels, width_label(channels))
-                .clicked()
-            {
+            // A width one of its plugins cannot run at is not offered.
+            let refusal = (chain.channels != channels)
+                .then(|| super::width_change_refusal(chain, channels))
+                .flatten();
+            let choice = ui
+                .add_enabled(
+                    refusal.is_none(),
+                    egui::Button::selectable(chain.channels == channels, width_label(channels)),
+                )
+                .on_disabled_hover_text(refusal.unwrap_or_default());
+            if choice.clicked() {
                 actions.push(Action::SetChainChannels(chain.id, channels));
                 ui.close();
             }
@@ -1056,6 +1133,7 @@ fn slot_row(
                             drag::Carried::Plugin {
                                 slot: slot.id,
                                 name: slot.name.clone(),
+                                widths: slot.widths,
                             },
                         );
                     });
@@ -1337,6 +1415,14 @@ fn slot_menu(
         actions.push(Action::MovePlugin(slot.id, chain.id, index + 1));
         ui.close();
     }
+    if ui
+        .add_enabled(slot.loaded, Button::new("Duplicate"))
+        .on_hover_text("A copy right after it, with the same settings (Option-drag copies too)")
+        .clicked()
+    {
+        actions.push(Action::CopyPlugin(slot.id, chain.id, index + 1));
+        ui.close();
+    }
     ui.separator();
     let mut safe = slot.snapshot_safe;
     if kit::check(ui, &mut safe, "Snapshot safe")
@@ -1591,12 +1677,26 @@ fn add_plugin(
                         ui.add_space(4.0);
                         ui.label(kit::caption(vendor));
                         for plugin in list {
-                            let row = ui.add(
-                                Button::new(&plugin.name)
-                                    .frame_when_inactive(false)
-                                    .right_text(kit::hint(plugin.format.label()))
-                                    .min_size(egui::vec2(ui.available_width(), theme::TOUCH)),
-                            );
+                            // A plugin that cannot run at this chain's width
+                            // is shown, greyed, with what it takes instead.
+                            let refusal = super::width_refusal(plugin.widths, chain.channels);
+                            let row = ui
+                                .add_enabled(
+                                    refusal.is_none(),
+                                    Button::new(&plugin.name)
+                                        .frame_when_inactive(false)
+                                        .right_text(kit::hint(
+                                            refusal.as_deref().unwrap_or(plugin.format.label()),
+                                        ))
+                                        .min_size(egui::vec2(ui.available_width(), theme::TOUCH)),
+                                )
+                                .on_disabled_hover_text(format!(
+                                    "{} {}: {} {}",
+                                    plugin.name,
+                                    plugin.widths.map(Widths::sentence).unwrap_or_default(),
+                                    chain.name,
+                                    olh_core::plugin::chain_width_words(chain.channels)
+                                ));
                             if row.clicked() {
                                 actions.push(Action::AddPlugin(chain.id, plugin.clone()));
                                 ui.close();
@@ -1622,6 +1722,7 @@ mod tests {
             category: String::new(),
             path: Default::default(),
             is_instrument: false,
+            widths: None,
         }
     }
 
@@ -1665,6 +1766,7 @@ mod tests {
             sidechain: SidechainPatch::None,
             channels: 2,
             chain_bypass: false,
+            widths: None,
         };
         // Playing: the power symbol is lit, nothing is written under the
         // name, and its latency counts.
@@ -1786,6 +1888,7 @@ mod tests {
             sidechain: SidechainPatch::None,
             channels: 2,
             chain_bypass: false,
+            widths: None,
         }
     }
 
@@ -1802,15 +1905,32 @@ mod tests {
         let carry_plugin = |id| Carried::Plugin {
             slot: SlotId(id),
             name: String::new(),
+            widths: None,
         };
 
         // Main to the front; Vox to the end (counted once it is out).
-        let to_front = drop_action(&carry_chain(3), DropTarget::Chain { gap: 0 }, &chains);
+        let to_front = drop_action(
+            &carry_chain(3),
+            DropTarget::Chain { gap: 0 },
+            &chains,
+            false,
+        );
         assert!(matches!(to_front, Some(Action::MoveChainTo(ChainId(3), 0))));
-        let to_end = drop_action(&carry_chain(1), DropTarget::Chain { gap: 3 }, &chains);
+        let to_end = drop_action(
+            &carry_chain(1),
+            DropTarget::Chain { gap: 3 },
+            &chains,
+            false,
+        );
         assert!(matches!(to_end, Some(Action::MoveChainTo(ChainId(1), 2))));
         // Let go beside itself: nothing moves.
-        assert!(drop_action(&carry_chain(2), DropTarget::Chain { gap: 2 }, &chains).is_none());
+        assert!(drop_action(
+            &carry_chain(2),
+            DropTarget::Chain { gap: 2 },
+            &chains,
+            false
+        )
+        .is_none());
 
         // Tone below Trim, in its own chain.
         let down = drop_action(
@@ -1820,6 +1940,7 @@ mod tests {
                 gap: 3,
             },
             &chains,
+            false,
         );
         assert!(matches!(
             down,
@@ -1833,6 +1954,7 @@ mod tests {
                 gap: 0,
             },
             &chains,
+            false,
         );
         assert!(matches!(
             across,
@@ -1843,8 +1965,33 @@ mod tests {
             chain: ChainId(3),
             gap: 0,
         };
-        assert!(drop_action(&carry_chain(1), mixed, &chains).is_none());
-        assert!(drop_action(&carry_plugin(10), DropTarget::Chain { gap: 0 }, &chains).is_none());
+        assert!(drop_action(&carry_chain(1), mixed, &chains, false).is_none());
+        assert!(drop_action(
+            &carry_plugin(10),
+            DropTarget::Chain { gap: 0 },
+            &chains,
+            false
+        )
+        .is_none());
+
+        // With Option held a plugin is copied, into the gap as it is: beside
+        // itself too, where a move would do nothing.
+        let beside = DropTarget::Plugin {
+            chain: ChainId(2),
+            gap: 1,
+        };
+        assert!(drop_action(&carry_plugin(10), beside, &chains, false).is_none());
+        let copy = drop_action(&carry_plugin(10), beside, &chains, true);
+        assert!(matches!(
+            copy,
+            Some(Action::CopyPlugin(SlotId(10), ChainId(2), 1))
+        ));
+        // Option does not copy a chain.
+        let chain_copy = drop_action(&carry_chain(3), DropTarget::Chain { gap: 0 }, &chains, true);
+        assert!(matches!(
+            chain_copy,
+            Some(Action::MoveChainTo(ChainId(3), 0))
+        ));
     }
 
     #[test]
