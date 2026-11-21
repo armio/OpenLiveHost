@@ -79,13 +79,39 @@ Every meter is a peak per channel, kept in an atomic that the audio thread
 raises and the interface reads and resets a few times a second
 (`Engine::take_meters`, which returns the chain's and its plugins' at once).
 
-A chain's latency is the sum of what its plugins report while they are in
-the signal path. Bypass passes the dry signal on without delaying it, so a
-bypassed plugin's latency is left out; the interface shows it struck
-through.
+A chain's latency is the sum of what its running plugins report. A
+bypassed plugin keeps its latency: its dry signal is passed through a delay
+line as long as that latency, so bypassing never shifts the timing and the
+bypass crossfade blends two signals that line up. A plugin skipped while
+fully bypassed still holds what it had; coming back, it is fed for as long
+as its latency before it is faded in, so none of that is heard.
 
 A gain runs from silence (−60 dB and below) to +24 dB. Sessions written
 before chains had two gains open with their one level as the output gain.
+
+### Latency compensation
+
+Every point where signals meet (a chain's input, a hardware output, a
+plugin's sidechain) is lined up. `Engine::timing` walks the chains in
+processing order: a chain's input arrives at the latest of its sources, and
+its output that much plus its plugins' latency. Each route into a point is
+then delayed by the difference between the latest arrival there and its
+own, so they meet together; the latest gets no delay, so nothing is made
+later than it has to be. A sidechain key is lined up with the signal at
+the plugin it keys, and only ever delayed: a key that arrives late does not
+hold its chain up.
+
+On the audio thread, a source that any route reads late keeps a
+**history**: a delay line its signal is written to once a block (hardware
+inputs at the start, a chain as soon as it is done), and each compensated
+route reads it at its own delay. Histories are shared by successive graphs
+like the other cells, so an edit elsewhere does not interrupt them. When an
+edit changes a route's delay, the new graph crossfades that route from the
+old delay to the new one over 10 ms instead of jumping.
+
+Compensation can be switched off for a session (`set_latency_compensation`);
+the timing is still worked out, so the interface can say how late each
+chain is.
 
 ### Sidechains
 

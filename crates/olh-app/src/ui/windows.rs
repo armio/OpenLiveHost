@@ -7,10 +7,10 @@ use eframe::egui::{
 };
 use olh_audio::{DeviceInfo, StreamInfo, StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::{Dest, Source};
-use olh_core::{ControlTarget, Engine, MidiMapping, Route, SlotId};
+use olh_core::{ControlTarget, Engine, MidiMapping, Route, SlotId, Timing};
 
 use super::kit::{self, Kind, Led, Pill, Tone};
-use super::{theme, Action, ChainView, HardwareView, UiState};
+use super::{latency_text, theme, Action, ChainView, HardwareView, UiState};
 
 /// Generic parameter editors. These talk to the engine directly: every
 /// visible parameter is read, and written when its control moves.
@@ -423,6 +423,7 @@ pub fn routing_window(
     ctx: &egui::Context,
     chains: &[ChainView],
     routes: &[Route],
+    timing: &Timing,
     hardware: HardwareView,
     state: &mut UiState,
     actions: &mut Vec<Action>,
@@ -497,7 +498,8 @@ pub fn routing_window(
                 Label::new(kit::hint(
                     "Rows are sources, columns are destinations. Several sources into one \
                      destination are summed. Chain outputs are taken after the output \
-                     gain. A key is a plugin's sidechain.",
+                     gain. A key is a plugin's sidechain. A figure under a light is how \
+                     many milliseconds latency compensation holds that route back.",
                 ))
                 .wrap(),
             );
@@ -549,8 +551,19 @@ pub fn routing_window(
                                     }
                                     let connected =
                                         routes.iter().any(|r| r.from == from && r.to == to);
-                                    if route_cell(ui, connected, &source.label, &destination.label)
-                                    {
+                                    let delay = if connected {
+                                        timing.route_delay(from, to)
+                                    } else {
+                                        0
+                                    };
+                                    let cell = Cell {
+                                        connected,
+                                        from: &source.label,
+                                        to: &destination.label,
+                                        delay,
+                                        sample_rate: hardware.sample_rate,
+                                    };
+                                    if route_cell(ui, cell) {
                                         actions.push(Action::ToggleRoute(from, to));
                                     }
                                 }
@@ -590,9 +603,34 @@ fn column_heading(ui: &mut Ui, label: &str, height: f32) {
     response.on_hover_text(label);
 }
 
-/// One crossing in the matrix: lit when the route exists. Returns true when
-/// it was clicked.
-fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
+/// One crossing of the routing matrix.
+struct Cell<'a> {
+    connected: bool,
+    from: &'a str,
+    to: &'a str,
+    /// Samples latency compensation holds the route back by.
+    delay: u32,
+    sample_rate: f64,
+}
+
+/// A compensation delay as a matrix cell writes it: `+0.35`, in
+/// milliseconds.
+pub fn delay_figure(samples: u32, sample_rate: f64) -> String {
+    let text = latency_text(samples, sample_rate);
+    format!("+{}", text.strip_suffix(" ms").unwrap_or(&text))
+}
+
+/// One crossing in the matrix: lit when the route exists, with the delay
+/// latency compensation gives it under the light. Returns true when it was
+/// pressed.
+fn route_cell(ui: &mut Ui, cell: Cell<'_>) -> bool {
+    let Cell {
+        connected,
+        from,
+        to,
+        delay,
+        sample_rate,
+    } = cell;
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(theme::TOUCH), Sense::click());
     let name = format!("{from} to {to}");
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, connected, &name));
@@ -619,7 +657,16 @@ fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
                 StrokeKind::Inside,
             );
         }
-        if connected {
+        if connected && delay > 0 {
+            kit::paint_led(ui, rect.center() - egui::vec2(0.0, 7.0), Led::On);
+            ui.painter().text(
+                rect.center() + egui::vec2(0.0, 9.0),
+                egui::Align2::CENTER_CENTER,
+                delay_figure(delay, sample_rate),
+                theme::mono(theme::SIZE_MIN),
+                theme::INK_SOFT,
+            );
+        } else if connected {
             kit::paint_led(ui, rect.center(), Led::On);
         } else if hovered {
             ui.painter()
@@ -627,10 +674,14 @@ fn route_cell(ui: &mut Ui, connected: bool, from: &str, to: &str) -> bool {
         }
     }
     response
-        .on_hover_text(if connected {
-            format!("{from} → {to} · press to disconnect")
-        } else {
-            format!("Connect {from} → {to}")
+        .on_hover_text(match (connected, delay) {
+            (true, 0) => format!("{from} → {to} · press to disconnect"),
+            (true, _) => format!(
+                "{from} → {to}, held back {} to meet the slower signals there · press to \
+                 disconnect",
+                latency_text(delay, sample_rate)
+            ),
+            (false, _) => format!("Connect {from} → {to}"),
         })
         .clicked()
 }
@@ -819,6 +870,14 @@ mod tests {
         assert!(column_heading_height(12) > column_heading_height(5));
         // A very long name is cut short rather than pushing the grid down.
         assert_eq!(column_heading_height(80), 124.0);
+    }
+
+    #[test]
+    fn a_compensation_delay_fits_in_a_matrix_cell() {
+        assert_eq!(delay_figure(16, 48_000.0), "+0.33");
+        assert_eq!(delay_figure(2048, 44_100.0), "+46.4");
+        assert_eq!(delay_figure(9600, 48_000.0), "+200");
+        assert!(delay_figure(2048, 44_100.0).len() <= 5);
     }
 
     #[test]

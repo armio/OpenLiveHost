@@ -163,8 +163,9 @@ A fingertip-high line that is pressed, over a line that is read.
   on the same scale and colours as every other meter. Side by side, so gain
   reduction or a drop in level reads at a glance.
 - **The latency** it adds, right-aligned in a column: faint when it is
-  nothing, struck through when the plugin is out of the signal path and so
-  adds nothing.
+  nothing, struck through only when the plugin is not running. A bypassed
+  plugin keeps its latency (bypass delays what it passes on by as much), so
+  its figure still counts.
 
 While the whole chain is bypassed, every row says *Chain bypassed* and its
 power button is shown as a ghost that cannot be pressed: the chain's bypass
@@ -178,10 +179,16 @@ the bypass is an amber fill (*Bypassed*) and the mute a red one (*Muted*);
 the chain's name also gets an amber light and *Bypassed* beside its width,
 so a bypassed chain reads from the top of the strip too.
 
-Under the last plugin, a rule and the chain's **plugin latency**: the sum of
-that column, in the same place on every strip. Milliseconds, with
-hundredths below 10 ms where a fraction of a millisecond is what an
-alignment is made of; samples are in the tooltip.
+Under the last plugin, a rule and two figures in the same place on every
+strip: the chain's **plugin latency**, the sum of that column, and **from
+the input**, how late the chain's output is after the hardware inputs:
+what feeds it, any delay latency compensation adds at its input, and its own
+plugins. Milliseconds, with hundredths below 10 ms where a fraction of a
+millisecond is what an alignment is made of; samples, and where the chain
+is held back to line up, are in the tooltip.
+
+In the routing matrix, a route that latency compensation holds back has the
+delay written under its light, in milliseconds (`+0.35`).
 
 ### The gain module
 

@@ -23,9 +23,17 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   in). Mono, stereo or up to 64 channels wide.
 - **Every plugin, at a glance** — a power button that bypasses it, meters
   for the level going in and the level coming out, and the latency it adds
-  in milliseconds. Under the plugins, the chain's total plugin latency. A
-  bypassed plugin is passed around, so its latency is struck through and
-  left out of the total.
+  in milliseconds. Under the plugins, the chain's total plugin latency and
+  how late its output is after the inputs. A bypassed plugin keeps its
+  latency (what it passes on is delayed by as much), so bypassing never
+  shifts the timing.
+- **Latency compensation** — where chains meet (a bus, a hardware output, a
+  plugin's sidechain), the signals that went through less plugin latency
+  are held back so they arrive together with the slowest: parallel chains
+  sum without comb filtering. The slowest path is never made later, a
+  change crossfades rather than clicks, and the routing matrix shows how
+  much each route is held back. On by default; *Setup → Latency
+  compensation* turns it off.
 - **Sidechains** — a plugin with a sidechain input (a compressor's key, a
   ducker, a gate) can be fed from any other chain or straight from hardware
   inputs. It is one choice in the plugin's menu; a connection that would
@@ -51,7 +59,7 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
   and buffer size give you. Each plugin shows the latency it adds, and each
-  chain the total.
+  chain the total and how late it is after the inputs.
 - **CPU timeline** — DSP load is recorded for the whole session, not just
   shown as a number: the average and the worst single block of every 100 ms,
   measured on the audio thread and kept for up to twelve hours. Dropouts,
@@ -126,7 +134,7 @@ Notes for macOS:
    open its editor; its power button bypasses it (so does *Bypass* in its
    `⋯` menu, which also reorders and removes it). Under its name are its IN
    and OUT meters and the latency it adds; under the plugins, the chain's
-   total.
+   total, and how late its output is after the hardware inputs.
 4. **Key a plugin from somewhere else** with *Sidechain* in its `⋯` menu:
    pick a chain or a hardware input. The plugin then shows where its key
    comes from under its name. Not connected, it listens to its own chain.
@@ -267,7 +275,6 @@ Roughly in order:
 - VST3 hardening against commercial plugins; scanning in a separate process
 - CLAP hosting
 - MIDI routed to instrument plugins (today MIDI only drives controls)
-- Latency compensation between parallel chains
 - Spreading chains across CPU cores
 - A signed `.app` bundle
 - Separate input and output devices without a manual Aggregate Device

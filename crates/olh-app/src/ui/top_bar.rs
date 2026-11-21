@@ -21,6 +21,7 @@ pub struct TopBarInfo<'a> {
     /// Description of the target waiting for a MIDI message, if any.
     pub learning: Option<String>,
     pub midi_ports: usize,
+    pub latency_compensation: bool,
 }
 
 /// The state of the audio device, as a light and a word.
@@ -80,7 +81,7 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                     divider.y_range(),
                     egui::Stroke::new(1.0, theme::HAIRLINE),
                 );
-                menus(ui, state, actions);
+                menus(ui, info, state, actions);
 
                 kit::right_aligned(ui, "status", |ui| {
                     ui.spacing_mut().item_spacing.x = 22.0;
@@ -125,7 +126,7 @@ fn session_title(ui: &mut Ui, info: &TopBarInfo<'_>, max_width: f32) {
     );
 }
 
-fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
+fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
     // Not a `MenuBar`: that takes the rest of the row, and the status lights
     // need it.
     ui.scope(|ui| {
@@ -181,6 +182,20 @@ fn menus(ui: &mut Ui, state: &mut UiState, actions: &mut Vec<Action>) {
             }
             if ui.button("MIDI control…").clicked() {
                 state.show_mappings = true;
+                ui.close();
+            }
+            ui.separator();
+            let mut compensate = info.latency_compensation;
+            if kit::check(ui, &mut compensate, "Latency compensation")
+                .on_hover_text(
+                    "Where chains meet, delay the ones with less plugin latency so they \
+                     arrive together with the slowest: no comb filtering between \
+                     parallel chains. The slowest path is never made later. Saved with \
+                     the session.",
+                )
+                .clicked()
+            {
+                actions.push(Action::SetLatencyCompensation(compensate));
                 ui.close();
             }
             ui.separator();

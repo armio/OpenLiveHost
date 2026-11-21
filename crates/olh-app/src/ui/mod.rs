@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use olh_audio::StreamRequest;
 use olh_core::session::{CueId, Dest, RecallMode, SnapshotId, Source};
 use olh_core::{
-    ChainId, ChainMeters, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor, PluginFormat,
-    SidechainPatch, SidechainSource, SlotId,
+    ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
+    PluginFormat, SidechainPatch, SidechainSource, SlotId,
 };
 
 pub mod browser;
@@ -72,6 +72,14 @@ pub struct ChainView {
     /// The chains a plugin on this one could be keyed from: every other
     /// chain that this one does not already feed.
     pub key_sources: Vec<ChainId>,
+    /// When its signal passes its input and its output, in samples after
+    /// the hardware inputs.
+    pub timing: ChainTiming,
+    /// The longest delay latency compensation gives a signal coming in.
+    pub input_delay: u32,
+    /// Where its signal is delayed on the way out to line up, and by how
+    /// much: a chain's name or an output's.
+    pub delayed_into: Vec<(String, u32)>,
     pub slots: Vec<SlotView>,
 }
 
@@ -242,6 +250,7 @@ pub enum Action {
     SetOutputGain(ChainId, f32),
     SetMute(ChainId, bool),
     SetChainBypass(ChainId, bool),
+    SetLatencyCompensation(bool),
     SetChainSafe(ChainId, bool),
     SetChainInput(ChainId, Option<u32>),
     SetChainOutput(ChainId, Option<u32>),

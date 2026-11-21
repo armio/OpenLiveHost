@@ -34,8 +34,9 @@ const SLOT_GAP: f32 = 4.0;
 const SECTION_GAP: f32 = theme::TOUCH_GAP;
 /// The name of the chain and its menu.
 const HEADER_HEIGHT: f32 = theme::TOUCH;
-/// The total of the plugins' latency, under the list.
-const TOTAL_HEIGHT: f32 = 24.0;
+/// Under the list: the total of the plugins' latency, and how late the
+/// chain's output is after the hardware inputs.
+const TOTAL_HEIGHT: f32 = 42.0;
 /// The column the latency figures are right-aligned in, and how wide it is.
 const LATENCY_INSET: f32 = 12.0;
 const LATENCY_WIDTH: f32 = 52.0;
@@ -323,9 +324,15 @@ fn facts(ui: &mut Ui, chain: &ChainView, state: &UiState) {
 fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(STRIP_WIDTH, TOTAL_HEIGHT), Sense::hover());
-    let total = latency_text(chain.latency, hardware.sample_rate);
+    let rate = hardware.sample_rate;
+    let total = latency_text(chain.latency, rate);
+    let late = latency_text(chain.timing.output, rate);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Plugin latency {total}"))
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            true,
+            format!("Plugin latency {total}, {late} after the input"),
+        )
     });
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -335,62 +342,80 @@ fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
             rect.top(),
             Stroke::new(1.0, theme::HAIRLINE),
         );
-        let middle = rect.center().y + 2.0;
-        painter.text(
-            egui::pos2(rect.left() + LATENCY_INSET, middle),
-            Align2::LEFT_CENTER,
-            "PLUGIN LATENCY",
-            theme::semibold(theme::SIZE_CAPTION),
-            theme::INK_FAINT,
-        );
-        let color = if chain.latency == 0 {
-            theme::INK_FAINT
-        } else {
-            theme::INK
+        let caption = |y: f32, text: &str| {
+            painter.text(
+                egui::pos2(rect.left() + LATENCY_INSET, y),
+                Align2::LEFT_CENTER,
+                text,
+                theme::semibold(theme::SIZE_CAPTION),
+                theme::INK_FAINT,
+            );
         };
+        let first = rect.top() + 13.0;
+        caption(first, "PLUGIN LATENCY");
         painter.text(
-            egui::pos2(rect.right() - LATENCY_INSET, middle),
+            egui::pos2(rect.right() - LATENCY_INSET, first),
             Align2::RIGHT_CENTER,
             total,
             theme::mono_medium(theme::SIZE_BODY),
-            color,
+            if chain.latency == 0 {
+                theme::INK_FAINT
+            } else {
+                theme::INK
+            },
+        );
+        // How late the chain's output is after the hardware inputs: what
+        // feeds it, any line-up delay at its input, and its own plugins.
+        let second = rect.top() + 31.0;
+        caption(second, "FROM THE INPUT");
+        painter.text(
+            egui::pos2(rect.right() - LATENCY_INSET, second),
+            Align2::RIGHT_CENTER,
+            late,
+            theme::mono(theme::SIZE_SMALL),
+            if chain.timing.output == 0 {
+                theme::INK_FAINT
+            } else {
+                theme::INK_SOFT
+            },
         );
     }
     response.on_hover_ui(|ui| {
         kit::tooltip_spacing(ui);
-        ui.label(kit::strong("Plugin latency"));
-        if chain.bypass {
-            ui.label("The chain is bypassed, so its plugins add nothing.");
-        }
+        ui.label(kit::strong("Latency"));
         ui.label(format!(
-            "{} in all. What the plugins in play add up to: a bypassed plugin is \
-             passed around and adds nothing.",
+            "The plugins on this chain add {} ({}). A bypassed plugin keeps its \
+             latency, so bypassing never shifts the timing.",
+            latency_text(chain.latency, rate),
             samples_text(chain.latency)
         ));
-        let bypassed: u32 = chain
-            .slots
-            .iter()
-            .filter(|s| s.bypass && s.active)
-            .map(|s| s.latency)
-            .sum();
-        if bypassed > 0 {
-            ui.label(format!(
-                "Bypassed plugins would add {}.",
-                latency_text(bypassed, hardware.sample_rate)
-            ));
-        }
-        if hardware.round_trip_ms > 0.0 && hardware.sample_rate > 0.0 {
-            let plugins = f64::from(chain.latency) / hardware.sample_rate * 1000.0;
-            ui.label(format!(
-                "With the audio device's round trip of {:.1} ms, {:.1} ms from input \
-                 to output.",
-                hardware.round_trip_ms,
-                hardware.round_trip_ms + plugins
-            ));
-        }
-        ui.label(kit::hint(
-            "Chains that feed this one add their own latency before it.",
+        ui.label(format!(
+            "Its output is {} after the hardware inputs: what feeds it, then its \
+             own plugins.",
+            latency_text(chain.timing.output, rate)
         ));
+        if chain.input_delay > 0 {
+            ui.label(format!(
+                "Lined up at its input: signals that arrive early are held back by up \
+                 to {} so they meet the latest together.",
+                latency_text(chain.input_delay, rate)
+            ));
+        }
+        for (into, delay) in &chain.delayed_into {
+            ui.label(format!(
+                "Held back {} on its way into {into}, to meet the others there.",
+                latency_text(*delay, rate)
+            ));
+        }
+        if hardware.round_trip_ms > 0.0 && rate > 0.0 {
+            let after = f64::from(chain.timing.output) / rate * 1000.0;
+            ui.label(format!(
+                "With the audio device's round trip of {:.1} ms, {:.1} ms from the \
+                 microphone to the speaker.",
+                hardware.round_trip_ms,
+                hardware.round_trip_ms + after
+            ));
+        }
     });
 }
 
@@ -721,9 +746,10 @@ impl SlotState {
         }
     }
 
-    /// Whether the plugin's latency counts towards the chain's.
+    /// Whether the plugin's latency counts towards the chain's: whenever it
+    /// is running. Bypassed, it delays what it passes on by as much.
     pub fn adds_latency(self) -> bool {
-        self == Self::Active
+        matches!(self, Self::Active | Self::Bypassed | Self::ChainBypassed)
     }
 }
 
@@ -950,7 +976,8 @@ fn slot_meters(
         }
 
         // The latency: faint when it is nothing, struck through when the
-        // plugin is out of the signal path and so adds nothing.
+        // plugin is not running and so adds nothing. Bypassed, it still
+        // counts: bypass keeps it.
         let counted = state.adds_latency();
         let color = if slot.latency > 0 && counted {
             theme::INK
@@ -983,10 +1010,14 @@ fn slot_meters(
         let samples = samples_text(slot.latency);
         ui.label(match (slot.latency, state.adds_latency()) {
             (0, _) => "It adds no latency.".to_string(),
+            (_, true) if slot.bypass || slot.chain_bypass => format!(
+                "It adds {latency} ({samples}) of latency to the chain, bypassed too: \
+                 what it passes on is delayed by as much, so the timing never jumps."
+            ),
             (_, true) => format!("It adds {latency} ({samples}) of latency to the chain."),
             (_, false) => format!(
-                "It would add {latency} ({samples}); while it is out of the signal \\
-                 path it adds nothing."
+                "It would add {latency} ({samples}); while it is not running it adds \
+                 nothing."
             ),
         });
     });
@@ -1390,7 +1421,8 @@ mod tests {
         let state = SlotState::of(&slot);
         assert_eq!(state.power(), Power::Bypassed);
         assert_eq!(state.word(), Some("Bypassed"));
-        assert!(!state.adds_latency());
+        // Bypass keeps a plugin's latency.
+        assert!(state.adds_latency());
 
         // The chain bypassed: the row says so, its own switch is out of
         // reach, and its own setting is kept underneath.
@@ -1399,7 +1431,7 @@ mod tests {
         assert_eq!(state, SlotState::ChainBypassed);
         assert_eq!(state.power(), Power::Bypassed);
         assert_eq!(state.word(), Some("Chain bypassed"));
-        assert!(!state.bypass_switchable() && !state.adds_latency());
+        assert!(!state.bypass_switchable() && state.adds_latency());
         slot.bypass = false;
         assert_eq!(SlotState::of(&slot), SlotState::ChainBypassed);
         slot.chain_bypass = false;
@@ -1413,6 +1445,7 @@ mod tests {
         slot.active = false;
         assert_eq!(SlotState::of(&slot).power(), Power::Fault);
         assert_eq!(SlotState::of(&slot).word(), Some("Not running"));
+        assert!(!SlotState::of(&slot).adds_latency());
         slot.loaded = false;
         assert_eq!(SlotState::of(&slot), SlotState::Missing);
         assert_eq!(SlotState::of(&slot).word(), Some("Missing"));
@@ -1470,6 +1503,9 @@ mod tests {
             output: HardwarePatch::None,
             latency: 0,
             key_sources: key_sources.iter().map(|id| ChainId(*id)).collect(),
+            timing: Default::default(),
+            input_delay: 0,
+            delayed_into: Vec::new(),
             slots: Vec::new(),
         }
     }
