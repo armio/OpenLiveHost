@@ -449,10 +449,30 @@ fn apples_effects_all_render() {
         };
         let mut instance = au::instantiate(descriptor)
             .unwrap_or_else(|e| panic!("{}: instantiate: {e}", descriptor.name));
+        // What it says it takes, before it runs, is what activation then
+        // accepts and refuses.
+        let widths = instance
+            .channel_widths()
+            .unwrap_or_else(|| panic!("{}: says nothing about its widths", descriptor.name));
+        println!("{:<24} {}", descriptor.name, widths.describe());
+        assert!(
+            widths.contains(2),
+            "{}: every Apple effect runs in stereo",
+            descriptor.name
+        );
         let params = instance.params();
         for channels in [2, 1] {
-            let mut processor = instance
-                .activate(&config(channels))
+            let activated = instance.activate(&config(channels));
+            if !widths.contains(channels) {
+                assert!(
+                    activated.is_err(),
+                    "{}: said it cannot take {channels} channels, yet activated",
+                    descriptor.name
+                );
+                println!("{:<24} {channels} ch: refused, as it said", descriptor.name);
+                continue;
+            }
+            let mut processor = activated
                 .unwrap_or_else(|e| panic!("{}: activate {channels} ch: {e}", descriptor.name));
             let mut runner = Runner::new(channels);
             let mut out = 0.0;
