@@ -1824,30 +1824,35 @@ impl Engine {
                     )
                 })
                 .collect(),
-            SidechainSource::Chain(chain) => {
-                let channels = self.chain(chain).map_or(0, |c| c.channels);
-                let from = |channel: usize| Source::Chain {
-                    chain,
-                    channel: channel as u32,
-                };
-                if channels == 0 {
-                    Vec::new()
-                } else if channels == 1 {
-                    (0..width).map(|ch| Route::new(from(0), to(ch))).collect()
-                } else if width == 1 {
-                    (0..2)
-                        .map(|ch| Route {
-                            from: from(ch),
-                            to: to(0),
-                            gain_db: -6.0,
-                        })
-                        .collect()
-                } else {
-                    (0..width.min(channels))
-                        .map(|ch| Route::new(from(ch), to(ch)))
-                        .collect()
-                }
-            }
+            SidechainSource::Chain(chain) => self.chain_routes(chain, width, to),
+        }
+    }
+
+    /// The routes that carry a chain's output into `width` channels of
+    /// something: a mono chain feeds every channel; a wider one feeds them
+    /// one to one, or its first two summed at -6 dB into a single channel.
+    fn chain_routes(&self, chain: ChainId, width: usize, to: impl Fn(usize) -> Dest) -> Vec<Route> {
+        let channels = self.chain(chain).map_or(0, |c| c.channels);
+        let from = |channel: usize| Source::Chain {
+            chain,
+            channel: channel as u32,
+        };
+        if channels == 0 {
+            Vec::new()
+        } else if channels == 1 {
+            (0..width).map(|ch| Route::new(from(0), to(ch))).collect()
+        } else if width == 1 {
+            (0..2)
+                .map(|ch| Route {
+                    from: from(ch),
+                    to: to(0),
+                    gain_db: -6.0,
+                })
+                .collect()
+        } else {
+            (0..width.min(channels))
+                .map(|ch| Route::new(from(ch), to(ch)))
+                .collect()
         }
     }
 
@@ -2028,6 +2033,66 @@ impl Engine {
         self.modified = true;
         self.commit();
         Ok(())
+    }
+
+    /// Feed a chain's input from another chain's output, summed with
+    /// whatever else feeds it, or stop. Channels go as for a sidechain: a
+    /// mono chain feeds every channel, a stereo one feeding a mono chain is
+    /// summed at -6 dB, otherwise one to one. Refused if it would feed back.
+    pub fn set_chain_feed(
+        &mut self,
+        into: ChainId,
+        from: ChainId,
+        on: bool,
+    ) -> Result<(), EngineError> {
+        let into_index = self.chain_index(into)?;
+        let from_index = self.chain_index(from)?;
+        if on && !self.can_key(into, from) {
+            return Err(EngineError::InvalidRoute(if into == from {
+                format!("{} can't feed itself", self.chains[into_index].name)
+            } else {
+                format!(
+                    "{} is fed from {}: feeding it back would make a loop",
+                    self.chains[from_index].name, self.chains[into_index].name
+                )
+            }));
+        }
+        let feeds = |r: &Route| {
+            matches!(
+                (r.from, r.to),
+                (Source::Chain { chain: f, .. }, Dest::Chain { chain: t, .. })
+                    if f == from && t == into
+            )
+        };
+        self.routes.retain(|r| !feeds(r));
+        if on {
+            let width = self.chains[into_index].channels;
+            let routes = self.chain_routes(from, width, |channel| Dest::Chain {
+                chain: into,
+                channel: channel as u32,
+            });
+            self.routes.extend(routes);
+        }
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// The chains whose outputs feed a chain's input, in session order.
+    pub fn chain_feeds(&self, id: ChainId) -> Vec<ChainId> {
+        self.chains
+            .iter()
+            .map(|c| c.id)
+            .filter(|from| {
+                self.routes.iter().any(|r| {
+                    matches!(
+                        (r.from, r.to),
+                        (Source::Chain { chain: f, .. }, Dest::Chain { chain: t, .. })
+                            if f == *from && t == id
+                    )
+                })
+            })
+            .collect()
     }
 
     /// How a chain's inputs are patched to hardware.

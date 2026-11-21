@@ -341,7 +341,7 @@ fn strip(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = SECTION_GAP;
                         header(ui, &strip, state, actions);
-                        end_module(ui, End::Input, chain, hardware, state, actions);
+                        end_module(ui, End::Input, &strip, hardware, state, actions);
 
                         let list = list_height(strip.inner_height);
                         list_rect = ui
@@ -370,7 +370,7 @@ fn strip(
                             .rect;
                         latency_total(ui, chain, hardware);
 
-                        end_module(ui, End::Output, chain, hardware, state, actions);
+                        end_module(ui, End::Output, &strip, hardware, state, actions);
                         switches(ui, chain, actions);
                     });
                 });
@@ -835,15 +835,77 @@ pub fn patch_label(patch: HardwarePatch, channels: usize) -> String {
     }
 }
 
+/// What feeds a chain's input, in a few words: its hardware inputs, the
+/// chains that feed it, or both (`1–2 + Keys`, `Keys + Vox`, `Keys + 2`).
+pub fn input_label(chain: &ChainView, chains: &[ChainView]) -> String {
+    let names: Vec<&str> = chain
+        .fed_by
+        .iter()
+        .filter_map(|id| chains.iter().find(|c| c.id == *id))
+        .map(|c| c.name.as_str())
+        .collect();
+    let feeds = match names.as_slice() {
+        [] => None,
+        [one] => Some(one.to_string()),
+        [one, two] => Some(format!("{one} + {two}")),
+        [one, rest @ ..] => Some(format!("{one} + {}", rest.len())),
+    };
+    match (chain.input, feeds) {
+        (HardwarePatch::None, Some(feeds)) => feeds,
+        (HardwarePatch::None, None) => patch_label(HardwarePatch::None, chain.channels),
+        (hardware, None) => patch_label(hardware, chain.channels),
+        (hardware, Some(_)) => format!(
+            "{} + {}",
+            patch_label(hardware, chain.channels),
+            match names.len() {
+                1 => names[0].to_string(),
+                n => format!("{n} chains"),
+            }
+        ),
+    }
+}
+
+/// The part of a chain's input menu that feeds it from other chains: each
+/// one ticked on or off, so several can feed it (a bus). A chain this one
+/// already feeds is shown, greyed: feeding it back would make a loop.
+fn feed_menu(ui: &mut Ui, chain: &ChainView, chains: &[ChainView], actions: &mut Vec<Action>) {
+    let others: Vec<&ChainView> = chains.iter().filter(|c| c.id != chain.id).collect();
+    if others.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.label(kit::caption("From another chain"));
+    for other in others {
+        let fed = chain.fed_by.contains(&other.id);
+        let possible = fed || chain.key_sources.contains(&other.id);
+        let mut on = fed;
+        let response = ui
+            .add_enabled_ui(possible, |ui| kit::check(ui, &mut on, &other.name))
+            .inner;
+        let response = if possible {
+            response.on_hover_text(format!("Feed {} from {}", chain.name, other.name))
+        } else {
+            response.on_disabled_hover_text(format!(
+                "{} is fed from {}: feeding it back would make a loop",
+                other.name, chain.name
+            ))
+        };
+        if response.changed() {
+            actions.push(Action::SetChainFeed(chain.id, other.id, on));
+        }
+    }
+}
+
 /// The patch, gain and meter at one end of a chain.
 fn end_module(
     ui: &mut Ui,
     end: End,
-    chain: &ChainView,
+    strip: &Strip<'_>,
     hardware: HardwareView,
     state: &UiState,
     actions: &mut Vec<Action>,
 ) {
+    let chain = strip.chain;
     let meters = state.meters.get(&chain.id);
     let silent = MeterBars::default();
     let (label, what, gain_db, patch, bars, hardware_channels) = match end {
@@ -865,7 +927,16 @@ fn end_module(
         ),
     };
     let name = format!("{} {what}", chain.name);
-    let text = patch_label(patch, chain.channels);
+    let (text, patched) = match end {
+        End::Input => (
+            input_label(chain, strip.chains),
+            patch != HardwarePatch::None || !chain.fed_by.is_empty(),
+        ),
+        End::Output => (
+            patch_label(patch, chain.channels),
+            patch != HardwarePatch::None,
+        ),
+    };
     ui.push_id((label, chain.id), |ui| {
         let response = widgets::gain_module(
             ui,
@@ -874,7 +945,7 @@ fn end_module(
                 name: &name,
                 gain_db,
                 patch: &text,
-                patched: patch != HardwarePatch::None,
+                patched,
                 channels: chain.channels,
                 levels: &bars.level,
                 holds: &bars.hold,
@@ -900,10 +971,13 @@ fn end_module(
                 });
                 ui.close();
             }
+            if end == End::Input {
+                feed_menu(ui, chain, strip.chains, actions);
+            }
         });
         response.patch.on_hover_text(match (end, patch) {
             (_, HardwarePatch::Custom) => "Patched in the routing matrix (Setup → Routing matrix)",
-            (End::Input, _) => "Hardware input this chain listens to",
+            (End::Input, _) => "What this chain listens to: hardware inputs, other chains, or both",
             (End::Output, _) => "Hardware output this chain plays to",
         });
     });
@@ -1863,6 +1937,7 @@ mod tests {
             output: HardwarePatch::None,
             latency: 0,
             key_sources: key_sources.iter().map(|id| ChainId(*id)).collect(),
+            fed_by: Vec::new(),
             timing: Default::default(),
             input_delay: 0,
             delayed_into: Vec::new(),
@@ -1992,6 +2067,29 @@ mod tests {
             chain_copy,
             Some(Action::MoveChainTo(ChainId(3), 0))
         ));
+    }
+
+    #[test]
+    fn the_input_says_what_feeds_it() {
+        let mut bus = chain(3, "Bus", &[1, 2, 4]);
+        let chains = [
+            chain(1, "Vox", &[]),
+            chain(2, "Keys", &[]),
+            chain(4, "Pads", &[]),
+        ];
+        assert_eq!(input_label(&bus, &chains), "None");
+        bus.fed_by = vec![ChainId(1)];
+        assert_eq!(input_label(&bus, &chains), "Vox");
+        bus.fed_by = vec![ChainId(1), ChainId(2)];
+        assert_eq!(input_label(&bus, &chains), "Vox + Keys");
+        bus.fed_by = vec![ChainId(1), ChainId(2), ChainId(4)];
+        assert_eq!(input_label(&bus, &chains), "Vox + 2");
+        // With hardware inputs as well.
+        bus.input = HardwarePatch::Consecutive(0);
+        bus.fed_by = vec![ChainId(2)];
+        assert_eq!(input_label(&bus, &chains), "1–2 + Keys");
+        bus.fed_by = vec![ChainId(1), ChainId(2)];
+        assert_eq!(input_label(&bus, &chains), "1–2 + 2 chains");
     }
 
     #[test]

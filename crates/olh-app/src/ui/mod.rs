@@ -73,8 +73,11 @@ pub struct ChainView {
     pub output: HardwarePatch,
     pub latency: u32,
     /// The chains a plugin on this one could be keyed from: every other
-    /// chain that this one does not already feed.
+    /// chain that this one does not already feed. The same chains can feed
+    /// its input.
     pub key_sources: Vec<ChainId>,
+    /// The chains whose outputs feed its input.
+    pub fed_by: Vec<ChainId>,
     /// When its signal passes its input and its output, in samples after
     /// the hardware inputs.
     pub timing: ChainTiming,
@@ -269,6 +272,8 @@ pub enum Action {
     SetLatencyCompensation(bool),
     SetChainSafe(ChainId, bool),
     SetChainInput(ChainId, Option<u32>),
+    /// Feed the first chain's input from the second's output, or stop.
+    SetChainFeed(ChainId, ChainId, bool),
     SetChainOutput(ChainId, Option<u32>),
 
     AddPlugin(ChainId, PluginDescriptor),
@@ -469,6 +474,7 @@ mod tests {
             output: HardwarePatch::None,
             latency: 0,
             key_sources: Vec::new(),
+            fed_by: Vec::new(),
             timing: Default::default(),
             input_delay: 0,
             delayed_into: Vec::new(),

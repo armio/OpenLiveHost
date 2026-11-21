@@ -505,6 +505,9 @@ impl App {
             }
             Action::SetChainSafe(id, safe) => done(self.engine.set_chain_snapshot_safe(id, safe)),
             Action::SetChainInput(id, first) => done(self.engine.set_chain_input(id, first)),
+            Action::SetChainFeed(into, from, on) => {
+                done(self.engine.set_chain_feed(into, from, on))
+            }
             Action::SetChainOutput(id, first) => done(self.engine.set_chain_output(id, first)),
 
             Action::AddPlugin(chain, descriptor) => {
@@ -875,6 +878,7 @@ impl App {
                     .map(|other| other.id())
                     .filter(|other| self.engine.can_key(id, *other))
                     .collect(),
+                fed_by: self.engine.chain_feeds(id),
                 timing: timing.chain(id),
                 input_delay: timing.input_delay(id),
                 delayed_into,

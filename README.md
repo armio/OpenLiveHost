@@ -152,7 +152,9 @@ Notes for macOS:
 1. **Chain → Add stereo chain** (or mono). The block at the top of the strip
    is its input and the one at the bottom its output: each shows what it is
    patched to, its gain, and the level there. Press *IN* or *OUT* to patch
-   it to the hardware.
+   it to the hardware. The *IN* menu also lists the other chains: tick one
+   to feed this chain from its output (tick several for a bus). A chain
+   that this one already feeds is greyed, since that would be a loop.
 2. **Set a gain** by dragging sideways anywhere on its block (hold Shift for
    fine steps), or press the figure for buttons that step by 1 dB or 0.1 dB
    and return to 0 dB.

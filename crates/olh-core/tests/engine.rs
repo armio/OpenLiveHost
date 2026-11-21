@@ -3069,3 +3069,67 @@ fn a_copy_keeps_its_key_unless_that_would_feed_back() {
         SidechainPatch::From(SidechainSource::Chain(vox))
     );
 }
+
+// --- one chain feeding another ----------------------------------------------------
+
+#[test]
+fn a_chain_can_feed_another_from_its_input() {
+    let mut engine = engine();
+    let vox = engine.add_chain("Vox", 1);
+    engine.set_chain_input(vox, Some(0)).unwrap();
+    let keys = engine.add_chain("Keys", 2);
+    engine.set_chain_input(keys, Some(0)).unwrap();
+    let bus = engine.add_chain("Bus", 2);
+    engine.set_chain_output(bus, Some(0)).unwrap();
+    let mono_bus = engine.add_chain("Mono bus", 1);
+
+    engine.set_chain_feed(bus, vox, true).unwrap();
+    engine.set_chain_feed(bus, keys, true).unwrap();
+    assert_eq!(engine.chain_feeds(bus), vec![vox, keys]);
+    // Keys into a mono chain: both sides, summed at -6 dB.
+    engine.set_chain_feed(mono_bus, keys, true).unwrap();
+    let summed: Vec<f32> = engine
+        .routes()
+        .iter()
+        .filter(|r| {
+            r.to == Dest::Chain {
+                chain: mono_bus,
+                channel: 0,
+            }
+        })
+        .map(|r| r.gain_db)
+        .collect();
+    assert_eq!(summed, vec![-6.0, -6.0]);
+
+    // The mono voice reaches both sides of the bus; the keys add to it.
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    let out = run_inputs(&mut rt, &[0.25, 0.25], 4);
+    assert_level(&out[0], 0.25 + 0.25);
+    assert_level(&out[1], 0.25 + 0.25);
+
+    // Off again: only that feed goes.
+    engine.set_chain_feed(bus, vox, false).unwrap();
+    assert_eq!(engine.chain_feeds(bus), vec![keys]);
+    let out = run_inputs(&mut rt, &[0.25, 0.25], 4);
+    assert_level(&out[0], 0.25);
+}
+
+#[test]
+fn a_chain_cannot_feed_what_feeds_it() {
+    let mut engine = engine();
+    let a = engine.add_chain("A", 2);
+    let b = engine.add_chain("B", 2);
+    engine.set_chain_feed(b, a, true).unwrap();
+    let err = engine.set_chain_feed(a, b, true).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid route: B is fed from A: feeding it back would make a loop"
+    );
+    let err = engine.set_chain_feed(a, a, true).unwrap_err();
+    assert!(err.to_string().contains("can't feed itself"), "{err}");
+    // Nothing changed.
+    assert_eq!(engine.chain_feeds(a), Vec::<ChainId>::new());
+    assert_eq!(engine.chain_feeds(b), vec![a]);
+    // Stopping a feed that is not there is harmless.
+    engine.set_chain_feed(a, b, false).unwrap();
+}
