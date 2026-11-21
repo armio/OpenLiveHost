@@ -2400,3 +2400,118 @@ fn a_change_of_compensation_is_crossfaded_not_stepped() {
         largest_step(&back)
     );
 }
+
+#[test]
+fn a_duplicated_chain_sounds_like_the_original_and_starts_muted() {
+    let (mut engine, probe) = engine_with_probe();
+    probe.sidechain_inputs.store(1, Ordering::SeqCst);
+    let vox = engine.add_chain("Lead Vox", 1);
+    engine.set_chain_input(vox, Some(0)).unwrap();
+    engine.set_chain_output(vox, Some(0)).unwrap();
+    let trim = engine
+        .add_plugin(vox, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    engine
+        .set_param(trim, gain::GAIN, gain::db_to_normalized(-6.0))
+        .unwrap();
+    let keyed = engine.add_plugin(vox, None, &probe_descriptor()).unwrap();
+    engine
+        .set_sidechain(keyed, Some(SidechainSource::Hardware(1)))
+        .unwrap();
+    engine.set_bypass(keyed, true).unwrap();
+    engine.set_chain_input_gain_db(vox, 3.0).unwrap();
+    engine.set_chain_output_gain_db(vox, -2.0).unwrap();
+    let after = engine.add_chain("Keys", 2);
+    // A plugin elsewhere keyed from the original.
+    let ducking = engine.add_plugin(after, None, &probe_descriptor()).unwrap();
+    engine
+        .set_sidechain(ducking, Some(SidechainSource::Chain(vox)))
+        .unwrap();
+    let snapshot = engine.capture_snapshot("Verse");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    let (copy, warnings) = engine.duplicate_chain(vox).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let order: Vec<_> = engine.chains().iter().map(|c| c.id()).collect();
+    assert_eq!(order, [vox, copy, after], "right after the original");
+
+    let original = engine.chain(vox).unwrap();
+    let c = engine.chain(copy).unwrap();
+    assert_eq!(c.name(), "Lead Vox copy");
+    assert_eq!(c.channels(), 1);
+    assert_eq!(c.input_gain_db(), 3.0);
+    assert_eq!(c.output_gain_db(), -2.0);
+    assert!(c.mute(), "the copy starts muted");
+    assert!(!original.mute());
+    // The same plugins, with their own ids, settings and bypass.
+    assert_eq!(c.slots().len(), 2);
+    let (copied_trim, copied_probe) = (c.slots()[0].id(), c.slots()[1].id());
+    assert!(copied_trim != trim && copied_probe != keyed);
+    assert!(engine.slot(copied_trim).unwrap().is_active());
+    assert_eq!(
+        engine.param_value(copied_trim, gain::GAIN),
+        Some(gain::db_to_normalized(-6.0))
+    );
+    assert!(engine.slot(copied_probe).unwrap().bypass());
+    // Fed from the same input, playing to the same output, keyed the same.
+    assert_eq!(engine.chain_input(copy), HardwarePatch::Consecutive(0));
+    assert_eq!(engine.chain_output(copy), HardwarePatch::Consecutive(0));
+    assert_eq!(
+        engine.sidechain(copied_probe),
+        SidechainPatch::From(SidechainSource::Hardware(1))
+    );
+    // ...and switched on with its sidechain from the start.
+    assert_eq!(probe.last_sidechain.load(Ordering::SeqCst), 1);
+    // A plugin elsewhere that the original keys keeps its one key.
+    assert_eq!(
+        engine.sidechain(ducking),
+        SidechainPatch::From(SidechainSource::Chain(vox))
+    );
+
+    // Muted, nothing changes in what is heard.
+    let out = run(&mut rt, 1.0, 40);
+    assert_level(&out[0], db_to_gain(3.0 - 6.0 - 2.0));
+    // Unmuted, it doubles the original exactly.
+    engine.set_chain_mute(copy, false).unwrap();
+    let out = run(&mut rt, 1.0, 40);
+    assert_level(&out[0], 2.0 * db_to_gain(3.0 - 6.0 - 2.0));
+
+    // Snapshots from before leave the copy alone.
+    engine.set_chain_mute(copy, true).unwrap();
+    engine.recall_snapshot(snapshot).unwrap();
+    assert!(engine.chain(copy).unwrap().mute());
+
+    // A second copy gets a name of its own, and both survive a save.
+    let (second, _) = engine.duplicate_chain(vox).unwrap();
+    assert_eq!(engine.chain(second).unwrap().name(), "Lead Vox copy 2");
+    let session = engine.to_session();
+    assert_eq!(session.chains.len(), 4);
+    drop(rt);
+    engine.stop().unwrap();
+}
+
+#[test]
+fn a_chain_with_a_missing_plugin_duplicates_with_its_saved_settings() {
+    let mut engine = engine();
+    let chain = engine.add_chain("Odd", 2);
+    engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    // Reopened where the probe is not installed: it is a placeholder that
+    // keeps its saved state.
+    let json = engine.to_session().to_json().unwrap();
+    let mut elsewhere = Engine::new(Box::new(BuiltinLoader));
+    elsewhere.load_session(Session::from_json(&json).unwrap());
+    let (copy, warnings) = elsewhere.duplicate_chain(chain).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let slot = &elsewhere.chain(copy).unwrap().slots()[0];
+    assert!(!slot.is_loaded());
+    let saved = elsewhere.to_session();
+    let original_state = &saved.chains[0].slots[0].state;
+    let copied_state = &saved.chains[1].slots[0].state;
+    assert!(original_state.is_some());
+    assert_eq!(original_state, copied_state);
+
+    assert!(matches!(
+        elsewhere.duplicate_chain(ChainId(9999)),
+        Err(EngineError::NoSuchChain(_))
+    ));
+}

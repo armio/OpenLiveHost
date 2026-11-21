@@ -2575,44 +2575,46 @@ impl Engine {
     // --- sessions -------------------------------------------------------------
 
     /// Capture the complete session, including the state of every plugin.
+    /// A chain as a session stores it: its settings, and each plugin with
+    /// its complete state.
+    fn chain_state(chain: &mut Chain) -> ChainState {
+        ChainState {
+            id: chain.id,
+            name: chain.name.clone(),
+            channels: chain.channels as u32,
+            input_gain_db: chain.input_gain_db,
+            output_gain_db: chain.output_gain_db,
+            mute: chain.mute,
+            bypass: chain.bypass,
+            snapshot_safe: chain.snapshot_safe,
+            slots: chain
+                .slots
+                .iter_mut()
+                .map(|slot| {
+                    let state = match slot.instance.as_mut() {
+                        Some(instance) => match instance.save_state() {
+                            Ok(data) => Some(data),
+                            Err(err) => {
+                                log::warn!("{}: state not saved: {err}", slot.descriptor.name);
+                                slot.saved_state.clone()
+                            }
+                        },
+                        None => slot.saved_state.clone(),
+                    };
+                    SlotState {
+                        id: slot.id,
+                        plugin: slot.descriptor.clone(),
+                        bypass: slot.bypass,
+                        snapshot_safe: slot.snapshot_safe,
+                        state: state.map(Blob),
+                    }
+                })
+                .collect(),
+        }
+    }
+
     pub fn to_session(&mut self) -> Session {
-        let chains = self
-            .chains
-            .iter_mut()
-            .map(|chain| ChainState {
-                id: chain.id,
-                name: chain.name.clone(),
-                channels: chain.channels as u32,
-                input_gain_db: chain.input_gain_db,
-                output_gain_db: chain.output_gain_db,
-                mute: chain.mute,
-                bypass: chain.bypass,
-                snapshot_safe: chain.snapshot_safe,
-                slots: chain
-                    .slots
-                    .iter_mut()
-                    .map(|slot| {
-                        let state = match slot.instance.as_mut() {
-                            Some(instance) => match instance.save_state() {
-                                Ok(data) => Some(data),
-                                Err(err) => {
-                                    log::warn!("{}: state not saved: {err}", slot.descriptor.name);
-                                    slot.saved_state.clone()
-                                }
-                            },
-                            None => slot.saved_state.clone(),
-                        };
-                        SlotState {
-                            id: slot.id,
-                            plugin: slot.descriptor.clone(),
-                            bypass: slot.bypass,
-                            snapshot_safe: slot.snapshot_safe,
-                            state: state.map(Blob),
-                        }
-                    })
-                    .collect(),
-            })
-            .collect();
+        let chains = self.chains.iter_mut().map(Self::chain_state).collect();
         Session {
             version: SESSION_VERSION,
             name: self.name.clone(),
@@ -2626,6 +2628,165 @@ impl Engine {
             midi_mappings: self.mappings.clone(),
             next_id: self.next_id,
         }
+    }
+
+    /// Make a chain from its stored state: its plugins are instantiated,
+    /// given their saved state and, while audio runs, activated (with their
+    /// sidechain if `keyed` lists them). A plugin that cannot be loaded keeps
+    /// its saved state for when it can.
+    fn build_chain(
+        &mut self,
+        cs: ChainState,
+        keyed: &HashSet<SlotId>,
+        warnings: &mut Vec<String>,
+    ) -> Chain {
+        let mut chain = Chain {
+            id: cs.id,
+            name: cs.name,
+            channels: (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS),
+            input_gain_db: if cs.input_gain_db.is_finite() {
+                clamp_gain_db(cs.input_gain_db)
+            } else {
+                0.0
+            },
+            output_gain_db: if cs.output_gain_db.is_finite() {
+                clamp_gain_db(cs.output_gain_db)
+            } else {
+                0.0
+            },
+            mute: cs.mute,
+            bypass: cs.bypass,
+            snapshot_safe: cs.snapshot_safe,
+            slots: Vec::with_capacity(cs.slots.len()),
+            shared: None,
+        };
+        if let Some(config) = self.config {
+            chain.make_shared(&config);
+        }
+        for ss in cs.slots {
+            let mut slot = Slot::new(ss.id, ss.plugin.clone());
+            slot.bypass = ss.bypass;
+            slot.snapshot_safe = ss.snapshot_safe;
+            match self.loader.instantiate(&ss.plugin) {
+                Ok(mut instance) => {
+                    if let Some(state) = &ss.state {
+                        if let Err(err) = instance.load_state(&state.0) {
+                            warnings.push(format!(
+                                "{}: saved settings could not be restored ({err})",
+                                ss.plugin.name
+                            ));
+                        }
+                    }
+                    slot.instance = Some(instance);
+                    slot.probe_sidechain(chain.channels);
+                    if let Some(config) = self.config {
+                        slot.activate(chain.channels, &config, keyed.contains(&slot.id));
+                        if let Some(err) = &slot.error {
+                            warnings.push(format!("{}: {err}", ss.plugin.name));
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!("{}: {err}", ss.plugin.name));
+                    slot.error = Some(err.to_string());
+                    slot.saved_state = ss.state.map(|b| b.0);
+                }
+            }
+            chain.slots.push(slot);
+        }
+        chain
+    }
+
+    /// Make a copy of a chain, right after it: the same width, gains and
+    /// bypass, the same plugins with their complete state, fed from the same
+    /// places and playing to the same places, its plugins keyed from the same
+    /// sources. The copy starts **muted**, so making one never changes what
+    /// is heard. Snapshots and MIDI controls leave it alone until they are
+    /// told about it. Returns the copy and anything that did not copy
+    /// cleanly.
+    pub fn duplicate_chain(&mut self, id: ChainId) -> Result<(ChainId, Vec<String>), EngineError> {
+        let index = self.chain_index(id)?;
+        let mut state = Self::chain_state(&mut self.chains[index]);
+        let copy = ChainId(self.alloc_id());
+        state.id = copy;
+        state.name = self.copy_name(&state.name);
+        state.mute = true;
+        let mut slots: HashMap<SlotId, SlotId> = HashMap::new();
+        for slot in &mut state.slots {
+            let new = SlotId(self.alloc_id());
+            slots.insert(slot.id, new);
+            slot.id = new;
+        }
+
+        // Every route that touches the chain, or one of its plugins'
+        // sidechains, again for the copy; but not the original keying
+        // plugins elsewhere.
+        let routes: Vec<Route> = self
+            .routes
+            .iter()
+            .filter_map(|r| {
+                let from = match r.from {
+                    Source::Chain { chain, channel } if chain == id => Source::Chain {
+                        chain: copy,
+                        channel,
+                    },
+                    other => other,
+                };
+                let to = match r.to {
+                    Dest::Chain { chain, channel } if chain == id => Dest::Chain {
+                        chain: copy,
+                        channel,
+                    },
+                    Dest::Sidechain { slot, channel } => match slots.get(&slot) {
+                        Some(new) => Dest::Sidechain {
+                            slot: *new,
+                            channel,
+                        },
+                        // The original keying a plugin elsewhere: that
+                        // plugin keeps its one key.
+                        None => return None,
+                    },
+                    other => other,
+                };
+                ((from, to) != (r.from, r.to)).then_some(Route { from, to, ..*r })
+            })
+            .collect();
+        let keyed: HashSet<SlotId> = routes
+            .iter()
+            .filter_map(|r| match r.to {
+                Dest::Sidechain { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect();
+
+        self.begin_batch();
+        let mut warnings = Vec::new();
+        let chain = self.build_chain(state, &keyed, &mut warnings);
+        self.chains.insert(index + 1, chain);
+        for route in routes {
+            match self.validate_route(&route) {
+                Ok(()) => self.routes.push(route),
+                Err(err) => warnings.push(format!("a connection was not copied: {err}")),
+            }
+        }
+        self.sync_sidechains();
+        self.modified = true;
+        self.commit_needed = true;
+        self.end_batch();
+        Ok((copy, warnings))
+    }
+
+    /// `Lead Vox copy`, or `Lead Vox copy 2` if that is taken.
+    fn copy_name(&self, name: &str) -> String {
+        let taken = |candidate: &str| self.chains.iter().any(|c| c.name == candidate);
+        let first = format!("{name} copy");
+        if !taken(&first) {
+            return first;
+        }
+        (2..)
+            .map(|n| format!("{name} copy {n}"))
+            .find(|candidate| !taken(candidate))
+            .unwrap_or(first)
     }
 
     /// Remove everything and start an empty session.
@@ -2671,60 +2832,7 @@ impl Engine {
             .collect();
 
         for cs in session.chains {
-            let mut chain = Chain {
-                id: cs.id,
-                name: cs.name,
-                channels: (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS),
-                input_gain_db: if cs.input_gain_db.is_finite() {
-                    clamp_gain_db(cs.input_gain_db)
-                } else {
-                    0.0
-                },
-                output_gain_db: if cs.output_gain_db.is_finite() {
-                    clamp_gain_db(cs.output_gain_db)
-                } else {
-                    0.0
-                },
-                mute: cs.mute,
-                bypass: cs.bypass,
-                snapshot_safe: cs.snapshot_safe,
-                slots: Vec::with_capacity(cs.slots.len()),
-                shared: None,
-            };
-            if let Some(config) = self.config {
-                chain.make_shared(&config);
-            }
-            for ss in cs.slots {
-                let mut slot = Slot::new(ss.id, ss.plugin.clone());
-                slot.bypass = ss.bypass;
-                slot.snapshot_safe = ss.snapshot_safe;
-                match self.loader.instantiate(&ss.plugin) {
-                    Ok(mut instance) => {
-                        if let Some(state) = &ss.state {
-                            if let Err(err) = instance.load_state(&state.0) {
-                                warnings.push(format!(
-                                    "{}: saved settings could not be restored ({err})",
-                                    ss.plugin.name
-                                ));
-                            }
-                        }
-                        slot.instance = Some(instance);
-                        slot.probe_sidechain(chain.channels);
-                        if let Some(config) = self.config {
-                            slot.activate(chain.channels, &config, keyed.contains(&slot.id));
-                            if let Some(err) = &slot.error {
-                                warnings.push(format!("{}: {err}", ss.plugin.name));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warnings.push(format!("{}: {err}", ss.plugin.name));
-                        slot.error = Some(err.to_string());
-                        slot.saved_state = ss.state.map(|b| b.0);
-                    }
-                }
-                chain.slots.push(slot);
-            }
+            let chain = self.build_chain(cs, &keyed, &mut warnings);
             self.chains.push(chain);
         }
 
