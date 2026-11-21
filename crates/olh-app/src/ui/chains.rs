@@ -410,10 +410,12 @@ fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
         if hardware.round_trip_ms > 0.0 && rate > 0.0 {
             let after = f64::from(chain.timing.output) / rate * 1000.0;
             ui.label(format!(
-                "With the audio device's round trip of {:.1} ms, {:.1} ms from the \
-                 microphone to the speaker.",
-                hardware.round_trip_ms,
-                hardware.round_trip_ms + after
+                "From the microphone to the speaker: {:.2} ms. The interface's input \
+                 takes {:.2}, the chains up to here {:.2}, its output {:.2}.",
+                hardware.input_ms + after + hardware.output_ms,
+                hardware.input_ms,
+                after,
+                hardware.output_ms
             ));
         }
     });

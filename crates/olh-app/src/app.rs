@@ -162,16 +162,25 @@ impl App {
 
     fn hardware(&self) -> HardwareView {
         match self.audio.info() {
-            Some(info) => HardwareView {
-                inputs: info.inputs,
-                outputs: info.outputs,
-                sample_rate: info.sample_rate,
-                round_trip_ms: if info.device_id == NULL_DEVICE_ID {
-                    0.0
-                } else {
-                    info.round_trip_ms()
-                },
-            },
+            Some(info) => {
+                let real = info.device_id != NULL_DEVICE_ID;
+                HardwareView {
+                    inputs: info.inputs,
+                    outputs: info.outputs,
+                    sample_rate: info.sample_rate,
+                    round_trip_ms: if real { info.round_trip_ms() } else { 0.0 },
+                    input_ms: if real {
+                        info.input_latency.ms(info.sample_rate)
+                    } else {
+                        0.0
+                    },
+                    output_ms: if real {
+                        info.output_latency.ms(info.sample_rate)
+                    } else {
+                        0.0
+                    },
+                }
+            }
             None => HardwareView::default(),
         }
     }

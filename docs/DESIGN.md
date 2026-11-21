@@ -190,6 +190,12 @@ is held back to line up, are in the tooltip.
 In the routing matrix, a route that latency compensation holds back has the
 delay written under its light, in milliseconds (`+0.35`).
 
+The audio interface's own latency is a readout in the header, **Latency**,
+beside the audio device: its round trip in milliseconds, or *None* with no
+device open. Its tooltip and the audio settings break it down each way in a
+table of figures (as tall as their text, not as tall as controls); the
+settings work it out for the buffer size chosen before it is applied.
+
 ### The gain module
 
 Each end of a chain is one block: what it is patched to, its gain, and the

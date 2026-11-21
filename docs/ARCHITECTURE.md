@@ -246,6 +246,14 @@ straight into the engine's buffers and written straight back. The null
 driver runs the same engine on a timer thread so that everything works on a
 machine without an interface.
 
+An interface's latency is reported each way as the driver gives it
+(`Latency`): the stream latency (where converters are reported), the
+device's own latency, its safety offset, and the buffer. Their sum is
+Apple's own reckoning of how late a sample is between the converter and
+the engine; the round trip is the two directions added. Each device in the
+list carries its figures at its current buffer size, so the interface can
+work out another buffer size before it is applied (`Latency::with_buffer`).
+
 ## The application
 
 `olh-app` is an immediate-mode interface (egui). Each frame it takes a

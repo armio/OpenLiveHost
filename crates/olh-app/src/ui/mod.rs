@@ -110,9 +110,11 @@ pub struct HardwareView {
     pub inputs: usize,
     pub outputs: usize,
     pub sample_rate: f64,
-    /// Through the audio device and back, in milliseconds; zero when no
-    /// real device is open.
+    /// Through the audio device and back, in milliseconds, and each way;
+    /// zero when no real device is open.
     pub round_trip_ms: f64,
+    pub input_ms: f64,
+    pub output_ms: f64,
 }
 
 /// Meter ballistics for one point in a chain: fast attack, smooth release,

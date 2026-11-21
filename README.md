@@ -60,6 +60,12 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   nothing buffered in between, so the round trip is whatever your interface
   and buffer size give you. Each plugin shows the latency it adds, and each
   chain the total and how late it is after the inputs.
+- **Interface latency, reported** — the header shows the audio interface's
+  round trip as its driver reports it. *Setup → Audio device* breaks it down
+  each way (converters, device, safety offset, buffer) and works out what
+  another buffer size would give before you apply it. Each chain's tooltip
+  adds it all up, from the microphone to the speaker. `olh devices` prints
+  the same breakdown.
 - **CPU timeline** — DSP load is recorded for the whole session, not just
   shown as a number: the average and the worst single block of every 100 ms,
   measured on the audio thread and kept for up to twelve hours. Dropouts,
@@ -155,8 +161,8 @@ For buses and sends, open *Setup → Routing matrix*. A plugin's sidechain is a
 destination there too, for anything the menu does not offer.
 
 The header shows the state of the rig at a glance: the audio device, the
-processor load, dropouts, MIDI inputs and the tempo. Each is a light with a
-word beside it, and each can be clicked: for the audio settings, the CPU
+interface's round-trip latency, the processor load, dropouts, MIDI inputs
+and the tempo. Each can be clicked: for the audio settings, the CPU
 timeline, to reset the dropout count, for the MIDI assignments.
 
 Removing a chain or a plugin, deleting a snapshot and replacing a session

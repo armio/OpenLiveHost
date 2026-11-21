@@ -375,6 +375,61 @@ pub fn audio_settings_window(
                     });
             });
 
+            if let Some(device) = selected {
+                let rate = draft.sample_rate.unwrap_or(device.sample_rate);
+                let buffer = draft.buffer_size.unwrap_or(device.buffer_size);
+                // What is running is what the driver reported when it
+                // started; anything else is worked out from what it reports
+                // now, with the buffer chosen above.
+                let running = stream.filter(|s| {
+                    s.device_id == device.id
+                        && s.buffer_size == buffer
+                        && (s.sample_rate - rate).abs() < 0.5
+                });
+                let (input, output) = match running {
+                    Some(s) => (s.input_latency, s.output_latency),
+                    None => (
+                        device.input_latency.with_buffer(if device.inputs > 0 {
+                            buffer
+                        } else {
+                            0
+                        }),
+                        device.output_latency.with_buffer(if device.outputs > 0 {
+                            buffer
+                        } else {
+                            0
+                        }),
+                    ),
+                };
+                let round_trip = f64::from(input.total() + output.total()) / rate.max(1.0) * 1000.0;
+                kit::section(ui, "Latency", |ui| {
+                    ui.label(
+                        RichText::new(format!("Round trip {round_trip:.2} ms"))
+                            .font(theme::mono_medium(theme::SIZE_BODY))
+                            .color(theme::INK),
+                    );
+                    ui.scope(|ui| {
+                        super::top_bar::latency_parts_grid(
+                            ui,
+                            "audio-latency",
+                            input,
+                            output,
+                            rate,
+                        );
+                    });
+                    ui.add(
+                        Label::new(kit::hint(if running.is_some() {
+                            "As the driver reports it. Plugins add to this; each chain says \
+                             how much."
+                        } else {
+                            "With the settings above, from what the driver reports now. \
+                             Plugins add to this."
+                        }))
+                        .wrap(),
+                    );
+                });
+            }
+
             ui.add(
                 Label::new(kit::hint(
                     "Input and output use the same device. To combine two devices, create \

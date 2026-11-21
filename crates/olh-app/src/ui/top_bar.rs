@@ -2,7 +2,7 @@
 //! under it, and the status bar at the bottom of the window.
 
 use eframe::egui::{self, Align, DragValue, Label, Layout, Margin, RichText, Ui};
-use olh_audio::{StreamInfo, NULL_DEVICE_ID};
+use olh_audio::{Latency, StreamInfo, NULL_DEVICE_ID};
 use olh_core::{ControlTarget, EngineStats};
 
 use super::kit::{self, Led, Pill};
@@ -86,6 +86,7 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                 kit::right_aligned(ui, "status", |ui| {
                     ui.spacing_mut().item_spacing.x = 22.0;
                     audio_block(ui, info, state);
+                    latency_block(ui, info, state);
                     cpu_light_block(ui, info, state);
                     dropouts_light(ui, info, actions);
                     if roomy {
@@ -258,6 +259,111 @@ fn audio_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
     if response.clicked() {
         state.show_audio_settings = true;
     }
+}
+
+/// The audio interface's round trip, as its driver reports it. Plugins add
+/// to it; each chain says by how much.
+fn latency_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
+    let stream = info
+        .stream
+        .filter(|s| info.stats.running && s.device_id != NULL_DEVICE_ID);
+    let word = match stream {
+        Some(stream) => format!("{:.1} ms", stream.round_trip_ms()),
+        None => "None".to_string(),
+    };
+    let spoken = format!("Interface latency: {word}");
+    let response = kit::status_block(ui, "Latency", &spoken, |ui| {
+        ui.label(
+            RichText::new(&word)
+                .font(theme::mono_medium(theme::SIZE_BODY))
+                .color(if stream.is_some() {
+                    theme::INK
+                } else {
+                    theme::INK_FAINT
+                }),
+        );
+    })
+    .on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
+        ui.label(kit::strong("Audio interface latency"));
+        match stream {
+            Some(stream) => {
+                ui.label(format!(
+                    "Round trip {:.2} ms: from the input converter to the output \
+                     converter, as the driver reports it, before any plugin.",
+                    stream.round_trip_ms()
+                ));
+                latency_table(ui, stream);
+                ui.label(kit::hint(
+                    "Plugins add to this: each chain says how much under its plugins.",
+                ));
+            }
+            None => {
+                ui.label("No audio device is open.");
+            }
+        }
+        ui.label(kit::hint("Click for the audio device settings"));
+    });
+    if response.clicked() {
+        state.show_audio_settings = true;
+    }
+}
+
+/// What makes up an interface's latency each way, in milliseconds.
+pub fn latency_table(ui: &mut Ui, stream: &StreamInfo) {
+    latency_parts_grid(
+        ui,
+        "latency-parts",
+        stream.input_latency,
+        stream.output_latency,
+        stream.sample_rate,
+    );
+}
+
+/// The parts of an interface's latency, in and out, in milliseconds.
+pub fn latency_parts_grid(
+    ui: &mut Ui,
+    id: &str,
+    input: Latency,
+    output: Latency,
+    sample_rate: f64,
+) {
+    let ms = |frames: u32| -> String {
+        if sample_rate > 0.0 {
+            format!("{:.2}", f64::from(frames) / sample_rate * 1000.0)
+        } else {
+            format!("{frames} smp")
+        }
+    };
+    // Figures to read, not controls to press: as tall as their text.
+    ui.spacing_mut().interact_size.y = 0.0;
+    egui::Grid::new(id)
+        .num_columns(3)
+        .spacing([18.0, 3.0])
+        .show(ui, |ui| {
+            ui.label(kit::caption("ms"));
+            ui.label(kit::caption("In"));
+            ui.label(kit::caption("Out"));
+            ui.end_row();
+            for (name, get) in [
+                (
+                    "Converters",
+                    (|l: &Latency| l.converter) as fn(&Latency) -> u32,
+                ),
+                ("Device", |l| l.device),
+                ("Safety offset", |l| l.safety_offset),
+                ("Buffer", |l| l.buffer),
+            ] {
+                ui.label(RichText::new(name).color(theme::INK_SOFT));
+                ui.label(kit::figure(ms(get(&input))));
+                ui.label(kit::figure(ms(get(&output))));
+                ui.end_row();
+            }
+            ui.label(kit::strong("Total"));
+            ui.label(kit::figure(ms(input.total())).color(theme::INK));
+            ui.label(kit::figure(ms(output.total())).color(theme::INK));
+            ui.end_row();
+        });
 }
 
 fn cpu_light_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
@@ -443,8 +549,14 @@ mod tests {
             buffer_size: 512,
             inputs: 2,
             outputs: 2,
-            input_latency: 512,
-            output_latency: 512,
+            input_latency: Latency {
+                buffer: 512,
+                ..Latency::default()
+            },
+            output_latency: Latency {
+                buffer: 512,
+                ..Latency::default()
+            },
         }
     }
 
