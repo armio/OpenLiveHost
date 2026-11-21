@@ -56,6 +56,8 @@ pub fn prepare(request: &StreamRequest) -> (StreamInfo, Prepared) {
     let info = StreamInfo {
         device_id: NULL_DEVICE_ID.to_string(),
         device_name: NAME.to_string(),
+        input_device: None,
+        output_device: None,
         sample_rate,
         buffer_size,
         inputs: CHANNELS,

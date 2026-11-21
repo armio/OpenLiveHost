@@ -2,10 +2,12 @@
 //!
 //! Audio device and MIDI I/O for OpenLiveHost.
 //!
-//! * macOS: a native CoreAudio backend that runs input and output of one
-//!   device in a **single** HAL IOProc. Duplex in one callback means no
-//!   intermediate buffering between capture and playback — the lowest
-//!   round-trip latency the hardware offers.
+//! * macOS: a native CoreAudio backend that runs input and output in a
+//!   **single** HAL IOProc. Duplex in one callback means no intermediate
+//!   buffering between capture and playback — the lowest round-trip latency
+//!   the hardware offers. Input and output can be different devices: they
+//!   are then combined in a private aggregate device, clocked by the output,
+//!   and still run in one callback.
 //! * everywhere: a null driver that runs the engine against a clock, so
 //!   sessions can be built and plugins edited without an interface.
 //!
@@ -107,20 +109,63 @@ impl Latency {
 /// What to open and how.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StreamRequest {
-    /// Device id from [`devices`]; `None` picks the system default output
-    /// device (or the null driver if there is none).
-    pub device: Option<String>,
+    /// The device the inputs come from: an id from [`devices`],
+    /// [`NULL_DEVICE_ID`] for no inputs, or `None` for the system's default
+    /// input.
+    pub input: Option<String>,
+    /// The device the outputs go to, the same way: [`NULL_DEVICE_ID`] for no
+    /// outputs, `None` for the system's default output. With neither a
+    /// device, the null driver runs the session against a clock.
+    pub output: Option<String>,
     /// `None` keeps the device's current rate.
     pub sample_rate: Option<f64>,
     /// `None` keeps the device's current buffer size.
     pub buffer_size: Option<u32>,
 }
 
+impl StreamRequest {
+    /// One device for both directions.
+    pub fn device(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            input: Some(id.clone()),
+            output: Some(id),
+            ..Self::default()
+        }
+    }
+
+    /// Neither direction has a device: the null driver.
+    pub fn is_null(&self) -> bool {
+        self.input.as_deref() == Some(NULL_DEVICE_ID)
+            && self.output.as_deref() == Some(NULL_DEVICE_ID)
+    }
+
+    /// Whether a particular device was asked for, rather than the system's
+    /// defaults.
+    pub fn names_a_device(&self) -> bool {
+        [&self.input, &self.output]
+            .into_iter()
+            .any(|d| d.as_deref().is_some_and(|id| id != NULL_DEVICE_ID))
+    }
+}
+
+/// One of the devices a stream uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceRef {
+    pub id: String,
+    pub name: String,
+}
+
 /// The configuration a stream actually runs with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamInfo {
+    /// What runs: one device's id, or both ids for two devices.
     pub device_id: String,
+    /// What runs, in words: a device's name, or `Input → Output`.
     pub device_name: String,
+    /// The device each direction uses, if any.
+    pub input_device: Option<DeviceRef>,
+    pub output_device: Option<DeviceRef>,
     pub sample_rate: f64,
     /// Frames per device callback.
     pub buffer_size: u32,
@@ -219,7 +264,7 @@ fn hardware_devices() -> Vec<DeviceInfo> {
 
 /// Configure a device for the request. Nothing is running yet.
 pub fn prepare(request: &StreamRequest) -> Result<PreparedStream, AudioError> {
-    if request.device.as_deref() == Some(NULL_DEVICE_ID) {
+    if request.is_null() {
         return Ok(prepare_null(request));
     }
     #[cfg(target_os = "macos")]
@@ -230,7 +275,7 @@ pub fn prepare(request: &StreamRequest) -> Result<PreparedStream, AudioError> {
                 kind: PreparedKind::CoreAudio(prepared),
             }),
             // No default device at all (a headless machine): run on the clock.
-            Err(AudioError::DeviceNotFound(_)) if request.device.is_none() => {
+            Err(AudioError::DeviceNotFound(_)) if !request.names_a_device() => {
                 Ok(prepare_null(request))
             }
             Err(err) => Err(err),
@@ -238,7 +283,11 @@ pub fn prepare(request: &StreamRequest) -> Result<PreparedStream, AudioError> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        match &request.device {
+        let named = [&request.input, &request.output]
+            .into_iter()
+            .flatten()
+            .find(|id| id.as_str() != NULL_DEVICE_ID);
+        match named {
             None => Ok(prepare_null(request)),
             Some(id) => Err(AudioError::DeviceNotFound(id.clone())),
         }
@@ -276,6 +325,8 @@ mod tests {
         let info = StreamInfo {
             device_id: "x".into(),
             device_name: "X".into(),
+            input_device: None,
+            output_device: None,
             sample_rate: 48_000.0,
             buffer_size: 128,
             inputs: 2,
@@ -289,5 +340,50 @@ mod tests {
         };
         assert_eq!(info.round_trip(), 368);
         assert!((info.round_trip_ms() - 368.0 / 48.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_request_says_which_device_each_way() {
+        let both = StreamRequest::device("scarlett");
+        assert_eq!(both.input.as_deref(), Some("scarlett"));
+        assert_eq!(both.output.as_deref(), Some("scarlett"));
+        assert!(both.names_a_device());
+        // Neither: the null driver.
+        let none = StreamRequest::device(NULL_DEVICE_ID);
+        assert!(none.is_null() && !none.names_a_device());
+        // The system's defaults name no device, and are not the null driver.
+        let defaults = StreamRequest::default();
+        assert!(!defaults.is_null() && !defaults.names_a_device());
+        // An input and no output.
+        let input_only = StreamRequest {
+            input: Some("mic".into()),
+            output: Some(NULL_DEVICE_ID.into()),
+            ..StreamRequest::default()
+        };
+        assert!(!input_only.is_null() && input_only.names_a_device());
+    }
+
+    #[test]
+    fn the_null_driver_is_what_runs_with_no_device_either_way() {
+        let prepared = prepare(&StreamRequest::device(NULL_DEVICE_ID)).unwrap();
+        assert_eq!(prepared.info().device_id, NULL_DEVICE_ID);
+        // Off macOS there is nothing else to open; a named device is an
+        // error rather than a silent fallback.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let missing = StreamRequest {
+                input: Some(NULL_DEVICE_ID.into()),
+                output: Some("scarlett".into()),
+                ..StreamRequest::default()
+            };
+            assert!(matches!(
+                prepare(&missing),
+                Err(AudioError::DeviceNotFound(id)) if id == "scarlett"
+            ));
+            assert_eq!(
+                prepare(&StreamRequest::default()).unwrap().info().device_id,
+                NULL_DEVICE_ID
+            );
+        }
     }
 }

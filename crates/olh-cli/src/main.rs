@@ -44,11 +44,17 @@ enum Command {
     /// Run a session without the graphical interface
     Run {
         session: PathBuf,
-        /// Audio device id from `olh devices` (default: system output)
-        #[arg(long)]
+        /// Audio device id from `olh devices`, for both inputs and outputs
+        #[arg(long, conflicts_with_all = ["input", "output"])]
         device: Option<String>,
+        /// Device for the inputs (default: the system's input; `null` for none)
+        #[arg(long)]
+        input: Option<String>,
+        /// Device for the outputs (default: the system's output; `null` for none)
+        #[arg(long)]
+        output: Option<String>,
         /// Run on the clock without an audio device
-        #[arg(long, conflicts_with = "device")]
+        #[arg(long, conflicts_with_all = ["device", "input", "output"])]
         null_audio: bool,
         /// Sample rate in Hz (default: the device's current rate)
         #[arg(long)]
@@ -81,23 +87,32 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Run {
             session,
             device,
+            input,
+            output,
             null_audio,
             rate,
             buffer,
             seconds,
-        } => run(
-            &session,
-            StreamRequest {
-                device: if null_audio {
-                    Some(NULL_DEVICE_ID.to_string())
-                } else {
-                    device
+        } => {
+            let (input, output) = match (null_audio, device) {
+                (true, _) => (
+                    Some(NULL_DEVICE_ID.to_string()),
+                    Some(NULL_DEVICE_ID.to_string()),
+                ),
+                (false, Some(device)) => (Some(device.clone()), Some(device)),
+                (false, None) => (input, output),
+            };
+            run(
+                &session,
+                StreamRequest {
+                    input,
+                    output,
+                    sample_rate: rate,
+                    buffer_size: buffer,
                 },
-                sample_rate: rate,
-                buffer_size: buffer,
-            },
-            seconds,
-        ),
+                seconds,
+            )
+        }
     }
 }
 

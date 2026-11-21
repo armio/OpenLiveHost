@@ -26,9 +26,9 @@ fn engine_runs_on_the_null_driver() {
     engine.set_param(slot, tone::ENABLED, 1.0).unwrap();
 
     let prepared = prepare(&StreamRequest {
-        device: Some(NULL_DEVICE_ID.into()),
         sample_rate: Some(44_100.0),
         buffer_size: Some(64),
+        ..StreamRequest::device(NULL_DEVICE_ID)
     })
     .unwrap();
     let info = prepared.info().clone();
@@ -77,21 +77,33 @@ fn engine_runs_on_the_null_driver() {
 
 #[test]
 fn unknown_devices_are_an_error() {
-    let err = prepare(&StreamRequest {
-        device: Some("no-such-device".into()),
-        ..StreamRequest::default()
-    })
-    .err()
-    .expect("must fail");
+    let err = prepare(&StreamRequest::device("no-such-device"))
+        .err()
+        .expect("must fail");
     assert!(err.to_string().contains("no-such-device"), "{err}");
+    // Either direction alone is enough to fail: nothing silently stands in.
+    for request in [
+        StreamRequest {
+            input: Some("no-such-input".into()),
+            output: Some(NULL_DEVICE_ID.into()),
+            ..StreamRequest::default()
+        },
+        StreamRequest {
+            input: Some(NULL_DEVICE_ID.into()),
+            output: Some("no-such-output".into()),
+            ..StreamRequest::default()
+        },
+    ] {
+        assert!(prepare(&request).is_err(), "{request:?}");
+    }
 }
 
 #[test]
 fn odd_requests_are_clamped() {
     let prepared = prepare(&StreamRequest {
-        device: Some(NULL_DEVICE_ID.into()),
         sample_rate: Some(f64::NAN),
         buffer_size: Some(1),
+        ..StreamRequest::device(NULL_DEVICE_ID)
     })
     .unwrap();
     assert_eq!(prepared.info().sample_rate, 48_000.0);
