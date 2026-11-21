@@ -166,6 +166,7 @@ mod tests {
             path: Default::default(),
             is_instrument: false,
             widths: None,
+            widens: None,
         };
         let err = HostLoader::new().instantiate(&descriptor).err().unwrap();
         assert!(err.to_string().contains("macOS"), "{err}");

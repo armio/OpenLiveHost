@@ -133,12 +133,41 @@ pub fn choose_channels(
     chain_channels: usize,
     has_input: bool,
 ) -> Option<(usize, usize)> {
+    choose_layout(supported, chain_channels, chain_channels, has_input)
+}
+
+/// Like [`choose_channels`] for `input_channels` in and `chain_channels`
+/// out: one in for the plugin that widens a mono-in chain. A plugin with no
+/// input has none either way.
+pub fn choose_layout(
+    supported: &[(i16, i16)],
+    input_channels: usize,
+    chain_channels: usize,
+    has_input: bool,
+) -> Option<(usize, usize)> {
     let (inputs, outputs) = layout_for(chain_channels, has_input);
+    let inputs = if has_input {
+        input_channels.clamp(1, inputs)
+    } else {
+        0
+    };
     (supported.is_empty()
         || supported
             .iter()
             .any(|e| config_matches(*e, inputs, outputs)))
     .then_some((inputs, outputs))
+}
+
+/// Whether a plugin's published list allows one channel in and two out;
+/// `None` if it did not publish one. A plugin with no input never does.
+pub fn widens_from_supported(supported: &[(i16, i16)], has_input: bool) -> Option<bool> {
+    if !has_input {
+        return Some(false);
+    }
+    if supported.is_empty() {
+        return None;
+    }
+    Some(supported.iter().any(|e| config_matches(*e, 1, 2)))
 }
 
 /// The chain widths a plugin's published list allows; `None` if it did not
@@ -241,6 +270,21 @@ mod tests {
         // No published list: the chain's width is worth trying.
         assert_eq!(choose_channels(&[], 4, true), Some((4, 4)));
         assert_eq!(choose_channels(&[], 4, false), Some((0, 4)));
+    }
+
+    #[test]
+    fn mono_in_stereo_out_is_one_published_layout_among_others() {
+        // A mono-to-stereo reverb, a symmetric effect, one that takes
+        // anything, and an instrument.
+        assert_eq!(widens_from_supported(&[(1, 2), (2, 2)], true), Some(true));
+        assert_eq!(widens_from_supported(&[(-1, -1)], true), Some(false));
+        assert_eq!(widens_from_supported(&[(-1, -2)], true), Some(true));
+        assert_eq!(widens_from_supported(&[(0, 2)], false), Some(false));
+        assert_eq!(widens_from_supported(&[], true), None);
+        assert_eq!(choose_layout(&[(1, 2), (2, 2)], 1, 2, true), Some((1, 2)));
+        assert_eq!(choose_layout(&[(-1, -1)], 1, 2, true), None);
+        // An instrument at the stereo point still has no input.
+        assert_eq!(choose_layout(&[(0, 2)], 1, 2, false), Some((0, 2)));
     }
 
     #[test]

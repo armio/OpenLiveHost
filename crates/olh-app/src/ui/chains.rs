@@ -1797,6 +1797,7 @@ mod tests {
             path: Default::default(),
             is_instrument: false,
             widths: None,
+            widens: None,
         }
     }
 

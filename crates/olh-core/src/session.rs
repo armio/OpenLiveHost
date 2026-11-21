@@ -148,6 +148,14 @@ pub struct ChainState {
     pub id: ChainId,
     pub name: String,
     pub channels: u32,
+    /// Channels of its input when fewer than `channels`: 1 for a mono in,
+    /// stereo out chain. Absent: as wide in as out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_channels: Option<u32>,
+    /// Where a mono-in chain becomes as wide as its output: this plugin, or
+    /// its output if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stereo_from: Option<SlotId>,
     /// Gain applied before the first plugin.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub input_gain_db: f32,
@@ -371,6 +379,8 @@ mod tests {
                 id: ChainId(1),
                 name: "Lead Vox".into(),
                 channels: 1,
+                input_channels: None,
+                stereo_from: None,
                 input_gain_db: 6.0,
                 output_gain_db: -3.0,
                 mute: false,
@@ -388,6 +398,7 @@ mod tests {
                         path: Default::default(),
                         is_instrument: false,
                         widths: None,
+                        widens: None,
                     },
                     bypass: true,
                     snapshot_safe: false,

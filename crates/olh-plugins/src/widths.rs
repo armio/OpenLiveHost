@@ -126,6 +126,7 @@ mod tests {
             path: PathBuf::new(),
             is_instrument: false,
             widths: None,
+            widens: None,
         }
     }
 

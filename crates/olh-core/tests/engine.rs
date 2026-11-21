@@ -229,6 +229,7 @@ fn probe_descriptor() -> PluginDescriptor {
         path: Default::default(),
         is_instrument: false,
         widths: None,
+        widens: None,
     }
 }
 
@@ -2950,7 +2951,7 @@ fn a_session_with_a_plugin_on_the_wrong_width_opens_with_it_not_running() {
     assert_eq!(
         warnings,
         vec![
-            "Probe on Surround is not running: it is stereo only, and Surround has 8 channels"
+            "Probe on Surround is not running: it is stereo only, and the chain has 8 channels"
                 .to_string()
         ]
     );
@@ -2958,7 +2959,7 @@ fn a_session_with_a_plugin_on_the_wrong_width_opens_with_it_not_running() {
     assert!(slot.is_loaded());
     assert_eq!(
         slot.error(),
-        Some("Not running: it is stereo only, and this chain has 8 channels")
+        Some("Not running: it is stereo only, and the chain has 8 channels")
     );
     // Starting audio does not run it either, and saving keeps it.
     let _rt = engine.start(config(2, 2)).unwrap();

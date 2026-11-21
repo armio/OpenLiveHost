@@ -394,8 +394,9 @@ mod tests {
 
     fn chain(sources: &[MixSourceKind]) -> GraphChain {
         GraphChain {
-            shared: ChainShared::new(1, 64, 1.0, 1.0, false, false),
+            shared: ChainShared::new(1, 1, 64, 1.0, 1.0, false, false),
             slots: Vec::new(),
+            mono_slots: 0,
             inputs: vec![sources.iter().map(|k| MixSource::direct(*k, 1.0)).collect()],
             history: None,
         }

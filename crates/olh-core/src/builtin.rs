@@ -100,6 +100,7 @@ fn descriptor_of(spec: &BuiltinSpec) -> PluginDescriptor {
         is_instrument: false,
         // Every built-in works on the chain's own buffer, at any width.
         widths: Some(Widths::ANY),
+        widens: Some(false),
     }
 }
 
@@ -174,6 +175,10 @@ impl PluginInstance for BuiltinInstance {
 
     fn channel_widths(&mut self) -> Option<Widths> {
         Some(Widths::ANY)
+    }
+
+    fn widens(&mut self) -> Option<bool> {
+        Some(false)
     }
 
     fn sidechain_channels(&mut self, channels: usize) -> usize {
@@ -915,6 +920,7 @@ mod tests {
             sample_rate: 48_000.0,
             max_block: 256,
             channels,
+            input_channels: channels,
             sidechain_channels: 0,
         }
     }
@@ -1016,6 +1022,7 @@ mod tests {
         let mut proc = inst
             .activate(&ActivateConfig {
                 sidechain_channels: 1,
+input_channels: 1,
                 ..config(2)
             })
             .unwrap();

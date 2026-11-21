@@ -44,6 +44,7 @@ mod macos {
             path: Default::default(),
             is_instrument: false,
             widths: None,
+            widens: None,
         }
     }
 
@@ -53,6 +54,7 @@ mod macos {
                 sample_rate: 48_000.0,
                 max_block: 256,
                 channels: 2,
+                input_channels: 2,
                 sidechain_channels: 0,
             })
             .expect("activate");

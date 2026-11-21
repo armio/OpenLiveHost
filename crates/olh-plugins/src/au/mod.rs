@@ -181,6 +181,7 @@ unsafe fn describe(component: AudioComponent) -> Option<PluginDescriptor> {
         path: Default::default(),
         is_instrument: description.componentType == TYPE_INSTRUMENT,
         widths: None,
+        widens: None,
     })
 }
 
