@@ -9,7 +9,7 @@ use olh_core::util::{
     gain_db_to_position, gain_to_db, position_to_gain_db, GAIN_MAX_DB, GAIN_MIN_DB,
 };
 
-use super::kit::{self, Icon, Led, Pill};
+use super::kit::{self, Icon, Pill};
 use super::theme;
 
 /// Bottom and top of the meter scale in dBFS.
@@ -446,30 +446,91 @@ fn step(ui: &mut Ui, label: &str) -> Response {
     )
 }
 
-/// A light that is also a switch: the plugin's power button. `name` says
-/// what pressing it does. The light is small; what is pressed is a fingertip
-/// across.
-pub fn light_button(ui: &mut Ui, light: Led, name: &str) -> Response {
+/// What a plugin's power button shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    /// In the signal path: the symbol is lit.
+    On,
+    /// Bypassed: the symbol is unlit.
+    Bypassed,
+    /// Being restarted: unlit and faint.
+    Pending,
+    /// Missing or not running: the symbol is red.
+    Fault,
+}
+
+/// A plugin's power button: the bypass switch. `name` says what pressing it
+/// does. The button is drawn as a recessed disc so it reads as something to
+/// press; what is pressed is a fingertip across.
+pub fn power_button(ui: &mut Ui, power: Power, name: &str) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(theme::TOUCH, theme::TOUCH), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let on = power == Power::On;
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, true, on, name));
     if ui.is_rect_visible(rect) {
-        let disc = kit::ICON_DISC / 2.0;
-        if response.is_pointer_button_down_on() {
-            ui.painter().circle_filled(rect.center(), disc, theme::RING);
+        let painter = ui.painter();
+        let center = rect.center();
+        let disc = POWER_DISC / 2.0;
+        let fill = if response.is_pointer_button_down_on() {
+            theme::RING
         } else if response.hovered() {
-            ui.painter()
-                .circle_filled(rect.center(), disc, theme::ROW_HOVER);
+            theme::ROW_HOVER
+        } else {
+            theme::WELL
+        };
+        painter.circle_filled(center, disc, fill);
+        let color = match power {
+            Power::On => theme::SIGNAL,
+            Power::Bypassed => theme::INK_QUIET,
+            Power::Pending => theme::INK_FAINT,
+            Power::Fault => theme::ALERT,
+        };
+        if on {
+            // Lit, like a light.
+            painter.circle_filled(center, disc - 3.0, theme::SIGNAL.gamma_multiply(0.10));
         }
+        paint_power_symbol(painter, center, 6.0, Stroke::new(2.0, color));
         if response.has_focus() {
-            ui.painter()
-                .circle_stroke(rect.center(), disc, Stroke::new(1.5, theme::SIGNAL));
+            painter.circle_stroke(center, disc + 2.5, Stroke::new(1.5, theme::SIGNAL));
         }
-        kit::paint_led(ui, rect.center(), light);
     }
     response
         .on_hover_text(name)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Width of the disc a power button shows.
+const POWER_DISC: f32 = 30.0;
+
+/// The power symbol: a ring open at the top, and a stroke through the gap.
+pub fn paint_power_symbol(painter: &Painter, center: egui::Pos2, radius: f32, stroke: Stroke) {
+    let points: Vec<egui::Pos2> = (0..=24)
+        .map(|i| {
+            // From 35 degrees right of the top, round the bottom, to 35
+            // degrees left of it.
+            let degrees = 35.0 + 290.0 * i as f32 / 24.0;
+            let angle = degrees.to_radians();
+            center + egui::vec2(angle.sin(), -angle.cos()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, stroke));
+    painter.line_segment(
+        [
+            center - egui::vec2(0.0, radius + 1.5),
+            center - egui::vec2(0.0, radius * 0.25),
+        ],
+        stroke,
+    );
+}
+
+/// The levels a plugin meter draws for a chain this wide: a bar per channel
+/// for mono and stereo, the loudest channel for anything wider.
+pub fn plugin_meter_levels(levels: &[f32]) -> Vec<f32> {
+    if levels.len() <= 2 {
+        levels.to_vec()
+    } else {
+        vec![levels.iter().fold(0.0_f32, |a, b| a.max(*b))]
+    }
 }
 
 /// A thin bar for a load between 0 and 1, with a mark at the recent peak.

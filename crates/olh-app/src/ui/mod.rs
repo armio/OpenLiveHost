@@ -48,6 +48,8 @@ pub struct SlotView {
     pub sidechain_inputs: usize,
     /// What feeds the sidechain.
     pub sidechain: SidechainPatch,
+    /// Channels of the chain the plugin is on.
+    pub channels: usize,
 }
 
 /// What a panel needs to know about a chain.
@@ -96,6 +98,9 @@ pub struct HardwareView {
     pub inputs: usize,
     pub outputs: usize,
     pub sample_rate: f64,
+    /// Through the audio device and back, in milliseconds; zero when no
+    /// real device is open.
+    pub round_trip_ms: f64,
 }
 
 /// Meter ballistics for one point in a chain: fast attack, smooth release,
@@ -134,11 +139,20 @@ impl MeterBars {
     }
 }
 
-/// The meters of one chain: after its input gain and after its output gain.
+/// The meters of one plugin: what it is given and what it hands on.
+#[derive(Default)]
+pub struct PluginBars {
+    pub input: MeterBars,
+    pub output: MeterBars,
+}
+
+/// The meters of one chain: after its input gain and after its output gain,
+/// and on either side of each of its plugins.
 #[derive(Default)]
 pub struct MeterState {
     pub input: MeterBars,
     pub output: MeterBars,
+    pub plugins: HashMap<SlotId, PluginBars>,
     pub faults: u32,
 }
 
@@ -147,6 +161,14 @@ impl MeterState {
         self.input.update(&meters.input, dt);
         self.output.update(&meters.output, dt);
         self.faults = meters.faults;
+        // Plugins that are gone, or not running, lose their meters.
+        self.plugins
+            .retain(|slot, _| meters.plugins.iter().any(|p| p.slot == *slot));
+        for plugin in &meters.plugins {
+            let bars = self.plugins.entry(plugin.slot).or_default();
+            bars.input.update(&plugin.input, dt);
+            bars.output.update(&plugin.output, dt);
+        }
     }
 }
 
@@ -272,11 +294,88 @@ pub fn channel_range_label(first: u32, count: usize) -> String {
     }
 }
 
+/// A latency as it is shown: `0 ms`, `0.35 ms`, `46.4 ms`, `200 ms`.
+/// Hundredths below 10 ms, where a fraction of a millisecond is what an
+/// alignment is made of. Without a sample rate to go by, in samples.
+pub fn latency_text(samples: u32, sample_rate: f64) -> String {
+    if samples == 0 {
+        return "0 ms".to_string();
+    }
+    if sample_rate <= 0.0 {
+        return format!("{samples} smp");
+    }
+    let ms = f64::from(samples) / sample_rate * 1000.0;
+    if ms < 0.005 {
+        "<0.01 ms".to_string()
+    } else if ms < 10.0 {
+        format!("{ms:.2} ms")
+    } else if ms < 100.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
+}
+
+/// `1 sample`, `128 samples`.
+pub fn samples_text(samples: u32) -> String {
+    if samples == 1 {
+        "1 sample".to_string()
+    } else {
+        format!("{samples} samples")
+    }
+}
+
 /// Short label for a chain's width.
 pub fn width_label(channels: usize) -> String {
     match channels {
         1 => "MONO".to_string(),
         2 => "STEREO".to_string(),
         n => format!("{n} CH"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latencies_are_written_in_milliseconds() {
+        assert_eq!(latency_text(0, 48_000.0), "0 ms");
+        assert_eq!(latency_text(17, 48_000.0), "0.35 ms");
+        assert_eq!(latency_text(128, 48_000.0), "2.67 ms");
+        assert_eq!(latency_text(2048, 44_100.0), "46.4 ms");
+        assert_eq!(latency_text(9600, 48_000.0), "200 ms");
+        // A sample is next to nothing, but not nothing.
+        assert_eq!(latency_text(1, 48_000.0), "0.02 ms");
+        assert_eq!(latency_text(1, 384_000.0), "<0.01 ms");
+        // No sample rate to go by: samples.
+        assert_eq!(latency_text(64, 0.0), "64 smp");
+        assert_eq!(samples_text(1), "1 sample");
+        assert_eq!(samples_text(256), "256 samples");
+    }
+
+    #[test]
+    fn plugin_meters_follow_the_plugins_that_are_running() {
+        use olh_core::PluginMeters;
+        let meters = |slots: &[u64]| ChainMeters {
+            input: vec![0.5],
+            output: vec![0.25],
+            faults: 0,
+            plugins: slots
+                .iter()
+                .map(|id| PluginMeters {
+                    slot: SlotId(*id),
+                    input: vec![0.5],
+                    output: vec![0.125],
+                })
+                .collect(),
+        };
+        let mut state = MeterState::default();
+        state.update(&meters(&[1, 2]), 0.05);
+        assert_eq!(state.plugins.len(), 2);
+        assert_eq!(state.plugins[&SlotId(2)].output.level, [0.125]);
+        // A plugin that stops running loses its meters.
+        state.update(&meters(&[2]), 0.05);
+        assert!(!state.plugins.contains_key(&SlotId(1)));
     }
 }

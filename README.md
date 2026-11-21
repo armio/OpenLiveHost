@@ -20,6 +20,11 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **Chains** — a row of plugins with a gain before them and a gain after
   them, a level meter at each end, and a mute. Mono, stereo or up to 64
   channels wide.
+- **Every plugin, at a glance** — a power button that bypasses it, meters
+  for the level going in and the level coming out, and the latency it adds
+  in milliseconds. Under the plugins, the chain's total plugin latency. A
+  bypassed plugin is passed around, so its latency is struck through and
+  left out of the total.
 - **Sidechains** — a plugin with a sidechain input (a compressor's key, a
   ducker, a gate) can be fed from any other chain or straight from hardware
   inputs. It is one choice in the plugin's menu; a connection that would
@@ -44,7 +49,8 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   mid-session are picked up automatically.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
-  and buffer size give you. Plugin latency is shown per chain.
+  and buffer size give you. Each plugin shows the latency it adds, and each
+  chain the total.
 - **CPU timeline** — DSP load is recorded for the whole session, not just
   shown as a number: the average and the worst single block of every 100 ms,
   measured on the audio thread and kept for up to twelve hours. Dropouts,
@@ -116,8 +122,10 @@ Notes for macOS:
 3. Press **Add plugin** on the chain and pick one from the list that opens
    (type to search). The plugin list on the left does the same for the
    selected chain: press the `+` beside a plugin. Press a plugin's name to
-   open its editor; its light bypasses it; its `⋯` menu reorders or removes
-   it.
+   open its editor; its power button bypasses it (so does *Bypass* in its
+   `⋯` menu, which also reorders and removes it). Under its name are its IN
+   and OUT meters and the latency it adds; under the plugins, the chain's
+   total.
 4. **Key a plugin from somewhere else** with *Sidechain* in its `⋯` menu:
    pick a chain or a hardware input. The plugin then shows where its key
    comes from under its name. Not connected, it listens to its own chain.

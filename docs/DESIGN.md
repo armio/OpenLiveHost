@@ -143,8 +143,33 @@ room.
 | Empty state | `empty_state` | What belongs here, and how to put it there |
 | Confirmation | `confirm`, `Confirmation` | See below |
 
-The audio widgets (the gain module, meter, plugin light, load bar) are in
+The audio widgets (the gain module, meter, power button, load bar) are in
 `widgets.rs` and follow the same rules.
+
+### A plugin row
+
+A fingertip-high line that is pressed, over a line that is read.
+
+- **The power button** is the bypass: the power symbol in a recessed disc,
+  so it reads as something to press. Lit green while the plugin is in the
+  signal path, unlit while it is bypassed, red when it is missing or not
+  running. *Bypass* in the plugin's menu does the same, as words.
+- **The name** opens the editor. Under it, a word when something is
+  unusual (*Bypassed*, *Not running*, *Missing*, *Restarting…*), otherwise
+  where its sidechain comes from, if anywhere. The word is in ink; the
+  power symbol carries the colour.
+- **IN and OUT** are the level going into the plugin and the level it hands
+  on, a bar per channel (the loudest channel on a chain wider than stereo),
+  on the same scale and colours as every other meter. Side by side, so gain
+  reduction or a drop in level reads at a glance.
+- **The latency** it adds, right-aligned in a column: faint when it is
+  nothing, struck through when the plugin is out of the signal path and so
+  adds nothing.
+
+Under the last plugin, a rule and the chain's **plugin latency**: the sum of
+that column, in the same place on every strip. Milliseconds, with
+hundredths below 10 ms where a fraction of a millisecond is what an
+alignment is made of; samples are in the tooltip.
 
 ### The gain module
 

@@ -3,24 +3,30 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{
-    self, Align, Align2, Button, CornerRadius, FontId, Label, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, Ui,
+    self, Align, Align2, Button, CornerRadius, FontId, Label, Layout, Margin, Rect, RichText,
+    ScrollArea, Sense, Stroke, Ui,
 };
 use olh_core::{
     ControlTarget, HardwarePatch, PluginDescriptor, PluginFormat, SidechainPatch, SidechainSource,
 };
 
 use super::kit::{self, Icon, Kind, Led, Pill};
-use super::widgets::{self, GainModule, GAIN_MODULE_HEIGHT};
+use super::widgets::{self, GainModule, Power, GAIN_MODULE_HEIGHT};
 use super::{
-    channel_range_label, sidechain_label, theme, width_label, Action, ChainView, HardwareView,
-    MeterBars, SlotView, UiState,
+    channel_range_label, latency_text, samples_text, sidechain_label, theme, width_label, Action,
+    ChainView, HardwareView, MeterBars, PluginBars, SlotView, UiState,
 };
 
 /// Width of a strip's contents.
 const STRIP_WIDTH: f32 = 200.0;
-/// A plugin row: a fingertip high.
+/// The line of a plugin row that is pressed: its power button, its name and
+/// its menu. A fingertip high.
 const SLOT_HEIGHT: f32 = theme::ROW_HEIGHT;
+/// Under that line: the plugin's meters and its latency.
+const SLOT_METERS: f32 = 22.0;
+const SLOT_PAD: f32 = 6.0;
+/// A whole plugin row.
+const PLUGIN_ROW: f32 = SLOT_HEIGHT + SLOT_METERS + SLOT_PAD;
 /// Between plugin rows. They are rows of one list, each a full fingertip
 /// high, so they sit closer than separate controls do.
 const SLOT_GAP: f32 = 4.0;
@@ -28,12 +34,18 @@ const SLOT_GAP: f32 = 4.0;
 const SECTION_GAP: f32 = theme::TOUCH_GAP;
 /// The name of the chain and its menu.
 const HEADER_HEIGHT: f32 = theme::TOUCH;
+/// The total of the plugins' latency, under the list.
+const TOTAL_HEIGHT: f32 = 24.0;
+/// The column the latency figures are right-aligned in, and how wide it is.
+const LATENCY_INSET: f32 = 12.0;
+const LATENCY_WIDTH: f32 = 52.0;
 /// Everything in a strip that is not the plugin list: the header, a gain
-/// module at each end, the mute, and the gaps between the five parts.
+/// module at each end, the latency total, the mute, and the gaps between
+/// the six parts.
 const FIXED_HEIGHT: f32 =
-    HEADER_HEIGHT + 2.0 * GAIN_MODULE_HEIGHT + theme::TOUCH + 4.0 * SECTION_GAP;
+    HEADER_HEIGHT + 2.0 * GAIN_MODULE_HEIGHT + TOTAL_HEIGHT + theme::TOUCH + 5.0 * SECTION_GAP;
 /// The least the plugin list gets: one plugin and the row that adds another.
-const MIN_LIST_HEIGHT: f32 = 2.0 * SLOT_HEIGHT + SLOT_GAP;
+const MIN_LIST_HEIGHT: f32 = PLUGIN_ROW + SLOT_GAP + SLOT_HEIGHT;
 /// The least a strip needs. A window too short for it scrolls.
 const MIN_INNER_HEIGHT: f32 = FIXED_HEIGHT + MIN_LIST_HEIGHT;
 
@@ -45,6 +57,10 @@ const _: () = {
     assert!(GAIN_MODULE_HEIGHT >= theme::TOUCH);
     assert!(MIN_LIST_HEIGHT >= 2.0 * theme::TOUCH);
     assert!(STRIP_WIDTH - 2.0 * theme::TOUCH >= 100.0);
+    // The least list holds a whole plugin and the row that adds one.
+    assert!(MIN_LIST_HEIGHT >= PLUGIN_ROW + theme::TOUCH);
+    // A plugin's two meters have room beside its latency.
+    assert!(STRIP_WIDTH - theme::TOUCH - LATENCY_INSET - LATENCY_WIDTH - 8.0 >= 80.0);
 };
 
 /// How tall the plugin list is in a strip with `inner_height` to fill. The
@@ -169,7 +185,7 @@ fn strip(
                     ui.set_height(strip.inner_height);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = SECTION_GAP;
-                        header(ui, &strip, hardware, state, actions);
+                        header(ui, &strip, state, actions);
                         end_module(ui, End::Input, chain, hardware, state, actions);
 
                         let list = list_height(strip.inner_height);
@@ -180,12 +196,17 @@ fn strip(
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = SLOT_GAP;
+                                    let meters = state.meters.get(&chain.id);
                                     for (slot_index, slot) in chain.slots.iter().enumerate() {
-                                        slot_row(ui, &strip, slot, slot_index, hardware, actions);
+                                        let bars = meters.and_then(|m| m.plugins.get(&slot.id));
+                                        slot_row(
+                                            ui, &strip, slot, slot_index, bars, hardware, actions,
+                                        );
                                     }
                                     add_plugin(ui, chain, plugins, state, actions);
                                 });
                         });
+                        latency_total(ui, chain, hardware);
 
                         end_module(ui, End::Output, chain, hardware, state, actions);
                         mute(ui, chain, actions);
@@ -209,13 +230,7 @@ fn strip(
     }
 }
 
-fn header(
-    ui: &mut Ui,
-    strip: &Strip<'_>,
-    hardware: HardwareView,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
+fn header(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
     let chain = strip.chain;
     ui.allocate_ui_with_layout(
         egui::vec2(STRIP_WIDTH, HEADER_HEIGHT),
@@ -268,14 +283,14 @@ fn header(
                     state.renaming_chain = Some((chain.id, chain.name.clone()));
                 }
                 name.on_hover_text("Press to select · Rename is in the menu");
-                facts(ui, chain, hardware, state);
+                facts(ui, chain, state);
             });
         },
     );
 }
 
 /// The line under a chain's name: its width, and what is unusual about it.
-fn facts(ui: &mut Ui, chain: &ChainView, hardware: HardwareView, state: &UiState) {
+fn facts(ui: &mut Ui, chain: &ChainView, state: &UiState) {
     kit::text_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let faults = state.meters.get(&chain.id).map_or(0, |m| m.faults);
@@ -294,14 +309,79 @@ fn facts(ui: &mut Ui, chain: &ChainView, hardware: HardwareView, state: &UiState
             ui.label(kit::caption("· Safe").color(theme::INK_SOFT))
                 .on_hover_text("Snapshots leave this chain and its plugins alone");
         }
-        if chain.latency > 0 && hardware.sample_rate > 0.0 {
-            let ms = chain.latency as f64 / hardware.sample_rate * 1000.0;
-            ui.label(kit::caption(format!("· {ms:.1} ms")))
-                .on_hover_text(format!(
-                    "{} samples of plugin latency on this chain",
-                    chain.latency
-                ));
+    });
+}
+
+/// Under the plugin list: what the plugins in play add up to, right under
+/// the column of their own figures.
+fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(STRIP_WIDTH, TOTAL_HEIGHT), Sense::hover());
+    let total = latency_text(chain.latency, hardware.sample_rate);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Plugin latency {total}"))
+    });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        // A rule, as under a column of figures that is added up.
+        painter.hline(
+            egui::Rangef::new(rect.left() + LATENCY_INSET, rect.right() - LATENCY_INSET),
+            rect.top(),
+            Stroke::new(1.0, theme::HAIRLINE),
+        );
+        let middle = rect.center().y + 2.0;
+        painter.text(
+            egui::pos2(rect.left() + LATENCY_INSET, middle),
+            Align2::LEFT_CENTER,
+            "PLUGIN LATENCY",
+            theme::semibold(theme::SIZE_CAPTION),
+            theme::INK_FAINT,
+        );
+        let color = if chain.latency == 0 {
+            theme::INK_FAINT
+        } else {
+            theme::INK
+        };
+        painter.text(
+            egui::pos2(rect.right() - LATENCY_INSET, middle),
+            Align2::RIGHT_CENTER,
+            total,
+            theme::mono_medium(theme::SIZE_BODY),
+            color,
+        );
+    }
+    response.on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
+        ui.label(kit::strong("Plugin latency"));
+        ui.label(format!(
+            "{} in all. What the plugins in play add up to: a bypassed plugin is \
+             passed around and adds nothing.",
+            samples_text(chain.latency)
+        ));
+        let bypassed: u32 = chain
+            .slots
+            .iter()
+            .filter(|s| s.bypass && s.active)
+            .map(|s| s.latency)
+            .sum();
+        if bypassed > 0 {
+            ui.label(format!(
+                "Bypassed plugins would add {}.",
+                latency_text(bypassed, hardware.sample_rate)
+            ));
         }
+        if hardware.round_trip_ms > 0.0 && hardware.sample_rate > 0.0 {
+            let plugins = f64::from(chain.latency) / hardware.sample_rate * 1000.0;
+            ui.label(format!(
+                "With the audio device's round trip of {:.1} ms, {:.1} ms from input \
+                 to output.",
+                hardware.round_trip_ms,
+                hardware.round_trip_ms + plugins
+            ));
+        }
+        ui.label(kit::hint(
+            "Chains that feed this one add their own latency before it.",
+        ));
     });
 }
 
@@ -525,18 +605,66 @@ fn mute(ui: &mut Ui, chain: &ChainView, actions: &mut Vec<Action>) {
     }
 }
 
-/// The light on a plugin row, and what pressing it does.
-pub fn slot_light(slot: &SlotView) -> (Led, &'static str) {
-    if !slot.loaded {
-        (Led::Alert, "Plugin missing on this computer")
-    } else if slot.restarting {
-        (Led::Pending, "Restarting…")
-    } else if !slot.active {
-        (Led::Alert, "Not running")
-    } else if slot.bypass {
-        (Led::Off, "Bypassed — press to enable")
-    } else {
-        (Led::On, "Active — press to bypass")
+/// The state of a plugin, as its row shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    Active,
+    Bypassed,
+    Restarting,
+    NotRunning,
+    Missing,
+}
+
+impl SlotState {
+    pub fn of(slot: &SlotView) -> Self {
+        if !slot.loaded {
+            Self::Missing
+        } else if slot.restarting {
+            Self::Restarting
+        } else if !slot.active {
+            Self::NotRunning
+        } else if slot.bypass {
+            Self::Bypassed
+        } else {
+            Self::Active
+        }
+    }
+
+    /// What the power button shows.
+    pub fn power(self) -> Power {
+        match self {
+            Self::Active => Power::On,
+            Self::Bypassed => Power::Bypassed,
+            Self::Restarting => Power::Pending,
+            Self::NotRunning | Self::Missing => Power::Fault,
+        }
+    }
+
+    /// What pressing the power button does, or why it does nothing.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Active => "Bypass",
+            Self::Bypassed => "Bypassed — press to put it back in",
+            Self::Restarting => "Restarting…",
+            Self::NotRunning => "Not running — bypass it, or restart it from its menu",
+            Self::Missing => "Missing on this computer",
+        }
+    }
+
+    /// The word under the plugin's name; nothing while it plays as usual.
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Active => None,
+            Self::Bypassed => Some("Bypassed"),
+            Self::Restarting => Some("Restarting…"),
+            Self::NotRunning => Some("Not running"),
+            Self::Missing => Some("Missing"),
+        }
+    }
+
+    /// Whether the plugin's latency counts towards the chain's.
+    pub fn adds_latency(self) -> bool {
+        self == Self::Active
     }
 }
 
@@ -545,10 +673,12 @@ fn slot_row(
     strip: &Strip<'_>,
     slot: &SlotView,
     index: usize,
+    bars: Option<&PluginBars>,
     hardware: HardwareView,
     actions: &mut Vec<Action>,
 ) {
-    let out_of_play = slot.bypass || !slot.active;
+    let state = SlotState::of(slot);
+    let out_of_play = state != SlotState::Active;
     let stroke = if slot.error.is_some() {
         Stroke::new(1.0, theme::ALERT)
     } else if slot.editor_open {
@@ -561,13 +691,14 @@ fn slot_row(
         .stroke(stroke)
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width();
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), SLOT_HEIGHT),
+                egui::vec2(width, SLOT_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let (light, hint) = slot_light(slot);
-                    let power = widgets::light_button(ui, light, hint);
+                    let power = widgets::power_button(ui, state.power(), state.hint());
                     if power.clicked() && slot.loaded {
                         actions.push(Action::SetBypass(slot.id, !slot.bypass));
                     }
@@ -577,18 +708,40 @@ fn slot_row(
                         kit::menu(&more, |ui| {
                             slot_menu(ui, strip, slot, index, hardware, actions)
                         });
-                        if slot_name(ui, slot, key.as_deref(), out_of_play).clicked() {
+                        let second = match state.word() {
+                            Some(word) => Second::State(word),
+                            None => key.as_deref().map_or(Second::None, Second::Key),
+                        };
+                        if slot_name(ui, slot, second, key.as_deref(), out_of_play).clicked() {
                             actions.push(Action::OpenEditor(slot.id));
                         }
                     });
                 },
             );
+            slot_meters(ui, slot, state, bars, hardware);
+            ui.add_space(SLOT_PAD);
         });
 }
 
-/// The name of a plugin, as the button that opens its editor. A plugin that
-/// is keyed says from where, in a second line.
-fn slot_name(ui: &mut Ui, slot: &SlotView, key: Option<&str>, out_of_play: bool) -> egui::Response {
+/// The second line under a plugin's name.
+#[derive(Clone, Copy)]
+enum Second<'a> {
+    None,
+    /// What is unusual about the plugin: bypassed, not running, missing.
+    State(&'a str),
+    /// Where its sidechain comes from.
+    Key(&'a str),
+}
+
+/// The name of a plugin, as the button that opens its editor, over a word
+/// about its state or the source of its sidechain.
+fn slot_name(
+    ui: &mut Ui,
+    slot: &SlotView,
+    second: Second<'_>,
+    key: Option<&str>,
+    out_of_play: bool,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -617,40 +770,46 @@ fn slot_name(ui: &mut Ui, slot: &SlotView, key: Option<&str>, out_of_play: bool)
             color,
             width,
         );
-        match key {
-            None => {
-                painter.galley(
-                    egui::pos2(rect.left(), rect.center().y - name.size().y / 2.0),
-                    name,
-                    color,
-                );
-            }
-            Some(key) => {
-                painter.galley(
-                    egui::pos2(rect.left(), rect.center().y - name.size().y + 1.0),
-                    name,
-                    color,
-                );
-                let y = rect.center().y + 10.0;
-                kit::paint_icon(
-                    painter,
-                    egui::pos2(rect.left() + 6.0, y - 2.0),
-                    Icon::Sidechain,
-                    theme::INK_FAINT,
-                );
-                let from = kit::truncated(
-                    painter,
-                    key,
-                    FontId::proportional(theme::SIZE_SMALL),
-                    theme::INK_SOFT,
-                    width - 18.0,
-                );
-                painter.galley(
-                    egui::pos2(rect.left() + 18.0, y - from.size().y / 2.0),
-                    from,
-                    theme::INK_SOFT,
-                );
-            }
+        if matches!(second, Second::None) {
+            painter.galley(
+                egui::pos2(rect.left(), rect.center().y - name.size().y / 2.0),
+                name,
+                color,
+            );
+        } else {
+            painter.galley(
+                egui::pos2(rect.left(), rect.center().y - name.size().y + 1.0),
+                name,
+                color,
+            );
+            let y = rect.center().y + 10.0;
+            let (indent, text, text_color) = match second {
+                Second::Key(key) => {
+                    kit::paint_icon(
+                        painter,
+                        egui::pos2(rect.left() + 6.0, y - 2.0),
+                        Icon::Sidechain,
+                        theme::INK_FAINT,
+                    );
+                    (18.0, key, theme::INK_SOFT)
+                }
+                // A state is a word in ink: the power button carries the
+                // colour.
+                Second::State(word) => (0.0, word, theme::INK),
+                Second::None => (0.0, "", theme::INK_SOFT),
+            };
+            let line = kit::truncated(
+                painter,
+                text,
+                FontId::proportional(theme::SIZE_SMALL),
+                text_color,
+                width - indent,
+            );
+            painter.galley(
+                egui::pos2(rect.left() + indent, y - line.size().y / 2.0),
+                line,
+                text_color,
+            );
         }
     }
     kit::focus_ring(ui, &response, 6.0);
@@ -670,9 +829,6 @@ fn slot_name(ui: &mut Ui, slot: &SlotView, key: Option<&str>, out_of_play: bool)
             } else if slot.sidechain_inputs > 0 {
                 ui.label("Sidechain not connected: it listens to its own chain");
             }
-            if slot.latency > 0 {
-                ui.label(format!("Latency: {} samples", slot.latency));
-            }
             if slot.snapshot_safe {
                 ui.label("Snapshot safe");
             }
@@ -684,6 +840,92 @@ fn slot_name(ui: &mut Ui, slot: &SlotView, key: Option<&str>, out_of_play: bool)
             }
             ui.label(kit::hint("Press to open the editor"));
         })
+}
+
+/// Under a plugin's name: the level going into it and coming out of it, and
+/// the latency it adds to the chain.
+fn slot_meters(
+    ui: &mut Ui,
+    slot: &SlotView,
+    state: SlotState,
+    bars: Option<&PluginBars>,
+    hardware: HardwareView,
+) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, SLOT_METERS), Sense::hover());
+    let latency = latency_text(slot.latency, hardware.sample_rate);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let bars_left = rect.left() + theme::TOUCH;
+        let latency_right = rect.right() - LATENCY_INSET;
+        let bars_right = latency_right - LATENCY_WIDTH - 8.0;
+        let rows = [
+            ("IN", rect.top() + 5.0, bars.map(|b| &b.input)),
+            ("OUT", rect.top() + 17.0, bars.map(|b| &b.output)),
+        ];
+        for (caption, y, levels) in rows {
+            painter.text(
+                egui::pos2(bars_left - 6.0, y),
+                Align2::RIGHT_CENTER,
+                caption,
+                theme::semibold(theme::SIZE_CAPTION),
+                theme::INK_FAINT,
+            );
+            let meter = Rect::from_min_max(
+                egui::pos2(bars_left, y - 3.0),
+                egui::pos2(bars_right, y + 3.0),
+            );
+            let (level, hold) = levels.map_or((Vec::new(), Vec::new()), |bars| {
+                (
+                    widgets::plugin_meter_levels(&bars.level),
+                    widgets::plugin_meter_levels(&bars.hold),
+                )
+            });
+            let channels = if slot.channels > 2 { 1 } else { slot.channels };
+            widgets::meter_bars(painter, meter, channels, &level, &hold);
+        }
+
+        // The latency: faint when it is nothing, struck through when the
+        // plugin is out of the signal path and so adds nothing.
+        let counted = state.adds_latency();
+        let color = if slot.latency > 0 && counted {
+            theme::INK
+        } else {
+            theme::INK_FAINT
+        };
+        let figure = painter.layout_no_wrap(latency, theme::mono(theme::SIZE_SMALL), color);
+        let size = figure.size();
+        let pos = egui::pos2(latency_right - size.x, rect.center().y - size.y / 2.0);
+        let figure_rect = Rect::from_min_size(pos, size);
+        painter.galley(pos, figure, color);
+        if slot.latency > 0 && !counted {
+            painter.hline(
+                figure_rect.x_range(),
+                figure_rect.center().y,
+                Stroke::new(1.0, theme::INK_FAINT),
+            );
+        }
+    }
+    response.on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
+        ui.label(kit::strong(&slot.name));
+        ui.label("IN is the level going into the plugin, OUT the level it hands on.");
+        if slot.channels > 2 {
+            ui.label(kit::hint(
+                "On a chain this wide, each shows its loudest channel.",
+            ));
+        }
+        let latency = latency_text(slot.latency, hardware.sample_rate);
+        let samples = samples_text(slot.latency);
+        ui.label(match (slot.latency, state.adds_latency()) {
+            (0, _) => "It adds no latency.".to_string(),
+            (_, true) => format!("It adds {latency} ({samples}) of latency to the chain."),
+            (_, false) => format!(
+                "It would add {latency} ({samples}); while it is out of the signal \\
+                 path it adds nothing."
+            ),
+        });
+    });
 }
 
 fn slot_menu(
@@ -708,6 +950,15 @@ fn slot_menu(
     {
         actions.push(Action::OpenParams(slot.id));
         ui.close();
+    }
+    let mut bypassed = slot.bypass;
+    if ui
+        .add_enabled_ui(slot.loaded, |ui| kit::check(ui, &mut bypassed, "Bypass"))
+        .inner
+        .on_hover_text("Pass the signal around the plugin; its power button does the same")
+        .changed()
+    {
+        actions.push(Action::SetBypass(slot.id, bypassed));
     }
     if slot.sidechain_inputs > 0 {
         ui.menu_button("Sidechain", |ui| {
@@ -1040,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_light_is_lit_only_while_it_is_in_the_signal_path() {
+    fn a_plugin_row_says_whether_the_plugin_is_in_the_signal_path() {
         let mut slot = SlotView {
             id: SlotId(1),
             name: "EQ".into(),
@@ -1052,25 +1303,48 @@ mod tests {
             active: true,
             restarting: false,
             error: None,
-            latency: 0,
+            latency: 128,
             editor_open: false,
             sidechain_inputs: 0,
             sidechain: SidechainPatch::None,
+            channels: 2,
         };
-        assert_eq!(slot_light(&slot).0, Led::On);
+        // Playing: the power symbol is lit, nothing is written under the
+        // name, and its latency counts.
+        let state = SlotState::of(&slot);
+        assert_eq!(state.power(), Power::On);
+        assert_eq!(state.word(), None);
+        assert!(state.adds_latency());
+        assert_eq!(state.hint(), "Bypass");
+
+        // Bypassed: unlit, said in words, and its latency no longer counts.
         slot.bypass = true;
-        // Bypassed is a hollow ring, not a dimmer green: it reads without colour.
-        assert_eq!(slot_light(&slot).0, Led::Off);
+        let state = SlotState::of(&slot);
+        assert_eq!(state.power(), Power::Bypassed);
+        assert_eq!(state.word(), Some("Bypassed"));
+        assert!(!state.adds_latency());
+
+        // Trouble outranks bypass, and is never only a colour.
         slot.restarting = true;
-        assert_eq!(slot_light(&slot).0, Led::Pending);
+        assert_eq!(SlotState::of(&slot).power(), Power::Pending);
         slot.restarting = false;
         slot.active = false;
-        assert_eq!(slot_light(&slot).0, Led::Alert);
+        assert_eq!(SlotState::of(&slot).power(), Power::Fault);
+        assert_eq!(SlotState::of(&slot).word(), Some("Not running"));
         slot.loaded = false;
+        assert_eq!(SlotState::of(&slot), SlotState::Missing);
+        assert_eq!(SlotState::of(&slot).word(), Some("Missing"));
+    }
+
+    #[test]
+    fn wide_chains_meter_each_plugin_by_its_loudest_channel() {
+        assert_eq!(widgets::plugin_meter_levels(&[0.5]), [0.5]);
+        assert_eq!(widgets::plugin_meter_levels(&[0.5, 0.25]), [0.5, 0.25]);
         assert_eq!(
-            slot_light(&slot),
-            (Led::Alert, "Plugin missing on this computer")
+            widgets::plugin_meter_levels(&[0.1, 0.7, 0.2, 0.3, 0.0, 0.4]),
+            [0.7]
         );
+        assert!(widgets::plugin_meter_levels(&[]).is_empty());
     }
 
     #[test]

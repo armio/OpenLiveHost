@@ -66,9 +66,20 @@ the hand-over under a real second thread.
 1. Its sources are mixed into its buffer: hardware inputs and the outputs of
    chains processed earlier.
 2. The **input gain** is applied, and the level after it is metered.
-3. Each plugin processes the buffer in place.
+3. Each plugin processes the buffer in place, metered on its way in and on
+   its way out (after the bypass crossfade, so a bypassed plugin's output
+   is its input).
 4. The **output gain** and the mute are applied, and the level is metered
    again. This is what other chains and the hardware outputs receive.
+
+Every meter is a peak per channel, kept in an atomic that the audio thread
+raises and the interface reads and resets a few times a second
+(`Engine::take_meters`, which returns the chain's and its plugins' at once).
+
+A chain's latency is the sum of what its plugins report while they are in
+the signal path. Bypass passes the dry signal on without delaying it, so a
+bypassed plugin's latency is left out; the interface shows it struck
+through.
 
 A gain runs from silence (−60 dB and below) to +24 dB. Sessions written
 before chains had two gains open with their one level as the output gain.

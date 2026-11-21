@@ -166,6 +166,11 @@ impl App {
                 inputs: info.inputs,
                 outputs: info.outputs,
                 sample_rate: info.sample_rate,
+                round_trip_ms: if info.device_id == NULL_DEVICE_ID {
+                    0.0
+                } else {
+                    info.round_trip_ms()
+                },
             },
             None => HardwareView::default(),
         }
@@ -789,6 +794,7 @@ impl App {
                             || self.state.param_windows.iter().any(|w| w.slot == slot.id()),
                         sidechain_inputs: slot.sidechain_inputs(),
                         sidechain: self.engine.sidechain(slot.id()),
+                        channels: chain.channels(),
                     })
                     .collect(),
             });
@@ -956,8 +962,8 @@ impl eframe::App for App {
                 }))
                 .show_separator_line(false)
                 .resizable(true)
-                .default_size(172.0)
-                .min_size(140.0)
+                .default_size(150.0)
+                .min_size(132.0)
                 .show(ui, |ui| {
                     kit::card(ui, |ui| {
                         ui::timeline::timeline_panel(
