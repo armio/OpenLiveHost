@@ -49,9 +49,9 @@ a meter, keyboard focus. There is one lit *button* on screen at a time. A
 button that cannot be used yet is unlit glass, never a dimmed green.
 
 **Amber and red are for trouble.** A level near the top, a busy processor, a
-dropout, a plugin fault, a mute that is engaged. A screen with nothing wrong
-has no amber or red on it apart from an engaged mute, which is why they are
-seen when they appear.
+dropout, a plugin fault, a chain that is bypassed (amber), a mute that is
+engaged (red). A screen with nothing wrong has no amber or red on it apart
+from those two switches, which is why they are seen when they appear.
 
 **Red is a light and a fill, never a word.** It does not reach the contrast
 words need on the lighter surfaces. An error is written in ink next to a red
@@ -165,6 +165,18 @@ A fingertip-high line that is pressed, over a line that is read.
 - **The latency** it adds, right-aligned in a column: faint when it is
   nothing, struck through when the plugin is out of the signal path and so
   adds nothing.
+
+While the whole chain is bypassed, every row says *Chain bypassed* and its
+power button is shown as a ghost that cannot be pressed: the chain's bypass
+overrides it. Each plugin's own setting is kept and applies again when the
+chain is put back in.
+
+### The foot of a strip
+
+**Bypass** and **Mute**, side by side, each half the strip wide. Engaged,
+the bypass is an amber fill (*Bypassed*) and the mute a red one (*Muted*);
+the chain's name also gets an amber light and *Bypassed* beside its width,
+so a bypassed chain reads from the top of the strip too.
 
 Under the last plugin, a rule and the chain's **plugin latency**: the sum of
 that column, in the same place on every strip. Milliseconds, with

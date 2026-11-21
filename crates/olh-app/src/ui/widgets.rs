@@ -462,16 +462,25 @@ pub enum Power {
 /// A plugin's power button: the bypass switch. `name` says what pressing it
 /// does. The button is drawn as a recessed disc so it reads as something to
 /// press; what is pressed is a fingertip across.
-pub fn power_button(ui: &mut Ui, power: Power, name: &str) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(theme::TOUCH, theme::TOUCH), Sense::click());
+///
+/// A button that cannot be used (the whole chain is bypassed) keeps its
+/// place and shows its symbol as a ghost.
+pub fn power_button(ui: &mut Ui, power: Power, name: &str, enabled: bool) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(theme::TOUCH, theme::TOUCH), sense);
     let on = power == Power::On;
-    response.widget_info(|| WidgetInfo::selected(Role::Switch, true, on, name));
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, on, name));
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let center = rect.center();
         let disc = POWER_DISC / 2.0;
-        let fill = if response.is_pointer_button_down_on() {
+        let fill = if !enabled {
+            theme::WELL
+        } else if response.is_pointer_button_down_on() {
             theme::RING
         } else if response.hovered() {
             theme::ROW_HOVER
@@ -480,6 +489,7 @@ pub fn power_button(ui: &mut Ui, power: Power, name: &str) -> Response {
         };
         painter.circle_filled(center, disc, fill);
         let color = match power {
+            _ if !enabled => theme::INK_GHOST,
             Power::On => theme::SIGNAL,
             Power::Bypassed => theme::INK_QUIET,
             Power::Pending => theme::INK_FAINT,
@@ -494,9 +504,12 @@ pub fn power_button(ui: &mut Ui, power: Power, name: &str) -> Response {
             painter.circle_stroke(center, disc + 2.5, Stroke::new(1.5, theme::SIGNAL));
         }
     }
-    response
-        .on_hover_text(name)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let response = response.on_hover_text(name);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Width of the disc a power button shows.

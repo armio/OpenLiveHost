@@ -68,7 +68,10 @@ the hand-over under a real second thread.
 2. The **input gain** is applied, and the level after it is metered.
 3. Each plugin processes the buffer in place, metered on its way in and on
    its way out (after the bypass crossfade, so a bypassed plugin's output
-   is its input).
+   is its input). A plugin is bypassed if its own bypass is on or its
+   chain's is: the audio thread combines the two every block, so a chain
+   bypass crossfades each plugin the same way, and each plugin's own
+   setting is untouched underneath.
 4. The **output gain** and the mute are applied, and the level is metered
    again. This is what other chains and the hardware outputs receive.
 

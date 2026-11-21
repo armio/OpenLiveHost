@@ -436,6 +436,7 @@ impl App {
             Action::SetInputGain(id, db) => done(self.engine.set_chain_input_gain_db(id, db)),
             Action::SetOutputGain(id, db) => done(self.engine.set_chain_output_gain_db(id, db)),
             Action::SetMute(id, mute) => done(self.engine.set_chain_mute(id, mute)),
+            Action::SetChainBypass(id, bypass) => done(self.engine.set_chain_bypass(id, bypass)),
             Action::SetChainSafe(id, safe) => done(self.engine.set_chain_snapshot_safe(id, safe)),
             Action::SetChainInput(id, first) => done(self.engine.set_chain_input(id, first)),
             Action::SetChainOutput(id, first) => done(self.engine.set_chain_output(id, first)),
@@ -771,6 +772,7 @@ impl App {
                     .filter(|other| self.engine.can_key(id, *other))
                     .collect(),
                 mute: chain.mute(),
+                bypass: chain.bypass(),
                 snapshot_safe: chain.snapshot_safe(),
                 input: self.engine.chain_input(id),
                 output: self.engine.chain_output(id),
@@ -795,6 +797,7 @@ impl App {
                         sidechain_inputs: slot.sidechain_inputs(),
                         sidechain: self.engine.sidechain(slot.id()),
                         channels: chain.channels(),
+                        chain_bypass: chain.bypass(),
                     })
                     .collect(),
             });

@@ -662,6 +662,7 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
             format!("{} output gain", chain_name(chain))
         }
         ControlTarget::ChainMute { chain } => format!("{} mute", chain_name(chain)),
+        ControlTarget::ChainBypass { chain } => format!("{} bypass", chain_name(chain)),
         ControlTarget::SlotBypass { slot } => format!("{} bypass", slot_name(slot)),
         ControlTarget::Param { slot, param } => {
             format!("{} parameter {param}", slot_name(slot))

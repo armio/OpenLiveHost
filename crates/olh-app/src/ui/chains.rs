@@ -209,7 +209,7 @@ fn strip(
                         latency_total(ui, chain, hardware);
 
                         end_module(ui, End::Output, chain, hardware, state, actions);
-                        mute(ui, chain, actions);
+                        switches(ui, chain, actions);
                     });
                 });
                 response
@@ -305,6 +305,12 @@ fn facts(ui: &mut Ui, chain: &ChainView, state: &UiState) {
             return;
         }
         ui.label(kit::caption(width_label(chain.channels)));
+        if chain.bypass {
+            ui.label(kit::caption("·"));
+            kit::led(ui, Led::Caution);
+            ui.label(kit::caption("Bypassed").color(theme::INK))
+                .on_hover_text("Every plugin of this chain is bypassed");
+        }
         if chain.snapshot_safe {
             ui.label(kit::caption("· Safe").color(theme::INK_SOFT))
                 .on_hover_text("Snapshots leave this chain and its plugins alone");
@@ -353,6 +359,9 @@ fn latency_total(ui: &mut Ui, chain: &ChainView, hardware: HardwareView) {
     response.on_hover_ui(|ui| {
         kit::tooltip_spacing(ui);
         ui.label(kit::strong("Plugin latency"));
+        if chain.bypass {
+            ui.label("The chain is bypassed, so its plugins add nothing.");
+        }
         ui.label(format!(
             "{} in all. What the plugins in play add up to: a bypassed plugin is \
              passed around and adds nothing.",
@@ -422,6 +431,13 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
         ui.close();
     }
     ui.separator();
+    let mut bypassed = chain.bypass;
+    if kit::check(ui, &mut bypassed, "Bypass chain")
+        .on_hover_text("Bypass every plugin of this chain; the gains and the mute still apply")
+        .changed()
+    {
+        actions.push(Action::SetChainBypass(chain.id, bypassed));
+    }
     let mut safe = chain.snapshot_safe;
     if kit::check(ui, &mut safe, "Snapshot safe")
         .on_hover_text("Snapshots leave this chain and its plugins alone")
@@ -440,6 +456,7 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
                 "Output gain",
                 ControlTarget::ChainOutputGain { chain: chain.id },
             ),
+            ("Bypass", ControlTarget::ChainBypass { chain: chain.id }),
             ("Mute", ControlTarget::ChainMute { chain: chain.id }),
         ] {
             if ui.button(label).clicked() {
@@ -588,21 +605,49 @@ fn patch_menu(
     picked
 }
 
-/// The mute: the whole width of the strip, so it is never missed.
-fn mute(ui: &mut Ui, chain: &ChainView, actions: &mut Vec<Action>) {
-    let (label, kind, hint) = if chain.mute {
-        ("Muted", Kind::Alert, "Muted — press to unmute")
-    } else {
-        ("Mute", Kind::Glass, "Press to mute this chain")
-    };
-    let response = Pill::new(label)
-        .kind(kind)
-        .min_width(STRIP_WIDTH)
-        .show(ui)
-        .on_hover_text(hint);
-    if response.clicked() {
-        actions.push(Action::SetMute(chain.id, !chain.mute));
-    }
+/// The chain's two switches, side by side at the foot of the strip, each
+/// half its width: the bypass, amber while engaged, and the mute, red.
+fn switches(ui: &mut Ui, chain: &ChainView, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::TOUCH_GAP;
+        let width = (STRIP_WIDTH - theme::TOUCH_GAP) / 2.0;
+        let (label, kind, hint) = if chain.bypass {
+            (
+                "Bypassed",
+                Kind::Caution,
+                "Every plugin is bypassed — press to put them back in",
+            )
+        } else {
+            (
+                "Bypass",
+                Kind::Glass,
+                "Bypass every plugin of this chain. The gains and the mute still apply, \
+                 and each plugin keeps its own bypass for when the chain is put back in.",
+            )
+        };
+        let bypass = Pill::new(label)
+            .kind(kind)
+            .min_width(width)
+            .show(ui)
+            .on_hover_text(hint);
+        if bypass.clicked() {
+            actions.push(Action::SetChainBypass(chain.id, !chain.bypass));
+        }
+
+        let (label, kind, hint) = if chain.mute {
+            ("Muted", Kind::Alert, "Muted — press to unmute")
+        } else {
+            ("Mute", Kind::Glass, "Press to mute this chain")
+        };
+        let mute = Pill::new(label)
+            .kind(kind)
+            .min_width(width)
+            .show(ui)
+            .on_hover_text(hint);
+        if mute.clicked() {
+            actions.push(Action::SetMute(chain.id, !chain.mute));
+        }
+    });
 }
 
 /// The state of a plugin, as its row shows it.
@@ -610,6 +655,8 @@ fn mute(ui: &mut Ui, chain: &ChainView, actions: &mut Vec<Action>) {
 pub enum SlotState {
     Active,
     Bypassed,
+    /// The whole chain is bypassed, and the plugin with it.
+    ChainBypassed,
     Restarting,
     NotRunning,
     Missing,
@@ -623,6 +670,8 @@ impl SlotState {
             Self::Restarting
         } else if !slot.active {
             Self::NotRunning
+        } else if slot.chain_bypass {
+            Self::ChainBypassed
         } else if slot.bypass {
             Self::Bypassed
         } else {
@@ -630,11 +679,17 @@ impl SlotState {
         }
     }
 
+    /// Whether the plugin's own bypass can be switched from its row: not
+    /// while the chain's bypass overrides it.
+    pub fn bypass_switchable(self) -> bool {
+        self != Self::ChainBypassed
+    }
+
     /// What the power button shows.
     pub fn power(self) -> Power {
         match self {
             Self::Active => Power::On,
-            Self::Bypassed => Power::Bypassed,
+            Self::Bypassed | Self::ChainBypassed => Power::Bypassed,
             Self::Restarting => Power::Pending,
             Self::NotRunning | Self::Missing => Power::Fault,
         }
@@ -645,6 +700,9 @@ impl SlotState {
         match self {
             Self::Active => "Bypass",
             Self::Bypassed => "Bypassed — press to put it back in",
+            Self::ChainBypassed => {
+                "The whole chain is bypassed — put it back in at the foot of the strip"
+            }
             Self::Restarting => "Restarting…",
             Self::NotRunning => "Not running — bypass it, or restart it from its menu",
             Self::Missing => "Missing on this computer",
@@ -656,6 +714,7 @@ impl SlotState {
         match self {
             Self::Active => None,
             Self::Bypassed => Some("Bypassed"),
+            Self::ChainBypassed => Some("Chain bypassed"),
             Self::Restarting => Some("Restarting…"),
             Self::NotRunning => Some("Not running"),
             Self::Missing => Some("Missing"),
@@ -698,7 +757,12 @@ fn slot_row(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let power = widgets::power_button(ui, state.power(), state.hint());
+                    let power = widgets::power_button(
+                        ui,
+                        state.power(),
+                        state.hint(),
+                        state.bypass_switchable(),
+                    );
                     if power.clicked() && slot.loaded {
                         actions.push(Action::SetBypass(slot.id, !slot.bypass));
                     }
@@ -953,9 +1017,12 @@ fn slot_menu(
     }
     let mut bypassed = slot.bypass;
     if ui
-        .add_enabled_ui(slot.loaded, |ui| kit::check(ui, &mut bypassed, "Bypass"))
+        .add_enabled_ui(slot.loaded && !slot.chain_bypass, |ui| {
+            kit::check(ui, &mut bypassed, "Bypass")
+        })
         .inner
         .on_hover_text("Pass the signal around the plugin; its power button does the same")
+        .on_disabled_hover_text("The whole chain is bypassed; its own bypass applies again when the chain is put back in")
         .changed()
     {
         actions.push(Action::SetBypass(slot.id, bypassed));
@@ -1308,6 +1375,7 @@ mod tests {
             sidechain_inputs: 0,
             sidechain: SidechainPatch::None,
             channels: 2,
+            chain_bypass: false,
         };
         // Playing: the power symbol is lit, nothing is written under the
         // name, and its latency counts.
@@ -1323,6 +1391,20 @@ mod tests {
         assert_eq!(state.power(), Power::Bypassed);
         assert_eq!(state.word(), Some("Bypassed"));
         assert!(!state.adds_latency());
+
+        // The chain bypassed: the row says so, its own switch is out of
+        // reach, and its own setting is kept underneath.
+        slot.chain_bypass = true;
+        let state = SlotState::of(&slot);
+        assert_eq!(state, SlotState::ChainBypassed);
+        assert_eq!(state.power(), Power::Bypassed);
+        assert_eq!(state.word(), Some("Chain bypassed"));
+        assert!(!state.bypass_switchable() && !state.adds_latency());
+        slot.bypass = false;
+        assert_eq!(SlotState::of(&slot), SlotState::ChainBypassed);
+        slot.chain_bypass = false;
+        slot.bypass = true;
+        assert!(SlotState::of(&slot).bypass_switchable());
 
         // Trouble outranks bypass, and is never only a colour.
         slot.restarting = true;
@@ -1382,6 +1464,7 @@ mod tests {
             input_gain_db: 0.0,
             output_gain_db: 0.0,
             mute: false,
+            bypass: false,
             snapshot_safe: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,

@@ -18,8 +18,9 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 ## What it does
 
 - **Chains** — a row of plugins with a gain before them and a gain after
-  them, a level meter at each end, and a mute. Mono, stereo or up to 64
-  channels wide.
+  them, a level meter at each end, a mute, and a bypass that takes every
+  plugin out at once (each keeps its own bypass for when the chain goes back
+  in). Mono, stereo or up to 64 channels wide.
 - **Every plugin, at a glance** — a power button that bypasses it, meters
   for the level going in and the level coming out, and the latency it adds
   in milliseconds. Under the plugins, the chain's total plugin latency. A
@@ -129,12 +130,16 @@ Notes for macOS:
 4. **Key a plugin from somewhere else** with *Sidechain* in its `⋯` menu:
    pick a chain or a hardware input. The plugin then shows where its key
    comes from under its name. Not connected, it listens to its own chain.
-5. Set things up for a song, type a name under *Snapshots* and press
+5. **Bypass a whole chain** with **Bypass** at the foot of the strip (or
+   *Bypass chain* in its `⋯` menu, or a MIDI control). Every plugin is
+   taken out, crossfaded like a plugin's own bypass; the gains and the mute
+   still apply. Snapshots store it.
+6. Set things up for a song, type a name under *Snapshots* and press
    **Store**. Select a snapshot and press **Recall**; a green light marks the
    one recalled last.
-6. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
+7. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
    with **GO**. The button says which cue it is about to fire.
-7. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
+8. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
    parameter, snapshot or the cue list, and the panel of a gain): choose it
    and move a control.
 

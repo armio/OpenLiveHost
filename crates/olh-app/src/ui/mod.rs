@@ -50,6 +50,8 @@ pub struct SlotView {
     pub sidechain: SidechainPatch,
     /// Channels of the chain the plugin is on.
     pub channels: usize,
+    /// The whole chain is bypassed, and this plugin with it.
+    pub chain_bypass: bool,
 }
 
 /// What a panel needs to know about a chain.
@@ -61,6 +63,8 @@ pub struct ChainView {
     pub input_gain_db: f32,
     pub output_gain_db: f32,
     pub mute: bool,
+    /// Every plugin bypassed, whatever its own setting.
+    pub bypass: bool,
     pub snapshot_safe: bool,
     pub input: HardwarePatch,
     pub output: HardwarePatch,
@@ -237,6 +241,7 @@ pub enum Action {
     SetInputGain(ChainId, f32),
     SetOutputGain(ChainId, f32),
     SetMute(ChainId, bool),
+    SetChainBypass(ChainId, bool),
     SetChainSafe(ChainId, bool),
     SetChainInput(ChainId, Option<u32>),
     SetChainOutput(ChainId, Option<u32>),

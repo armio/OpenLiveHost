@@ -308,6 +308,8 @@ pub enum Kind {
     Ghost,
     /// A state that is on and should not be missed (an engaged mute).
     Alert,
+    /// A state that is on and worth a look (a bypassed chain).
+    Caution,
 }
 
 /// A pill-shaped button.
@@ -368,7 +370,9 @@ impl<'a> Pill<'a> {
     pub fn show(self, ui: &mut Ui) -> Response {
         let font = self.font.clone().unwrap_or_else(|| match self.kind {
             Kind::Ghost => FontId::proportional(theme::SIZE_SMALL),
-            Kind::Signal | Kind::Ink | Kind::Alert => theme::semibold(theme::SIZE_BODY),
+            Kind::Signal | Kind::Ink | Kind::Alert | Kind::Caution => {
+                theme::semibold(theme::SIZE_BODY)
+            }
             Kind::Glass => theme::medium(theme::SIZE_BODY),
         });
         let padding = if self.kind == Kind::Ghost { 6.0 } else { 14.0 };
@@ -403,6 +407,7 @@ impl<'a> Pill<'a> {
                 (Kind::Signal, false) => (theme::ROW, theme::INK_FAINT),
                 (Kind::Signal, true) => (theme::SIGNAL, theme::SIGNAL_INK),
                 (Kind::Alert, _) => (theme::ALERT, theme::SIGNAL_INK),
+                (Kind::Caution, _) => (theme::CAUTION, theme::SIGNAL_INK),
                 (Kind::Ink, true) => (theme::INK, theme::SIGNAL_INK),
                 (Kind::Ink, false) => (theme::ROW, theme::INK_FAINT),
                 (Kind::Glass, true) if hovered => (theme::ROW_HOVER, theme::INK),
@@ -431,7 +436,7 @@ impl<'a> Pill<'a> {
             if response.has_focus() {
                 // An ink ring on a lit fill, the signal everywhere else.
                 let color = match self.kind {
-                    Kind::Signal | Kind::Alert | Kind::Ink => theme::INK,
+                    Kind::Signal | Kind::Alert | Kind::Caution | Kind::Ink => theme::INK,
                     _ => theme::SIGNAL,
                 };
                 painter.rect_stroke(
