@@ -143,8 +143,9 @@ Notes for macOS:
   are combined for as long as audio runs, clocked by the output, with the
   input kept in step; no Aggregate Device to set up. One interface for both
   is still best for a show.
-- New chains are patched to outputs 1–2 but to **no input**; opening a
-  microphone is always a deliberate choice.
+- New chains are patched to **no input and no output**: opening a
+  microphone and putting a new sound on the PA are always deliberate
+  choices. Press *IN* and *OUT* on the chain to patch it.
 
 ## Using it
 

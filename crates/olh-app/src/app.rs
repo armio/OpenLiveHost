@@ -439,10 +439,9 @@ impl App {
 
             Action::AddChain { channels } => {
                 let name = format!("Chain {}", self.engine.chains().len() + 1);
+                // Patched to nothing: an open microphone and a new sound on
+                // the PA are both conscious choices.
                 let id = self.engine.add_chain(name, channels);
-                // Patched to the first outputs but deliberately to no
-                // input: an open microphone must be a conscious choice.
-                let _ = self.engine.set_chain_output(id, Some(0));
                 self.state.selected_chain = Some(id);
                 Ok(None)
             }
