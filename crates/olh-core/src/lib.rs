@@ -15,12 +15,15 @@
 //! * [`session`] — the serializable show file model
 //! * [`snapshots`] — what a snapshot recalls, and snapshot folders
 //! * [`builtin`] — utility plugins (trim, alignment delay, test tone)
+//! * [`control`] — everything a person does in the app, as commands an
+//!   agent or a script sends
 //!
 //! This crate has no audio device, GUI or plugin-format dependencies and is
 //! fully testable on any platform.
 
 pub mod buffer;
 pub mod builtin;
+pub mod control;
 pub mod controllers;
 pub mod cues;
 pub mod delay;
