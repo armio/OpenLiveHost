@@ -313,8 +313,8 @@ impl Vst3Instance {
         let mut any = false;
         // SAFETY: plain queries; `id` is written by the plugin.
         unsafe {
-            for channel in 0..16 {
-                for number in 0..MIDI_MAP_NUMBERS {
+            for (channel, ids) in map.ids.iter_mut().enumerate() {
+                for (number, slot) in ids.iter_mut().enumerate() {
                     let mut id: ParamID = 0;
                     if mapping.getMidiControllerAssignment(
                         0,
@@ -323,22 +323,22 @@ impl Vst3Instance {
                         &mut id,
                     ) == kResultOk
                     {
-                        map.ids[channel][number] = id;
+                        *slot = id;
                         any = true;
                     }
                 }
             }
             // A program change picks one of the steps of its parameter.
             let count = controller.getParameterCount().max(0);
-            for channel in 0..16 {
-                let id = map.ids[channel][kCtrlProgramChange as usize];
+            for (ids, steps) in map.ids.iter().zip(map.program_steps.iter_mut()) {
+                let id = ids[kCtrlProgramChange as usize];
                 if id == NO_PARAM {
                     continue;
                 }
                 for index in 0..count {
                     let mut raw: ParameterInfo = std::mem::zeroed();
                     if controller.getParameterInfo(index, &mut raw) == kResultOk && raw.id == id {
-                        map.program_steps[channel] = raw.stepCount.max(0) as u32;
+                        *steps = raw.stepCount.max(0) as u32;
                         break;
                     }
                 }
