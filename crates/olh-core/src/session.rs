@@ -143,6 +143,9 @@ pub struct SlotState {
     /// Excluded from snapshot recall.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_safe: bool,
+    /// MIDI routes start no new notes on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub midi_mute: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<Blob>,
 }
@@ -176,6 +179,9 @@ pub struct ChainState {
     /// Excluded from snapshot recall.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_safe: bool,
+    /// MIDI routes start no new notes on any of its plugins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub midi_mute: bool,
     #[serde(default)]
     pub slots: Vec<SlotState>,
 }
@@ -186,6 +192,10 @@ pub struct SlotSnapshot {
     pub slot: SlotId,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass: bool,
+    /// Absent in snapshots taken before MIDI mute; recalling one of those
+    /// leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_mute: Option<bool>,
     #[serde(default)]
     pub params: Vec<ParamValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,6 +218,9 @@ pub struct ChainSnapshot {
     /// one of those leaves the chain bypass alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass: Option<bool>,
+    /// Absent in snapshots taken before MIDI mute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_mute: Option<bool>,
     #[serde(default)]
     pub slots: Vec<SlotSnapshot>,
 }
@@ -398,6 +411,7 @@ mod tests {
                 mute: false,
                 bypass: false,
                 snapshot_safe: false,
+                midi_mute: false,
                 slots: vec![SlotState {
                     id: SlotId(2),
                     plugin: PluginDescriptor {
@@ -414,6 +428,7 @@ mod tests {
                     },
                     bypass: true,
                     snapshot_safe: false,
+                    midi_mute: false,
                     state: Some(Blob(vec![1, 2, 3])),
                 }],
             }],
@@ -450,9 +465,11 @@ mod tests {
                     output_gain_db: -3.0,
                     mute: false,
                     bypass: None,
+                    midi_mute: None,
                     slots: vec![SlotSnapshot {
                         slot: SlotId(2),
                         bypass: false,
+                        midi_mute: None,
                         params: vec![ParamValue(0, 0.5)],
                         state: None,
                     }],

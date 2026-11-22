@@ -11,10 +11,10 @@ use olh_core::midi_route::{
     ValueRange, MAX_TRANSPOSE,
 };
 use olh_core::session::MidiRouteId;
-use olh_core::SlotId;
+use olh_core::{ControlTarget, SlotId};
 
 use super::kit::{self, Icon, Kind, Led, Pill, Tone};
-use super::{theme, windows, Action, UiState};
+use super::{theme, windows, Action, SlotView, UiState};
 
 /// What the window needs to know about a route.
 pub struct RouteView {
@@ -24,6 +24,8 @@ pub struct RouteView {
     pub chain: String,
     /// Its plugin is in the session but not loaded, so the route rests.
     pub resting: bool,
+    /// Its plugin, or that plugin's chain, is MIDI muted.
+    pub muted: bool,
     /// MIDI got through a moment ago.
     pub active: bool,
 }
@@ -230,6 +232,8 @@ fn route_list(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &m
                         "Plugin not loaded".to_string()
                     } else if !view.route.enabled {
                         "Off".to_string()
+                    } else if view.muted {
+                        format!("{} is MIDI muted", view.plugin)
                     } else {
                         route_summary(&view.route)
                     };
@@ -752,8 +756,9 @@ fn transform_editor(ui: &mut Ui, route: &mut MidiRoute) {
 }
 
 /// What a plugin's menu offers for MIDI: the routing window, or a first
-/// route to it.
-pub fn plugin_midi_menu(ui: &mut Ui, slot: SlotId, routes: usize, actions: &mut Vec<Action>) {
+/// route to it, and its MIDI mute.
+pub fn plugin_midi_menu(ui: &mut Ui, view: &SlotView, actions: &mut Vec<Action>) {
+    let (slot, routes) = (view.id, view.midi_routes);
     let label = if routes == 0 {
         "Play from all MIDI inputs"
     } else {
@@ -767,6 +772,24 @@ pub fn plugin_midi_menu(ui: &mut Ui, slot: SlotId, routes: usize, actions: &mut 
     };
     if ui.button(label).on_hover_text(hint).clicked() {
         actions.push(Action::ShowMidiRouting(Some(slot)));
+        ui.close();
+    }
+    let mut muted = view.midi_mute;
+    let chain_muted = view.midi_muted && !view.midi_mute;
+    if ui
+        .add_enabled_ui(!chain_muted, |ui| kit::check(ui, &mut muted, "MIDI mute"))
+        .inner
+        .on_hover_text(
+            "MIDI routes start no new notes on it; notes already sounding ring on until \
+             their keys are let go",
+        )
+        .on_disabled_hover_text("Its whole chain is MIDI muted")
+        .changed()
+    {
+        actions.push(Action::SetSlotMidiMute(slot, muted));
+    }
+    if ui.button("MIDI learn: MIDI mute").clicked() {
+        actions.push(Action::Learn(ControlTarget::SlotMidiMute { slot }));
         ui.close();
     }
 }

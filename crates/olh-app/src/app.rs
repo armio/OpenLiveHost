@@ -596,6 +596,10 @@ impl App {
                     .map_err(|e| e.to_string())
             }
             Action::SetBypass(slot, bypass) => done(self.engine.set_bypass(slot, bypass)),
+            Action::SetSlotMidiMute(slot, mute) => done(self.engine.set_slot_midi_mute(slot, mute)),
+            Action::SetChainMidiMute(chain, mute) => {
+                done(self.engine.set_chain_midi_mute(chain, mute))
+            }
             Action::SetSlotSafe(slot, safe) => done(self.engine.set_slot_snapshot_safe(slot, safe)),
             Action::RestartPlugin(slot) => done(self.engine.restart_plugin(slot)),
             Action::SetSidechain(slot, source) => done(self.engine.set_sidechain(slot, source)),
@@ -1011,6 +1015,7 @@ impl App {
                 mute: chain.mute(),
                 bypass: chain.bypass(),
                 snapshot_safe: chain.snapshot_safe(),
+                midi_mute: chain.midi_mute(),
                 input: self.engine.chain_input(id),
                 output: self.engine.chain_output(id),
                 latency: chain.latency(),
@@ -1045,6 +1050,8 @@ impl App {
                             .iter()
                             .filter(|r| r.to.slot() == slot.id())
                             .count(),
+                        midi_mute: slot.midi_mute(),
+                        midi_muted: self.engine.midi_muted(slot.id()),
                     })
                     .collect(),
             });
@@ -1144,6 +1151,7 @@ impl App {
                     .unwrap_or_default();
                 RouteView {
                     resting: !self.engine.takes_midi(slot),
+                    muted: self.engine.midi_muted(slot),
                     route,
                     plugin,
                     chain,

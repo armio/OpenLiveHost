@@ -202,6 +202,13 @@ pub enum ControlTarget {
     ChainBypass {
         chain: ChainId,
     },
+    /// MIDI mute of every plugin of a chain.
+    ChainMidiMute {
+        chain: ChainId,
+    },
+    SlotMidiMute {
+        slot: SlotId,
+    },
     SlotBypass {
         slot: SlotId,
     },

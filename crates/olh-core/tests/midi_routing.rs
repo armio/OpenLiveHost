@@ -611,3 +611,75 @@ fn a_keyboard_plays_the_test_synth_out_of_the_speakers() {
     peak(&mut rt, 750);
     assert!(peak(&mut rt, 4) < 1e-3);
 }
+
+#[test]
+fn midi_mute_starts_nothing_new_and_lets_held_notes_ring() {
+    let mut rig = Rig::new();
+    let piano = rig.add("test.synth", "Piano");
+    let (from, to) = all_inputs_to(piano);
+    rig.engine.add_midi_route(from, to).unwrap();
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+
+    keys.send(&[0x90, 60, 100]);
+    keys.send(&[0xB0, 64, 127]);
+    block(&mut rt);
+    rig.heard("Piano");
+
+    // Muted with a key and the pedal down: nothing is cut off...
+    rig.engine.set_slot_midi_mute(piano, true).unwrap();
+    assert!(rig.engine.midi_muted(piano));
+    block(&mut rt);
+    assert!(rig.heard("Piano").is_empty());
+    // ...nothing new starts, and letting go still lets go.
+    keys.send(&[0x90, 62, 100]);
+    keys.send(&[0xB0, 1, 50]);
+    keys.send(&[0x80, 62, 0]);
+    keys.send(&[0x80, 60, 0]);
+    keys.send(&[0xB0, 64, 0]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x80, 60, 0], [0xB0, 64, 0]]);
+
+    // The chain's MIDI mute does the same for all its plugins.
+    rig.engine.set_slot_midi_mute(piano, false).unwrap();
+    rig.engine.set_chain_midi_mute(rig.chain, true).unwrap();
+    assert!(rig.engine.midi_muted(piano));
+    keys.send(&[0x90, 64, 100]);
+    block(&mut rt);
+    assert!(rig.heard("Piano").is_empty());
+    rig.engine.set_chain_midi_mute(rig.chain, false).unwrap();
+    keys.send(&[0x90, 64, 100]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x90, 64, 100]]);
+
+    // Both are saved, recalled by snapshots and assignable to controls.
+    rig.engine.set_slot_midi_mute(piano, true).unwrap();
+    let muted = rig.engine.capture_snapshot("Muted");
+    rig.engine.set_slot_midi_mute(piano, false).unwrap();
+    rig.engine.recall_snapshot(muted).unwrap();
+    assert!(rig.engine.slot(piano).unwrap().midi_mute());
+    let session = rig.engine.to_session();
+    assert!(session.chains[0].slots[0].midi_mute);
+    let mut other = Rig::new();
+    other.engine.load_session(session);
+    assert!(other.engine.midi_muted(piano));
+
+    rig.engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 80,
+        },
+        ControlTarget::SlotMidiMute { slot: piano },
+    );
+    rig.engine.handle_midi(&[0xB0, 80, 0]);
+    assert!(!rig.engine.slot(piano).unwrap().midi_mute());
+    rig.engine.set_mapping(
+        MidiTrigger::Note {
+            channel: 0,
+            note: 20,
+        },
+        ControlTarget::ChainMidiMute { chain: rig.chain },
+    );
+    rig.engine.handle_midi(&[0x90, 20, 100]);
+    assert!(rig.engine.chain(rig.chain).unwrap().midi_mute());
+}

@@ -866,6 +866,19 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
     {
         actions.push(Action::SetChainSafe(chain.id, safe));
     }
+    let plays_midi = chain.slots.iter().any(|s| s.takes_midi);
+    if plays_midi {
+        let mut muted = chain.midi_mute;
+        if kit::check(ui, &mut muted, "MIDI mute")
+            .on_hover_text(
+                "MIDI routes start no new notes on this chain's plugins; notes already \
+                 sounding ring on until their keys are let go",
+            )
+            .changed()
+        {
+            actions.push(Action::SetChainMidiMute(chain.id, muted));
+        }
+    }
     ui.menu_button("MIDI learn", |ui| {
         kit::menu_spacing(ui);
         for (label, target) in [
@@ -879,7 +892,14 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
             ),
             ("Bypass", ControlTarget::ChainBypass { chain: chain.id }),
             ("Mute", ControlTarget::ChainMute { chain: chain.id }),
+            (
+                "MIDI mute",
+                ControlTarget::ChainMidiMute { chain: chain.id },
+            ),
         ] {
+            if label == "MIDI mute" && !plays_midi {
+                continue;
+            }
             if ui.button(label).clicked() {
                 actions.push(Action::Learn(target));
                 ui.close();
@@ -1278,6 +1298,9 @@ fn slot_row(
                             {
                                 Second::State("No MIDI route")
                             }
+                            None if slot.takes_midi && slot.midi_muted => {
+                                Second::State("MIDI muted")
+                            }
                             None => key.as_deref().map_or(Second::None, Second::Key),
                         };
                         let name = slot_name(ui, slot, second, key.as_deref(), out_of_play);
@@ -1583,7 +1606,7 @@ fn slot_menu(
             .on_disabled_hover_text("This plugin has no sidechain input");
     }
     if slot.takes_midi {
-        super::midi::plugin_midi_menu(ui, slot.id, slot.midi_routes, actions);
+        super::midi::plugin_midi_menu(ui, slot, actions);
     }
     ui.separator();
     if ui.add_enabled(index > 0, Button::new("Move up")).clicked() {
@@ -1952,6 +1975,8 @@ mod tests {
             takes_midi: false,
             is_instrument: false,
             midi_routes: 0,
+            midi_mute: false,
+            midi_muted: false,
         };
         // Playing: the power symbol is lit, nothing is written under the
         // name, and its latency counts.
@@ -2046,6 +2071,7 @@ mod tests {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            midi_mute: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,
             latency: 0,
@@ -2081,6 +2107,8 @@ mod tests {
             takes_midi: false,
             is_instrument: false,
             midi_routes: 0,
+            midi_mute: false,
+            midi_muted: false,
         }
     }
 

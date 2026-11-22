@@ -748,11 +748,7 @@ impl RouteState {
         // A note off is not filtered: it stops whatever this route started
         // on that key, where it started it.
         if kind == 0x80 || (kind == 0x90 && d2 == 0) {
-            let held = std::mem::take(&mut self.held[channel as usize][d1 as usize]);
-            if held != 0 {
-                let (out_channel, note) = unpack(held);
-                send([0x80 | out_channel, note, d2]);
-            }
+            self.note_off(channel, d1, d2, send);
             return;
         }
 
@@ -822,6 +818,44 @@ impl RouteState {
             0xC0 => send([0xC0 | out_channel, d1, 0]),
             0xD0 => send([0xD0 | out_channel, d1, 0]),
             0xE0 => send([0xE0 | out_channel, d1, d2]),
+            _ => {}
+        }
+    }
+
+    /// Stop the note this route started on a key, where it started it.
+    fn note_off(&mut self, channel: u8, key: u8, velocity: u8, mut send: impl FnMut([u8; 3])) {
+        let held = std::mem::take(&mut self.held[channel as usize][key as usize]);
+        if held != 0 {
+            let (out_channel, note) = unpack(held);
+            send([0x80 | out_channel, note, velocity]);
+        }
+    }
+
+    /// Run a message through the route while its plugin is MIDI muted:
+    /// nothing new gets through, but the notes it started still stop when
+    /// their keys are let go, and a sustain pedal it left down lifts when
+    /// the pedal is let up.
+    pub fn process_muted(
+        &mut self,
+        transform: &MidiTransform,
+        msg: [u8; 3],
+        mut send: impl FnMut([u8; 3]),
+    ) {
+        let [status, d1, d2] = msg;
+        if !(0x80..0xF0).contains(&status) || d1 > 0x7F || d2 > 0x7F {
+            return;
+        }
+        let channel = status & 0x0F;
+        match status & 0xF0 {
+            0x80 => self.note_off(channel, d1, d2, send),
+            0x90 if d2 == 0 => self.note_off(channel, d1, d2, send),
+            0xB0 if d1 == 64 && d2 < 64 => {
+                let out = transform.channel.unwrap_or(channel) & 0x0F;
+                if self.sustain & (1 << out) != 0 {
+                    self.sustain &= !(1 << out);
+                    send([0xB0 | out, 64, 0]);
+                }
+            }
             _ => {}
         }
     }
@@ -1206,6 +1240,34 @@ mod tests {
         out.clear();
         state.release_all(|m| out.push(m));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn muted_only_lets_go_of_what_it_started() {
+        let mut state = RouteState::new();
+        let filter = MidiFilter::default();
+        let transform = MidiTransform {
+            channel: Some(4),
+            ..MidiTransform::default()
+        };
+        let mut out = Vec::new();
+        for msg in [[0x90, 60, 90], [0xB0, 64, 127]] {
+            state.process(&filter, &transform, msg, |m| out.push(m));
+        }
+        out.clear();
+        for msg in [
+            [0x90, 62, 90],
+            [0xB0, 1, 30],
+            [0xE0, 0, 70],
+            [0x80, 62, 0],
+            [0x80, 60, 10],
+            [0xB0, 64, 0],
+            [0xB0, 64, 0],
+        ] {
+            state.process_muted(&transform, msg, |m| out.push(m));
+        }
+        assert_eq!(out, [[0x84, 60, 10], [0xB4, 64, 0]]);
+        assert!(!state.holding());
     }
 
     #[test]

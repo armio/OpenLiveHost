@@ -516,6 +516,9 @@ pub(crate) struct GraphMidiRoute {
     pub port: Option<u16>,
     pub filter: MidiFilter,
     pub transform: MidiTransform,
+    /// Its plugin, or that plugin's chain, is MIDI muted: only what lets
+    /// go of notes it started gets through.
+    pub muted: bool,
     /// The plugin it plays: its id, and where it is in this graph.
     pub dest: SlotId,
     pub chain: usize,
@@ -701,10 +704,15 @@ impl Graph {
                 let slot = &self.chains[route.chain].slots[route.slot].shared;
                 let state = &mut *route.shared.state.get();
                 let mut passed = 0;
-                state.process(&route.filter, &route.transform, packet.data, |out| {
+                let send = |out| {
                     slot.push_midi(out);
                     passed += 1;
-                });
+                };
+                if route.muted {
+                    state.process_muted(&route.transform, packet.data, send);
+                } else {
+                    state.process(&route.filter, &route.transform, packet.data, send);
+                }
                 if passed > 0 {
                     route.shared.passed.fetch_add(passed, Ordering::Relaxed);
                 }

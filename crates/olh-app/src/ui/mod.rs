@@ -66,6 +66,10 @@ pub struct SlotView {
     pub is_instrument: bool,
     /// How many MIDI routes play it.
     pub midi_routes: usize,
+    /// Its own MIDI mute, and whether it is MIDI muted at all (its own or
+    /// its chain's).
+    pub midi_mute: bool,
+    pub midi_muted: bool,
 }
 
 impl SlotView {
@@ -97,6 +101,8 @@ pub struct ChainView {
     /// Every plugin bypassed, whatever its own setting.
     pub bypass: bool,
     pub snapshot_safe: bool,
+    /// MIDI routes start no new notes on its plugins.
+    pub midi_mute: bool,
     pub input: HardwarePatch,
     pub output: HardwarePatch,
     pub latency: u32,
@@ -347,6 +353,8 @@ pub enum Action {
     CopyPlugin(SlotId, ChainId, usize),
     SetBypass(SlotId, bool),
     SetSlotSafe(SlotId, bool),
+    SetSlotMidiMute(SlotId, bool),
+    SetChainMidiMute(ChainId, bool),
     RestartPlugin(SlotId),
     /// Feed a plugin's sidechain from here, or from nothing.
     SetSidechain(SlotId, Option<SidechainSource>),
@@ -612,6 +620,8 @@ mod tests {
             takes_midi: false,
             is_instrument: false,
             midi_routes: 0,
+            midi_mute: false,
+            midi_muted: false,
         }
     }
 
@@ -627,6 +637,7 @@ mod tests {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            midi_mute: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,
             latency: 0,
