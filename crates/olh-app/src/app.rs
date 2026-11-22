@@ -104,6 +104,8 @@ pub struct App {
     param_names: std::collections::HashMap<SlotId, Vec<(u32, String)>>,
     /// The socket agents and scripts control the show through.
     agents: crate::agent::Agents,
+    /// The engine's figures as the window last read them.
+    last_stats: Option<olh_core::EngineStats>,
     ctx: egui::Context,
 }
 
@@ -170,6 +172,7 @@ impl App {
             local_addresses: Vec::new(),
             param_names: Default::default(),
             agents: Default::default(),
+            last_stats: None,
             ctx: cc.egui_ctx.clone(),
         };
         if app.settings.agent_control {
@@ -263,6 +266,7 @@ impl App {
                 rescan: &mut self.rescan,
                 midi: &self.midi,
                 midi_out: &self.midi_out,
+                last_stats: self.last_stats,
             },
         )
     }
@@ -2498,6 +2502,7 @@ impl eframe::App for App {
         let midi_ports = self.midi.port_names();
         // Read once per frame: reading resets the engine's peaks.
         let stats = self.engine.stats();
+        self.last_stats = Some(stats);
         self.state.processing.update(&stats, dt);
         let top = TopBarInfo {
             session_name: self.engine.name(),

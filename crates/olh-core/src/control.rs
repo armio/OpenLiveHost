@@ -225,6 +225,14 @@ pub trait Host {
         Err(format!("{} cannot save presets", self.name()))
     }
 
+    /// The engine's load and processing time. Reading them resets their
+    /// peaks: a host that shows them hands back what it read last instead,
+    /// so an agent asking does not take a spike away from the person
+    /// watching.
+    fn stats(&mut self, engine: &mut Engine) -> crate::engine::EngineStats {
+        engine.stats()
+    }
+
     /// A chain's peak meters since they were last read.
     fn meters(&mut self, engine: &mut Engine, chain: ChainId) -> Option<ChainMeters> {
         engine.take_meters(chain)
@@ -493,7 +501,9 @@ fn unapplied(changes: &Value, result: &Value, path: &str, out: &mut Vec<String>)
             Some(actual) => out.push(format!("{here} is {actual}")),
             // A default value is not written out.
             None if is_default_like(change) => {}
-            None => out.push(format!("{here} is not a field of it")),
+            None => out.push(format!(
+                "{here} did not take: it is not a field of it, or that is its default"
+            )),
         }
     }
 }

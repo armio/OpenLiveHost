@@ -158,6 +158,8 @@ pub struct AppHost<'a> {
     pub rescan: &'a mut Option<Rescan>,
     pub midi: &'a MidiInputs,
     pub midi_out: &'a MidiOutputs,
+    /// The engine's figures as the window last read them.
+    pub last_stats: Option<olh_core::EngineStats>,
 }
 
 impl AppHost<'_> {
@@ -332,6 +334,10 @@ impl Host for AppHost<'_> {
     fn preset_path(&mut self, plugin: &PluginDescriptor, name: &str) -> Result<PathBuf, String> {
         olh_plugins::presets::path_for(plugin, name)
             .map_err(|e| format!("Could not save the preset: {e}"))
+    }
+
+    fn stats(&mut self, engine: &mut Engine) -> olh_core::EngineStats {
+        self.last_stats.unwrap_or_else(|| engine.stats())
     }
 
     fn meters(&mut self, engine: &mut Engine, chain: olh_core::ChainId) -> Option<ChainMeters> {

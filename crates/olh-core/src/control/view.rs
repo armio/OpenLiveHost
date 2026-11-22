@@ -208,7 +208,7 @@ pub fn show(engine: &Engine, host: &dyn Host) -> Value {
 }
 
 pub fn status(engine: &mut Engine, host: &mut dyn Host) -> Value {
-    let stats = engine.stats();
+    let stats = host.stats(engine);
     let mut value = json!({
         "audio_running": stats.running,
         "sample_rate": stats.config.map(|c| c.sample_rate),

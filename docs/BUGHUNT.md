@@ -44,6 +44,7 @@ opens again".
 | `fuzz_midi` | MIDI byte streams from any port, clock bytes with timestamps | MIDI learn, controllers, MIDI clock, the routes that play plugins on the audio thread |
 | `fuzz_session` | session files, mostly with edits that keep the JSON valid | open with audio running, recall every snapshot, fire cues, save, reopen |
 | `fuzz_settings_and_controller_files` | plugin settings and controller files | apply, import, move the controls |
+| `fuzz_control` | commands agents send over the control socket: valid ones for every part of the show, then wrong types, odd names and ids, huge numbers, missing and extra fields | parse → resolve names → every engine operation, with audio after each |
 
 They are ignored in the ordinary test run. To run them:
 
@@ -86,6 +87,7 @@ What they find is a lead, not a finding, until step 3.
 | Plugin hosting (unsafe) | `olh-plugins/src/vst3/*`, `au/*`, `olh-audio/src/coreaudio.rs`, `cores.rs`, `olh-app/src/editor_window.rs` | callbacks outliving what they point to, refcounts, sizes passed to C, plugin-supplied counts trusted, main-thread rules, teardown order, panics crossing into C |
 | Engine state | `olh-core/src/engine.rs`, `engine/*`, `session.rs`, `snapshots.rs`, `cues.rs`, `controllers.rs` | ids left pointing at removed things, sessions with duplicate or absurd values, what a save does not keep, fades and recalls racing, GO after edits |
 | Network and files | `olh-core/src/osc.rs`, `remote.rs`, `olh-audio/src/osc.rs`, `olh-plugins/src/presets.rs`, every `from_json` | parsers trusting lengths, paths built from names, what an unauthenticated sender can make the show do |
+| Agent control | `olh-core/src/control.rs`, `control/*`, `olh-app/src/agent.rs`, `olh-cli/src/agent.rs`, `mcp.rs` | who can open the socket, a command that does more (or less) than the same action in the app, names resolving to the wrong thing, unsaved work thrown away, a slow command holding up the interface |
 | Interface | `olh-app/src/*` | actions applied to the wrong thing after a list changed, windows and state lost on hide or focus changes |
 
 ### 3. Triage

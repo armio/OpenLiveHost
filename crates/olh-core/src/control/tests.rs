@@ -576,3 +576,19 @@ fn commands_reach_the_show_over_the_socket() {
     assert!(!path.exists(), "the socket is tidied away");
     assert!(server::Client::connect(&path).is_err());
 }
+
+/// docs/AGENTS.md lists every command, so what agents and people read
+/// cannot fall behind.
+#[test]
+fn the_guide_for_agents_lists_every_command() {
+    let guide = include_str!("../../../../docs/AGENTS.md");
+    let missing: Vec<&str> = catalogue()
+        .iter()
+        .map(|c| c.name)
+        .filter(|name| !guide.contains(&format!("| `{name}` |")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "docs/AGENTS.md does not list: {missing:?}"
+    );
+}

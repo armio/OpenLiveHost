@@ -130,6 +130,13 @@ fn tools() -> Vec<Value> {
         .collect()
 }
 
+/// A PNG file, as base64 for an image in a tool's answer.
+fn picture(path: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = std::fs::read(path).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 fn reply(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
@@ -185,17 +192,26 @@ pub fn handle(target: &mut Target, message: &Value) -> Option<Value> {
                 Some(_) => return Some(error(id, -32602, "arguments is an object")),
             };
             command["command"] = json!(name);
-            let (text, is_error) = match target.call(command) {
+            let (text, is_error, picture) = match target.call(command) {
                 Ok(result) => (
                     serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
                     false,
+                    // The agent sees the picture, not just where it is.
+                    (name == "screenshot")
+                        .then(|| result["path"].as_str().map(picture))
+                        .flatten()
+                        .flatten(),
                 ),
-                Err(err) => (err, true),
+                Err(err) => (err, true, None),
             };
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            if let Some(data) = picture {
+                content.push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+            }
             reply(
                 id,
                 json!({
-                    "content": [{ "type": "text", "text": text }],
+                    "content": content,
                     "isError": is_error,
                 }),
             )
