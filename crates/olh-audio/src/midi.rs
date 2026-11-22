@@ -16,7 +16,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 use midir::{Ignore, MidiInput, MidiInputConnection};
-use olh_core::midi::split_messages;
+use olh_core::midi::{split_messages, transport_messages};
 
 const CLIENT_NAME: &str = "OpenLiveHost";
 
@@ -25,6 +25,9 @@ const CLIENT_NAME: &str = "OpenLiveHost";
 pub struct MidiInputMessage {
     pub port: String,
     pub data: Vec<u8>,
+    /// When it arrived, in microseconds from a start of the port's own:
+    /// steady enough to tell a clock's tempo from.
+    pub stamp: u64,
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -86,9 +89,9 @@ impl MidiInputs {
                     continue;
                 }
             };
-            // Clock and active sensing would flood the queue; sysex is not
-            // used for control.
-            input.ignore(Ignore::All);
+            // Active sensing would flood the queue, and SysEx is not used
+            // for control; the beat clock is let through for following it.
+            input.ignore(Ignore::SysexAndActiveSense);
             let tx = self.tx.clone();
             let waker = self.waker.clone();
             let route = self.routes.as_ref().map(|routes| routes.port(&name));
@@ -96,7 +99,8 @@ impl MidiInputs {
             let result = input.connect(
                 port,
                 "olh-in",
-                move |_timestamp, data, _| {
+                move |stamp, data, _| {
+                    let mut wake = false;
                     // A port can deliver several messages at once.
                     split_messages(data, |message| {
                         if let Some(route) = &route {
@@ -105,10 +109,25 @@ impl MidiInputs {
                         let _ = tx.send(MidiInputMessage {
                             port: port_name.clone(),
                             data: message.to_vec(),
+                            stamp,
                         });
+                        wake = true;
                     });
-                    if let Some(waker) = &waker {
-                        waker();
+                    // The clock goes to the control thread only. Its ticks
+                    // (dozens a second) do not wake it: their stamps say
+                    // when they came, and it looks often enough anyway.
+                    transport_messages(data, |message| {
+                        let _ = tx.send(MidiInputMessage {
+                            port: port_name.clone(),
+                            data: message.to_vec(),
+                            stamp,
+                        });
+                        wake |= message[0] != 0xF8;
+                    });
+                    if wake {
+                        if let Some(waker) = &waker {
+                            waker();
+                        }
                     }
                 },
                 (),

@@ -124,8 +124,19 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **MIDI devices by name** — give a device a name of your own (*Keys* for
   a long port name); when one is missing, hand its routes to the device
   that replaces it.
+- **Tempo and transport** — a tempo, a time signature, and a transport
+  that plays and stops (Space, or *Play* in the header), returns to zero
+  and shows where it is as bar, beat and sixteenth. Plugins are told all
+  of it, so arpeggiators, drum machines and loopers start and stop with
+  it. *Setup → Tempo and transport* follows a MIDI beat clock from a
+  chosen input (its tempo, and its start, stop and song position unless
+  told to take the tempo only), with an offset and how many ticks to
+  average, and sets how many taps tap tempo averages and whether it waits
+  for them all. Snapshots keep the time signature with the tempo, and a
+  tempo cue can set it.
 - **MIDI control** — MIDI learn for gains, mutes, bypasses, plugin
-  parameters, snapshot recall, cues, tap tempo and stop all notes. MIDI
+  parameters, snapshot recall, cues, tap tempo, the transport and stop all
+  notes. MIDI
   assigned to a control plays no plugin. Controllers plugged in mid-session
   are picked up automatically.
 - **Hardware controllers** — *Setup → Controllers* defines each piece of
@@ -134,7 +145,8 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   ready made), an OSC controller or Companion with a Stream Deck. Each
   button, knob and fader is learned by moving it. **Controller maps** say
   what the controls drive (gains, mutes, bypasses, a plugin's on/off and
-  mute, parameters, snapshots, cues, tap tempo); there can be as many as
+  mute, parameters, snapshots, cues, tap tempo, the transport); there can
+  be as many as
   needed, and snapshots and cues switch them, so the same hardware does
   something else in every song. Transforms on a control and in a map:
   reverse, toggle, relative encoders, input and output limits, a level
@@ -146,12 +158,15 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 - **OSC control** — *Setup → OSC* listens on a UDP port (50055, as
   LiveProfessor) for the commands LiveProfessor documents: recall a snapshot
   by number or name, the next and previous, add and update; fire a cue by
-  list and number, GO, Back, step, go to top, stop all; tap tempo, stop all
-  notes, save, open, the selected plugin's switches and snapshots. So
+  list and number, GO, Back, step, go to top, stop all; tap tempo, set the
+  tempo, start and stop the transport, return to zero, MIDI clock sync on
+  and off; stop all notes, save, open, the selected plugin's switches and
+  snapshots. So
   Bitfocus Companion's LiveProfessor module (and a Stream Deck through it),
   QLab network cues and TouchOSC work as they are. Controllers are told
   what changes: snapshots added, renamed, moved and recalled, the next and
-  the active cue, the tempo, the DSP meter on request. Any cue can fire from
+  the active cue, the tempo, whether the transport plays, the DSP meter on
+  request. Any cue can fire from
   an OSC address of its own, and a send-OSC cue sends a message to a
   lighting desk, QLab or another computer. `olh run` answers OSC too.
 - **Low latency** — input and output run in a single CoreAudio callback with
@@ -328,8 +343,8 @@ For buses and sends, open *Setup → Routing matrix*. A plugin's sidechain is a
 destination there too, for anything the menu does not offer.
 
 The header shows the state of the rig at a glance: the audio device, the
-interface's round-trip latency, the processor load, dropouts, MIDI inputs
-and the tempo. Each can be clicked: for the audio settings, the CPU
+interface's round-trip latency, the processor load, dropouts, MIDI inputs,
+the transport and the tempo with its time signature. Each can be clicked: for the audio settings, the CPU
 timeline, to reset the dropout count, for the MIDI assignments.
 
 Removing a chain or a plugin, deleting a snapshot and replacing a session

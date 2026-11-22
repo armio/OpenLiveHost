@@ -146,6 +146,12 @@ impl AtomicF64 {
     pub fn set(&self, value: f64) {
         self.0.store(value.to_bits(), Ordering::Relaxed);
     }
+
+    /// Set a value and return the one it replaces, in one step.
+    #[inline]
+    pub fn swap(&self, value: f64) -> f64 {
+        f64::from_bits(self.0.swap(value.to_bits(), Ordering::Relaxed))
+    }
 }
 
 /// RAII guard that disables denormal arithmetic on the current thread.

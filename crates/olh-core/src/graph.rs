@@ -1198,6 +1198,15 @@ pub struct EngineShared {
     /// to process it.
     pub(crate) block_budget: AtomicF32,
     pub(crate) sample_pos: AtomicU64,
+    /// The transport: playing or not, where it is (in quarter notes,
+    /// written by the audio thread), a position to jump to (NaN: none),
+    /// the time signature (numerator << 16 | denominator), and how far
+    /// ahead plugins are told it is (a MIDI clock offset), in quarter notes.
+    pub(crate) playing: AtomicBool,
+    pub(crate) beats: AtomicF64,
+    pub(crate) seek: AtomicF64,
+    pub(crate) time_sig: AtomicU32,
+    pub(crate) beat_offset: AtomicF64,
     /// True while an [`RtProcessor`] created by the engine is alive.
     pub(crate) rt_alive: AtomicBool,
     /// Threads processing audio: the device's own and its helpers.
@@ -1214,6 +1223,11 @@ impl Default for EngineShared {
             block_time_peak: AtomicF32::new(0.0),
             block_budget: AtomicF32::new(0.0),
             sample_pos: AtomicU64::new(0),
+            playing: AtomicBool::new(false),
+            beats: AtomicF64::new(0.0),
+            seek: AtomicF64::new(f64::NAN),
+            time_sig: AtomicU32::new((4 << 16) | 4),
+            beat_offset: AtomicF64::new(0.0),
             rt_alive: AtomicBool::new(false),
             threads: AtomicUsize::new(1),
         }
@@ -1255,6 +1269,8 @@ pub struct RtProcessor {
     shared: Arc<EngineShared>,
     config: AudioConfig,
     transport: Transport,
+    /// Where the transport is, in quarter notes from zero.
+    beats: f64,
     /// Folds block timings into the load timeline.
     load: LoadMeter,
     /// Declared last so it is dropped last: by the time the engine sees the
@@ -1302,12 +1318,36 @@ impl RtProcessor {
                 sample_rate: config.sample_rate,
                 ..Transport::default()
             },
+            beats: 0.0,
             load: LoadMeter::new(load_samples),
         }
     }
 
     pub fn config(&self) -> &AudioConfig {
         &self.config
+    }
+
+    /// Bring the transport plugins are given up to date with the control
+    /// thread: tempo, playing, a jump, the time signature.
+    fn update_transport(&mut self) {
+        let shared = &self.shared;
+        let transport = &mut self.transport;
+        transport.tempo_bpm = shared.tempo_bpm.get();
+        transport.playing = shared.playing.load(Ordering::Relaxed);
+        // Taken in one step: a jump asked for meanwhile is not lost.
+        let seek = shared.seek.swap(f64::NAN);
+        if !seek.is_nan() {
+            self.beats = seek.max(0.0);
+            transport.song_samples =
+                (self.beats * 60.0 / transport.tempo_bpm * self.config.sample_rate) as u64;
+        }
+        let sig = shared.time_sig.load(Ordering::Relaxed);
+        transport.time_sig_num = (sig >> 16) as u16;
+        transport.time_sig_den = (sig & 0xFFFF) as u16;
+        let beats = self.beats + shared.beat_offset.get();
+        let bar = Transport::bar_length(transport.time_sig_num, transport.time_sig_den);
+        transport.beats = beats;
+        transport.bar_start = (beats / bar).floor() * bar;
     }
 
     /// Process chains that do not feed each other at the same time, on
@@ -1363,7 +1403,7 @@ impl RtProcessor {
             }
         }
 
-        self.transport.tempo_bpm = self.shared.tempo_bpm.get();
+        self.update_transport();
         // SAFETY: this processor is the unique owner of `graph`, and
         // `&mut self` guarantees a single processing thread.
         let core = unsafe {
@@ -1381,6 +1421,11 @@ impl RtProcessor {
         self.shared
             .sample_pos
             .store(self.transport.sample_pos, Ordering::Relaxed);
+        if self.transport.playing {
+            self.transport.song_samples += frames as u64;
+            self.beats += frames as f64 * self.transport.tempo_bpm / 60.0 / self.config.sample_rate;
+        }
+        self.shared.beats.set(self.beats);
 
         if frames > 0 {
             let budget = frames as f64 / self.config.sample_rate;

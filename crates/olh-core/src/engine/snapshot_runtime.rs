@@ -217,6 +217,7 @@ impl Engine {
         snapshot.midi_routes = Some(self.midi_routes.clone());
         snapshot.tempo_bpm = Some(self.tempo());
         snapshot.controller_map = self.active_map;
+        snapshot.time_signature = Some(self.time_signature);
     }
 
     /// Store what is set now as a new snapshot at the end of the list, with
@@ -460,6 +461,9 @@ impl Engine {
         self.begin_batch();
 
         if part(SnapshotPart::Tempo) {
+            if let Some(signature) = snapshot.time_signature {
+                self.set_time_signature(signature);
+            }
             if let Some(bpm) = snapshot.tempo_bpm {
                 let from = self.tempo();
                 if !fade {

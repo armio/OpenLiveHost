@@ -1,7 +1,7 @@
 //! The header (session, menus, status lights, tempo), the MIDI-learn notice
 //! under it, and the status bar at the bottom of the window.
 
-use eframe::egui::{self, Align, DragValue, Label, Layout, Margin, RichText, Ui};
+use eframe::egui::{self, Align, Align2, DragValue, Label, Layout, Margin, RichText, Ui};
 use olh_audio::{Latency, StreamInfo, NULL_DEVICE_ID};
 use olh_core::layout::Shape;
 use olh_core::{ControlTarget, EngineStats};
@@ -29,6 +29,13 @@ pub struct TopBarInfo<'a> {
     pub settings_across_kinds: bool,
     /// Quick Assign is on.
     pub quick_assign: bool,
+    pub playing: bool,
+    /// Where the transport is: `12.3.1`.
+    pub position: String,
+    pub time_signature: olh_core::transport::TimeSignature,
+    /// Following a MIDI clock, and whether one is arriving.
+    pub clock_sync: bool,
+    pub clock_arriving: bool,
 }
 
 /// The state of the audio device, as a light and a word.
@@ -76,8 +83,16 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_height(theme::TOUCH);
-                // How much room there is decides how much is said.
-                let roomy = ui.available_width() >= 1120.0;
+                // How much room there is decides how much is said: the
+                // Quick Assign pill, when it is on, takes the MIDI light's
+                // place and, when narrower still, the transport position's.
+                let room = ui.available_width();
+                let roomy = room >= 1120.0;
+                let (midi_room, position_room) = if info.quick_assign {
+                    (room >= 1400.0, room >= 1240.0)
+                } else {
+                    (roomy, roomy)
+                };
 
                 session_title(ui, info, if roomy { 240.0 } else { 170.0 });
                 // A hairline between what the session is and what can be done.
@@ -91,15 +106,25 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                 menus(ui, info, state, actions);
 
                 kit::right_aligned(ui, "status", |ui| {
-                    ui.spacing_mut().item_spacing.x = 22.0;
+                    ui.spacing_mut().item_spacing.x = if roomy { 22.0 } else { 14.0 };
+                    // Narrow, the latency waits in Setup → Audio device;
+                    // narrow with Quick Assign on (setting up, not a show),
+                    // so do the dropouts and the snapshot.
+                    let showing = !(info.quick_assign && !roomy);
                     audio_block(ui, info, state);
-                    latency_block(ui, info, state);
-                    cpu_light_block(ui, info, state);
-                    dropouts_light(ui, info, actions);
                     if roomy {
+                        latency_block(ui, info, state);
+                    }
+                    cpu_light_block(ui, info, state);
+                    if showing {
+                        dropouts_light(ui, info, actions);
+                    }
+                    if midi_room {
                         midi_light(ui, info, state);
                     }
-                    snapshot_block(ui, info, state);
+                    if showing {
+                        snapshot_block(ui, info, state);
+                    }
                     if info.quick_assign {
                         // Hard to miss while it is on: every touch maps.
                         if Pill::new("Quick Assign")
@@ -111,7 +136,8 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                             actions.push(Action::SetQuickAssign(false));
                         }
                     }
-                    tempo(ui, info, actions);
+                    transport_block(ui, info, position_room, actions);
+                    tempo(ui, info, state, actions);
                 });
             });
         });
@@ -241,6 +267,14 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
                 .clicked()
             {
                 state.show_controllers = true;
+                ui.close();
+            }
+            if ui
+                .button("Tempo and transport…")
+                .on_hover_text("The time signature, following a MIDI clock, tap tempo")
+                .clicked()
+            {
+                state.show_transport = true;
                 ui.close();
             }
             if ui
@@ -590,7 +624,78 @@ fn snapshot_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
     }
 }
 
-fn tempo(ui: &mut Ui, info: &TopBarInfo<'_>, actions: &mut Vec<Action>) {
+/// Play and stop, where the transport is, and whether a clock leads it.
+fn transport_block(
+    ui: &mut Ui,
+    info: &TopBarInfo<'_>,
+    show_position: bool,
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        ui.spacing_mut().item_spacing.x = theme::TOUCH_GAP;
+        let (word, kind) = if info.playing {
+            ("Stop", kit::Kind::Signal)
+        } else {
+            ("Play", kit::Kind::Glass)
+        };
+        let play = Pill::new(word).kind(kind).show(ui).on_hover_ui(|ui| {
+            kit::tooltip_spacing(ui);
+            ui.label(kit::strong(if info.playing {
+                "The transport plays"
+            } else {
+                "The transport is stopped"
+            }));
+            ui.label(format!("At {} · Space plays and stops", info.position));
+            ui.label(kit::hint("Right-click to go back to zero or MIDI learn"));
+        });
+        play.context_menu(|ui| {
+            if ui.button("Return to zero").clicked() {
+                actions.push(Action::ReturnToZero);
+                ui.close();
+            }
+            if ui.button("MIDI learn: start and stop").clicked() {
+                actions.push(Action::Learn(ControlTarget::TransportPlay));
+                ui.close();
+            }
+            if ui.button("MIDI learn: return to zero").clicked() {
+                actions.push(Action::Learn(ControlTarget::ReturnToZero));
+                ui.close();
+            }
+        });
+        if play.clicked() {
+            actions.push(Action::TogglePlay);
+        }
+        if show_position {
+            // Wide enough for `999.16.4` without the row shifting.
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 20.0), egui::Sense::hover());
+            ui.painter().text(
+                rect.left_center(),
+                Align2::LEFT_CENTER,
+                &info.position,
+                theme::mono(theme::SIZE_BODY),
+                theme::INK,
+            );
+        }
+        if info.clock_sync {
+            kit::led(
+                ui,
+                if info.clock_arriving {
+                    Led::On
+                } else {
+                    Led::Caution
+                },
+            )
+            .on_hover_text(if info.clock_arriving {
+                "Following the MIDI clock"
+            } else {
+                "Following a MIDI clock, but none is arriving"
+            });
+        }
+    });
+}
+
+fn tempo(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
     // No caption: the unit says what the figure is, and both parts are a
     // fingertip high.
     ui.horizontal(|ui| {
@@ -611,6 +716,21 @@ fn tempo(ui: &mut Ui, info: &TopBarInfo<'_>, actions: &mut Vec<Action>) {
         {
             actions.push(Action::SetTempo(tempo));
         }
+        let signature = info.time_signature.to_string();
+        let sig = ui
+            .add(egui::Button::new(kit::figure(&signature)).frame(false))
+            .on_hover_text("Time signature · click to change");
+        // Stays open while it is used: the steps are small.
+        egui::Popup::from_toggle_button_response(&sig)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                kit::menu_spacing(ui);
+                super::transport::signature_editor(ui, info.time_signature, actions);
+                if ui.button("Tempo and transport…").clicked() {
+                    state.show_transport = true;
+                    ui.close();
+                }
+            });
         let tap = Pill::new("Tap")
             .show(ui)
             .on_hover_text("Tap the tempo · MIDI learn for it is in Setup → MIDI control");

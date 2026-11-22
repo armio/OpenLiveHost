@@ -37,6 +37,11 @@ pub enum EngineCommand {
     TapTempo,
     /// Set the tempo, in beats per minute.
     Tempo(f64),
+    /// Start the transport, or stop it if it is playing.
+    StartStopTransport,
+    ReturnToZero,
+    /// Follow the MIDI clock, or stop following it.
+    ClockSyncOnOff,
     StopAllNotes,
 }
 
@@ -109,9 +114,12 @@ pub fn parse(message: &OscMessage) -> Remote {
         "/command/cuelists/gototop" => engine(EngineCommand::GoToTop),
         "/command/cuelists/stopallcues" => engine(EngineCommand::StopAllCues),
         "/command/transport&tempo/tempotap" => engine(EngineCommand::TapTempo),
+        "/command/transport&tempo/startstoptransport" => engine(EngineCommand::StartStopTransport),
+        "/command/transport&tempo/returntozero" => engine(EngineCommand::ReturnToZero),
+        "/command/transport&tempo/midiclocksynconoff" => engine(EngineCommand::ClockSyncOnOff),
         "/command/general/midipanic" => engine(EngineCommand::StopAllNotes),
-        // Not in LiveProfessor's list: set the tempo outright.
-        "/tempo" => match message.number() {
+        // Set the tempo outright; `/Tempo` is the older form.
+        "/transport/tempo" | "/tempo" => match message.number() {
             Some(bpm) if bpm.is_finite() && bpm > 0.0 => engine(EngineCommand::Tempo(bpm)),
             _ => Remote::Unknown,
         },
@@ -192,6 +200,15 @@ pub struct ShowState {
     pub next_cue: Option<String>,
     pub active_cue: Option<String>,
     pub tempo: f64,
+    pub playing: bool,
+}
+
+fn tempo_message(tempo: f64) -> OscMessage {
+    OscMessage::new("/Transport/Tempo", vec![OscArg::Float(tempo as f32)])
+}
+
+fn playing_message(playing: bool) -> OscMessage {
+    OscMessage::new("/Transport/Playing", vec![OscArg::Int(playing as i32)])
 }
 
 fn named(address: &str, name: &str, index: usize) -> OscMessage {
@@ -231,10 +248,8 @@ impl ShowState {
             "/CueLists/ActiveCue",
             vec![OscArg::String(self.active_cue.clone().unwrap_or_default())],
         ));
-        out.push(OscMessage::new(
-            "/Tempo",
-            vec![OscArg::Float(self.tempo as f32)],
-        ));
+        out.push(tempo_message(self.tempo));
+        out.push(playing_message(self.playing));
         out
     }
 
@@ -295,10 +310,10 @@ impl ShowState {
             ));
         }
         if (self.tempo - before.tempo).abs() > 1e-6 {
-            out.push(OscMessage::new(
-                "/Tempo",
-                vec![OscArg::Float(self.tempo as f32)],
-            ));
+            out.push(tempo_message(self.tempo));
+        }
+        if self.playing != before.playing {
+            out.push(playing_message(self.playing));
         }
         out
     }
@@ -385,6 +400,7 @@ mod tests {
             next_cue: Some("2 Chorus".into()),
             active_cue: Some("1 Verse".into()),
             tempo: 120.0,
+            playing: false,
         };
         let after = ShowState {
             snapshots: vec![
@@ -396,6 +412,7 @@ mod tests {
             next_cue: Some("2 Chorus".into()),
             active_cue: Some("2 Chorus".into()),
             tempo: 96.0,
+            playing: true,
         };
         let sent: Vec<String> = after
             .changes_since(&before)
@@ -411,12 +428,14 @@ mod tests {
                 "/GlobalSnapshots/Moved",
                 r#"/GlobalSnapshots/Recalled "Verse" 1"#,
                 r#"/CueLists/ActiveCue "2 Chorus""#,
-                "/Tempo 96.0",
+                "/Transport/Tempo 96.0",
+                "/Transport/Playing 1",
             ]
         );
         assert!(after.changes_since(&after).is_empty());
         let cleared = ShowState {
             tempo: 96.0,
+            playing: true,
             ..ShowState::default()
         };
         assert_eq!(

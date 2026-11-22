@@ -9,6 +9,7 @@ use olh_core::cues::{self, MuteSwitch, RouteSwitch};
 use olh_core::session::{
     ControllerMapId, CueId, CueListId, MidiRouteId, OscDestinationId, PluginSnapshotId, SnapshotId,
 };
+use olh_core::transport::TimeSignature;
 use olh_core::{ChainId, Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, SlotId};
 
 use super::kit::{self, Icon, Kind, Led, Pill, Tone};
@@ -166,7 +167,13 @@ pub fn cue_detail(cue: &Cue, info: &CueInfo<'_>) -> String {
             1 => "Switches 1 MIDI route".to_string(),
             n => format!("Switches {n} MIDI routes"),
         },
-        CueAction::Tempo { bpm } => format!("Tempo {bpm:.1} bpm"),
+        CueAction::Tempo {
+            bpm,
+            time_signature,
+        } => match time_signature {
+            Some(signature) => format!("Tempo {bpm:.1} bpm in {signature}"),
+            None => format!("Tempo {bpm:.1} bpm"),
+        },
         CueAction::AudioRoute { chain, .. } => format!("Patches {}", info.chain_name(*chain)),
         CueAction::SendMidi { port, .. } => format!("Sends MIDI to {port}"),
         CueAction::ControllerMap { map } => {
@@ -1042,7 +1049,10 @@ fn cue_editor(
                 }
             });
         }
-        CueAction::Tempo { bpm } => {
+        CueAction::Tempo {
+            bpm,
+            time_signature,
+        } => {
             ui.horizontal(|ui| {
                 label(ui, "Tempo");
                 let mut tenths = (*bpm * 10.0).round() as i32;
@@ -1063,6 +1073,40 @@ fn cue_editor(
                 }
                 ui.label(kit::hint("bpm"));
             });
+            let mut sets = time_signature.is_some();
+            if kit::check(ui, &mut sets, "Also set the time signature").changed() {
+                *time_signature = sets.then(TimeSignature::default);
+            }
+            if let Some(signature) = time_signature {
+                ui.horizontal(|ui| {
+                    label(ui, "Time signature");
+                    let mut num = signature.num as i32;
+                    if kit::stepper(
+                        ui,
+                        &mut num,
+                        1..=32,
+                        "beats in a bar",
+                        |n| n.to_string(),
+                        |t| t.parse().ok(),
+                    ) {
+                        signature.num = num as u16;
+                    }
+                    ui.label("over");
+                    for den in super::transport::DENOMINATORS {
+                        let text = den.to_string();
+                        if kit::toggle_chip(
+                            ui,
+                            den == signature.den,
+                            &text,
+                            &format!("{text} to a beat"),
+                        )
+                        .clicked()
+                        {
+                            signature.den = den;
+                        }
+                    }
+                });
+            }
         }
         CueAction::AudioRoute {
             chain,

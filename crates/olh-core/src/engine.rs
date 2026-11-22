@@ -40,6 +40,7 @@ mod cue_runtime;
 mod plugin_runtime;
 mod remote_runtime;
 mod snapshot_runtime;
+mod transport_runtime;
 pub use cue_runtime::Clock;
 
 /// Widest chain the engine supports.
@@ -807,6 +808,11 @@ pub struct Engine {
     control_runtime: controller_runtime::ControlRuntime,
     /// Values of the parameters controls drive, kept for feedback.
     param_cache: HashMap<(SlotId, u32), f32>,
+    /// The time signature, following a MIDI clock, tap tempo's settings.
+    time_signature: crate::transport::TimeSignature,
+    midi_clock: crate::transport::MidiClockSettings,
+    clock_state: transport_runtime::ClockRuntime,
+    tap: crate::transport::TapSettings,
     cue_lists: Vec<CueList>,
     /// The list GO, the keyboard and MIDI controls act on.
     armed_list: Option<CueListId>,
@@ -870,6 +876,10 @@ impl Engine {
             touch_turn: None,
             control_runtime: Default::default(),
             param_cache: HashMap::new(),
+            time_signature: Default::default(),
+            midi_clock: Default::default(),
+            clock_state: Default::default(),
+            tap: Default::default(),
             cue_lists: Vec::new(),
             armed_list: None,
             cue_state: HashMap::new(),
@@ -1039,6 +1049,7 @@ impl Engine {
     pub fn idle(&mut self) -> Vec<EngineEvent> {
         // Cues waiting for their moment, and fades on their way.
         self.advance_cues();
+        self.check_clock_drift();
         // Messages from the audio thread.
         if let Some(link) = self.link.as_mut() {
             link.flush();
@@ -1149,25 +1160,31 @@ impl Engine {
 
     pub fn set_tempo(&mut self, bpm: f64) {
         self.shared.tempo_bpm.set(bpm.clamp(20.0, 400.0));
+        self.update_beat_offset();
         self.modified = true;
     }
 
-    /// Register a tap; from the second tap on, the tempo follows the taps.
+    /// Register a tap: the tempo follows the average of the last taps, from
+    /// the second tap on or once there are enough (tap settings).
     pub fn tap_tempo(&mut self) {
-        self.tap_tempo_at(Instant::now());
+        let now = (self.clock)();
+        self.tap_tempo_at(now);
     }
 
     fn tap_tempo_at(&mut self, now: Instant) {
+        // Stopping for three seconds starts afresh.
         if let Some(last) = self.taps.last() {
-            if now.saturating_duration_since(*last) > Duration::from_secs(2) {
+            if now.saturating_duration_since(*last) > Duration::from_secs(3) {
                 self.taps.clear();
             }
         }
         self.taps.push(now);
-        if self.taps.len() > 8 {
+        let average = self.tap.average.max(2) as usize;
+        while self.taps.len() > average {
             self.taps.remove(0);
         }
-        if self.taps.len() >= 2 {
+        let needed = if self.tap.wait { average } else { 2 };
+        if self.taps.len() >= needed {
             let span = now.saturating_duration_since(self.taps[0]).as_secs_f64();
             let interval = span / (self.taps.len() - 1) as f64;
             if interval > 0.0 {
@@ -3442,6 +3459,26 @@ impl Engine {
                     self.tap_tempo();
                 }
             }
+            ControlTarget::TransportPlay => {
+                if midi::fires(value) {
+                    self.toggle_transport();
+                }
+            }
+            ControlTarget::TransportStop => {
+                if midi::fires(value) {
+                    self.stop_transport();
+                }
+            }
+            ControlTarget::ReturnToZero => {
+                if midi::fires(value) {
+                    self.return_to_zero();
+                }
+            }
+            ControlTarget::ClockSync => {
+                if midi::fires(value) {
+                    self.toggle_clock_sync();
+                }
+            }
         }
         Ok(())
     }
@@ -3505,6 +3542,9 @@ impl Engine {
             version: SESSION_VERSION,
             name: self.name.clone(),
             tempo_bpm: self.tempo(),
+            time_signature: self.time_signature,
+            midi_clock: self.midi_clock.clone(),
+            tap: self.tap,
             recall_mode: self.recall_mode,
             latency_compensation: self.latency_compensation,
             chains,
@@ -3800,6 +3840,11 @@ impl Engine {
             .set(session.tempo_bpm.clamp(20.0, 400.0));
         self.recall_mode = session.recall_mode;
         self.latency_compensation = session.latency_compensation;
+        self.set_time_signature(session.time_signature);
+        self.midi_clock = session.midi_clock;
+        self.clock_state = Default::default();
+        self.tap = session.tap;
+        self.update_beat_offset();
 
         // Plugins with a sidechain connection in the file are activated with
         // their sidechain from the start.

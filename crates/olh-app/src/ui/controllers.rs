@@ -867,6 +867,10 @@ fn target_menu(
             ("Go to top", ControlTarget::CueGoToTop),
             ("Stop all cues", ControlTarget::StopAllCues),
             ("Tap tempo", ControlTarget::TapTempo),
+            ("Start and stop the transport", ControlTarget::TransportPlay),
+            ("Stop the transport", ControlTarget::TransportStop),
+            ("Return to zero", ControlTarget::ReturnToZero),
+            ("Follow the MIDI clock on and off", ControlTarget::ClockSync),
             ("Stop all notes", ControlTarget::StopAllNotes),
         ] {
             if ui.button(label).clicked() {

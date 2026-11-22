@@ -367,6 +367,9 @@ pub struct Snapshot {
     /// The controller map in use, when one was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_map: Option<ControllerMapId>,
+    /// The time signature, recalled with the tempo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_signature: Option<crate::transport::TimeSignature>,
 }
 
 /// An entry in the single cue list of sessions from before cue lists
@@ -410,6 +413,23 @@ pub struct Session {
     pub name: String,
     #[serde(default = "default_tempo")]
     pub tempo_bpm: f64,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::transport::TimeSignature::is_default"
+    )]
+    pub time_signature: crate::transport::TimeSignature,
+    /// Following an incoming MIDI beat clock.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::transport::MidiClockSettings::is_default"
+    )]
+    pub midi_clock: crate::transport::MidiClockSettings,
+    /// How tap tempo averages.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::transport::TapSettings::is_default"
+    )]
+    pub tap: crate::transport::TapSettings,
     #[serde(default)]
     pub recall_mode: RecallMode,
     /// Line up signals that meet after passing through different amounts of
@@ -477,6 +497,9 @@ impl Default for Session {
             version: SESSION_VERSION,
             name: String::new(),
             tempo_bpm: default_tempo(),
+            time_signature: Default::default(),
+            midi_clock: Default::default(),
+            tap: Default::default(),
             recall_mode: RecallMode::default(),
             latency_compensation: true,
             chains: Vec::new(),
@@ -697,6 +720,7 @@ mod tests {
                 routes: Some(vec![]),
                 tempo_bpm: Some(96.0),
                 controller_map: None,
+                time_signature: Some(crate::transport::TimeSignature { num: 6, den: 8 }),
                 midi_routes: None,
                 chains: vec![ChainSnapshot {
                     chain: ChainId(1),

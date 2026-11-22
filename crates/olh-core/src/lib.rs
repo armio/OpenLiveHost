@@ -36,6 +36,7 @@ pub mod plugin;
 pub mod remote;
 pub mod session;
 pub mod snapshots;
+pub mod transport;
 pub mod util;
 
 pub use buffer::AudioBuffer;

@@ -599,6 +599,33 @@ their messages with the engine (`Engine::take_osc_out`), which never
 touches the network itself; the same `OscControl` serves the app and
 `olh run`.
 
+## Tempo and transport
+
+The transport lives in `EngineShared` as atomics the control thread sets
+and the audio thread reads at the start of every block: whether it plays,
+a position to jump to (NaN when there is none, taken with a swap so a jump
+asked for meanwhile is never lost), the time signature packed into one
+word, and how far ahead plugins are told it is (a MIDI clock's offset, in
+beats). The audio thread keeps the position: while playing it adds each
+block's length in beats at the block's tempo, and publishes where it is
+for the interface. Every plugin's `Transport` carries the tempo, the time
+signature, whether it plays, the samples and quarter notes since zero and
+where the bar began; the VST3 host fills its process context from it (with
+the playing, musical time, bar position and continuous time flags), and the
+Audio Unit host answers the beat-and-tempo, musical-time and
+transport-state callbacks from atomics updated every block.
+
+A MIDI clock is followed on the control thread. MIDI inputs pass its
+ticks, start, continue, stop and song position on with the time they
+arrived (the MIDI system's stamp, in microseconds); ticks do not wake the
+interface, which looks often enough. `ClockFollower` turns the stamps into
+a tempo, averaged over a chosen number of ticks and started afresh after a
+gap; start and song position say where the next tick is, and once the
+ticks that arrived together have been handled (`Engine::idle`), a
+transport more than a sixteenth away from the clock is put back where the
+clock says. Tap tempo keeps the last taps the settings ask for and starts
+afresh after three seconds without one.
+
 ## Audio I/O
 
 `olh-audio` opens a device in two steps — `prepare` (configure the device,

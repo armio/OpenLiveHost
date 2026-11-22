@@ -761,9 +761,20 @@ impl Engine {
                 }
                 self.end_batch();
             }
-            CueAction::Tempo { bpm } => match fade {
-                None => self.set_tempo(*bpm),
+            CueAction::Tempo {
+                bpm,
+                time_signature,
+            } => match fade {
+                None => {
+                    if let Some(signature) = time_signature {
+                        self.set_time_signature(*signature);
+                    }
+                    self.set_tempo(*bpm)
+                }
                 Some(length) => {
+                    if let Some(signature) = time_signature {
+                        self.set_time_signature(*signature);
+                    }
                     let from = self.tempo();
                     self.player.fades.push(Fade {
                         step,

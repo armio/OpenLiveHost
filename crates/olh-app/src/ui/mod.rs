@@ -40,6 +40,7 @@ pub mod snapshots;
 pub mod theme;
 pub mod timeline;
 pub mod top_bar;
+pub mod transport;
 pub mod widgets;
 pub mod windows;
 
@@ -344,6 +345,7 @@ pub struct UiState {
     pub show_cue_lists: bool,
     pub show_osc: bool,
     pub show_controllers: bool,
+    pub show_transport: bool,
     /// The controller and control chosen in the Controllers window.
     pub selected_controller: Option<olh_core::session::ControllerId>,
     pub selected_control: Option<olh_core::session::ControlId>,
@@ -550,6 +552,11 @@ pub enum Action {
 
     SetTempo(f64),
     TapTempo,
+    TogglePlay,
+    ReturnToZero,
+    SetTimeSignature(olh_core::transport::TimeSignature),
+    SetMidiClock(olh_core::transport::MidiClockSettings),
+    SetTapSettings(olh_core::transport::TapSettings),
 
     Learn(ControlTarget),
     CancelLearn,
