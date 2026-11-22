@@ -607,3 +607,57 @@ fn a_direct_gain_cue_during_a_fade_sticks() {
         assert_eq!(rig.output_gain(), -6.0);
     }
 }
+
+/// GO after the next cue was moved away still goes on: to the cue after
+/// the one fired last, rather than doing nothing.
+#[test]
+fn go_after_the_next_cue_is_moved_away_goes_on() {
+    let mut rig = Rig::new();
+    let chain = rig.chain;
+    let a = rig.add(None, cue(output_gain(chain, -1.0)));
+    let b = rig.add(None, cue(output_gain(chain, -2.0)));
+    let c = rig.add(None, cue(output_gain(chain, -3.0)));
+    rig.engine.go().unwrap();
+    assert_eq!(rig.engine.next_cue(rig.list), Some(b));
+    // B goes to another list.
+    let other = rig.engine.add_cue_list("Encore");
+    rig.engine.move_cue(b, other, None, 0).unwrap();
+    assert_eq!(rig.engine.next_cue(rig.list), Some(c));
+    rig.engine.arm_cue_list(rig.list).unwrap();
+    rig.engine.go().unwrap();
+    assert_eq!(rig.output_gain(), -3.0);
+    let _ = a;
+}
+
+/// A cue deleted while it waits in a running group does not fire; one
+/// edited meanwhile fires as edited.
+#[test]
+fn a_waiting_cue_deleted_or_edited_follows_the_change() {
+    let mut rig = Rig::new();
+    let chain = rig.chain;
+    rig.engine.set_chain_output_gain_db(chain, 0.0).unwrap();
+    let step = rig.add(None, group("Song 4", GroupMode::FireAll));
+    let blackout = rig.add(
+        Some(step),
+        timed(cue(output_gain(chain, -60.0)), 30.0, 0.0, 0.0),
+    );
+    let lower = rig.add(
+        Some(step),
+        timed(cue(output_gain(chain, -6.0)), 20.0, 0.0, 0.0),
+    );
+    rig.engine.go().unwrap();
+    rig.wait(10.0);
+    rig.engine.remove_cue(blackout).unwrap();
+    // Edited while it waits: -12 instead of -6.
+    let mut edited = rig.engine.cue(lower).unwrap().1.clone();
+    edited.action = output_gain(chain, -12.0);
+    rig.engine.update_cue(edited).unwrap();
+    rig.wait(15.0);
+    assert_eq!(rig.output_gain(), -12.0);
+    rig.wait(10.0);
+    assert_eq!(
+        rig.output_gain(),
+        -12.0,
+        "the deleted blackout did not fire"
+    );
+}

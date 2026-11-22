@@ -184,6 +184,13 @@ pub struct Slot {
     place: Option<Place>,
 }
 
+/// Where a continuous value driving a one-shot action comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OneShotSource {
+    Mapping(MidiTrigger),
+    Control(crate::session::ControlId),
+}
+
 /// A route's gain as a factor, never above the most any gain in the
 /// program can be (+24 dB): a damaged file's +300 dB route would otherwise
 /// reach the outputs as is.
@@ -833,6 +840,12 @@ pub struct Engine {
     control_runtime: controller_runtime::ControlRuntime,
     /// Values of the parameters controls drive, kept for feedback.
     param_cache: HashMap<(SlotId, u32), f32>,
+    /// Whether each continuous source of a one-shot action (a pedal on
+    /// GO) is past its middle: it fires on the way up only.
+    one_shot_high: HashMap<(OneShotSource, ControlTarget), bool>,
+    /// Targets a controller's control drove from the MIDI message being
+    /// handled, which MIDI learn mappings of it then leave alone.
+    driven: Vec<ControlTarget>,
     /// The time signature, following a MIDI clock, tap tempo's settings.
     time_signature: crate::transport::TimeSignature,
     midi_clock: crate::transport::MidiClockSettings,
@@ -901,6 +914,8 @@ impl Engine {
             touch_turn: None,
             control_runtime: Default::default(),
             param_cache: HashMap::new(),
+            one_shot_high: HashMap::new(),
+            driven: Vec::new(),
             time_signature: Default::default(),
             midi_clock: Default::default(),
             clock_state: Default::default(),
@@ -3328,16 +3343,49 @@ impl Engine {
             }
             return;
         }
-        let hits: Vec<(ControlTarget, TriggerValue)> = self
+        let hits: Vec<(MidiTrigger, ControlTarget, TriggerValue)> = self
             .mappings
             .iter()
-            .filter_map(|m| m.trigger.matches(&message).map(|v| (m.target, v)))
+            .filter_map(|m| {
+                m.trigger
+                    .matches(&message)
+                    .map(|v| (m.trigger, m.target, v))
+            })
             .collect();
-        for (target, value) in hits {
+        for (trigger, target, value) in hits {
+            // A controller's control already drove it from this message.
+            if self.driven.contains(&target) {
+                continue;
+            }
+            // A pedal or fader on a GO, a recall or a tap: once per push
+            // past the middle.
+            if let TriggerValue::Continuous(v) = value {
+                if controller_runtime::is_one_shot(target)
+                    && !self.one_shot_rises(OneShotSource::Mapping(trigger), target, v)
+                {
+                    continue;
+                }
+            }
             if let Err(err) = self.apply_control(target, value) {
                 log::debug!("MIDI mapping target unavailable: {err}");
             }
         }
+    }
+
+    /// Whether a continuous value driving a one-shot target crosses the
+    /// middle on its way up: one press, one fire.
+    pub(super) fn one_shot_rises(
+        &mut self,
+        source: OneShotSource,
+        target: ControlTarget,
+        value: f32,
+    ) -> bool {
+        let high = value >= 0.5;
+        let was = self
+            .one_shot_high
+            .insert((source, target), high)
+            .unwrap_or(false);
+        high && !was
     }
 
     fn apply_control(

@@ -412,7 +412,9 @@ impl Engine {
 
     /// Forget what removed cues were waiting to do, and their controls.
     fn forget_cues(&mut self, gone: &HashSet<CueId>) {
-        self.player.pending.retain(|p| !gone.contains(&p.step));
+        self.player
+            .pending
+            .retain(|p| !gone.contains(&p.step) && !gone.contains(&p.cue.id));
         self.player.fades.retain(|f| !gone.contains(&f.step));
         self.mappings
             .retain(|m| !matches!(m.target, ControlTarget::GoCue { cue } if gone.contains(&cue)));
@@ -484,7 +486,15 @@ impl Engine {
         match state.next {
             Some(next) if steps.iter().any(|s| s.cue == next) => Some(next),
             _ if state.last.is_none() => steps.first().map(|s| s.cue),
-            _ => None,
+            // The next step was moved away or stopped being one: the step
+            // after the one fired last. (If that one is gone too, GO stays
+            // put rather than guess: a jump back to the top mid-show is
+            // worse than a GO that does nothing.)
+            _ => state
+                .last
+                .and_then(|last| steps.iter().position(|s| s.cue == last))
+                .and_then(|at| steps.get(at + 1))
+                .map(|s| s.cue),
         }
     }
 
@@ -634,7 +644,12 @@ impl Engine {
                 break;
             };
             let pending = self.player.pending.remove(index);
-            self.run_cue(pending.step, &pending.cue, pending.at);
+            // The cue as it is now: deleted while it waited, it does not
+            // fire; edited, it fires as edited.
+            let Some(cue) = self.cue(pending.cue.id).map(|(_, c)| c.clone()) else {
+                continue;
+            };
+            self.run_cue(pending.step, &cue, pending.at);
         }
         let fades = std::mem::take(&mut self.player.fades);
         for fade in fades {

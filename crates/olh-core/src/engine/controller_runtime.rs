@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use super::{Engine, EngineError, EngineEvent};
+use super::{Engine, EngineError, EngineEvent, OneShotSource};
 use crate::controllers::{
     self, Assignment, Control, ControlInput, ControlKind, ControlSource, Controller,
     ControllerKind, ControllerMap, Transform,
@@ -471,6 +471,7 @@ impl Engine {
             }
             return;
         }
+        self.driven.clear();
         let mut moved = Vec::new();
         for controller in &self.controllers {
             let Some(input) = controller.kind.midi_input() else {
@@ -491,7 +492,10 @@ impl Engine {
         for (control, input) in moved {
             self.control_moved(control, input);
         }
+        // MIDI learn mappings skip what a controller's control already
+        // drove from this message: one press, one GO.
         self.handle_midi(bytes);
+        self.driven.clear();
     }
 
     /// An OSC message for a control of an OSC controller, or to learn.
@@ -582,6 +586,14 @@ impl Engine {
             if let Some(value) =
                 self.knob_value(&control, &assignment.transform, assignment.target, input)
             {
+                // A fader or pedal on a GO, a recall or a tap fires once per
+                // push past the middle, not for every value beyond it.
+                if is_one_shot(assignment.target)
+                    && !self.one_shot_rises(OneShotSource::Control(id), assignment.target, value)
+                {
+                    continue;
+                }
+                self.driven.push(assignment.target);
                 let _ = self.apply_control(assignment.target, TriggerValue::Continuous(value));
                 // The hardware is where it was moved to: no need to send it
                 // back there.
@@ -625,6 +637,7 @@ impl Engine {
         // One-shot actions fire on the press.
         if is_one_shot(target) {
             if down {
+                self.driven.push(target);
                 let _ = self.apply_control(target, TriggerValue::Press);
             }
             return;
@@ -839,7 +852,7 @@ impl Engine {
 
 /// Whether a target is an action that happens (a recall, GO) rather than
 /// something with a place (a gain, a switch, a parameter).
-fn is_one_shot(target: ControlTarget) -> bool {
+pub(super) fn is_one_shot(target: ControlTarget) -> bool {
     !matches!(
         target,
         ControlTarget::ChainInputGain { .. }
