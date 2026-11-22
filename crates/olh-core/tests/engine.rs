@@ -3528,3 +3528,19 @@ fn a_mono_in_chain_takes_one_channel_from_hardware_and_from_other_chains() {
     drop(rt);
     engine.stop().unwrap();
 }
+
+/// A buggy plugin reporting billions of samples of latency: its chain is
+/// not delayed by hours, nor a delay line of gigabytes allocated.
+#[test]
+fn an_absurd_plugin_latency_is_capped() {
+    let (mut engine, probe) = engine_with_probe();
+    let chain = stereo_chain(&mut engine, "Main");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    probe.latency.store(u32::MAX as usize, Ordering::SeqCst);
+    let slot = engine.add_plugin(chain, None, &probe_descriptor()).unwrap();
+    let latency = engine.slot(slot).unwrap().latency();
+    assert_eq!(latency, olh_core::engine::MAX_PLUGIN_LATENCY);
+    // And it still plays.
+    run(&mut rt, 0.5, 4);
+    engine.idle();
+}

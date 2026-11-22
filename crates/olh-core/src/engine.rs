@@ -158,9 +158,14 @@ pub struct Slot {
     snapshots: Vec<PluginSnapshot>,
     active_snapshot: Option<PluginSnapshotId>,
     instance: Option<Box<dyn PluginInstance>>,
-    /// State of a plugin that could not be loaded, kept so that saving the
-    /// session again does not lose it.
+    /// The plugin's state as last saved or opened: what is written when the
+    /// plugin cannot give its state (or is missing on this computer), so
+    /// saving the session again never loses it.
     saved_state: Option<Vec<u8>>,
+    /// The state the plugin was left with when it could not take back its
+    /// saved one. While it still has exactly that (nobody changed it), the
+    /// saved state is written again rather than these defaults.
+    unrestored: Option<Vec<u8>>,
     shared: Option<Arc<SlotShared>>,
     param_tx: Option<Producer<Event>>,
     /// Parameter events that did not fit into the queue yet.
@@ -179,6 +184,108 @@ pub struct Slot {
     place: Option<Place>,
 }
 
+impl Engine {
+    /// Give anything loaded with the same id as another of its kind a new
+    /// id: cue lists, cues (a repeated cue id made GO loop), snapshots,
+    /// controllers, their controls and maps. Chains and plugins are seen to
+    /// as they are built.
+    fn renumber_repeats(&mut self, warnings: &mut Vec<String>) {
+        // New ids come from a local counter, written back at the end, so
+        // the walks below can hold the lists they change.
+        let mut next_id = self.next_id;
+        let mut repeats = 0usize;
+        let mut fresh = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+
+        let mut lists = HashSet::new();
+        let mut cues = HashSet::new();
+        for list in &mut self.cue_lists {
+            if !lists.insert(list.id) {
+                list.id = CueListId(fresh());
+                lists.insert(list.id);
+                repeats += 1;
+            }
+            for cue in &mut list.cues {
+                cue.walk_mut(&mut |c| {
+                    if !cues.insert(c.id) {
+                        c.id = CueId(fresh());
+                        cues.insert(c.id);
+                        repeats += 1;
+                    }
+                });
+            }
+        }
+        let mut snapshots = HashSet::new();
+        for snapshot in &mut self.snapshots {
+            if !snapshots.insert(snapshot.id) {
+                snapshot.id = SnapshotId(fresh());
+                snapshots.insert(snapshot.id);
+                repeats += 1;
+            }
+        }
+        let mut controllers = HashSet::new();
+        let mut controls = HashSet::new();
+        for controller in &mut self.controllers {
+            if !controllers.insert(controller.id) {
+                controller.id = crate::session::ControllerId(fresh());
+                controllers.insert(controller.id);
+                repeats += 1;
+            }
+            for control in &mut controller.controls {
+                if !controls.insert(control.id) {
+                    control.id = crate::session::ControlId(fresh());
+                    controls.insert(control.id);
+                    repeats += 1;
+                }
+            }
+        }
+        let mut maps = HashSet::new();
+        for map in &mut self.controller_maps {
+            if !maps.insert(map.id) {
+                map.id = crate::session::ControllerMapId(fresh());
+                maps.insert(map.id);
+                repeats += 1;
+            }
+        }
+        self.next_id = next_id;
+        if repeats > 0 {
+            warnings.push(format!(
+                "{repeats} cue(s), snapshot(s) or controller item(s) had the same id as another \
+                 in the file and were given new ones"
+            ));
+        }
+    }
+}
+
+/// Where a continuous value driving a one-shot action comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OneShotSource {
+    Mapping(MidiTrigger),
+    Control(crate::session::ControlId),
+}
+
+/// A route's gain as a factor, never above the most any gain in the
+/// program can be (+24 dB): a damaged file's +300 dB route would otherwise
+/// reach the outputs as is.
+fn route_gain(db: f32) -> f32 {
+    db_to_gain(db.min(crate::util::GAIN_MAX_DB))
+}
+
+/// The most latency a plugin is believed: four seconds at 192 kHz. A buggy
+/// plugin reporting billions of samples would otherwise have its chain
+/// delayed by hours, or a delay line of gigabytes allocated mid-show.
+pub const MAX_PLUGIN_LATENCY: u32 = 4 * 192_000;
+
+fn sane_latency(reported: u32, plugin: &str) -> u32 {
+    if reported > MAX_PLUGIN_LATENCY {
+        log::warn!("{plugin} reports {reported} samples of latency; taken as {MAX_PLUGIN_LATENCY}");
+    }
+    reported.min(MAX_PLUGIN_LATENCY)
+}
+
 impl Slot {
     fn new(id: SlotId, descriptor: PluginDescriptor) -> Self {
         Self {
@@ -194,6 +301,7 @@ impl Slot {
             active_snapshot: None,
             instance: None,
             saved_state: None,
+            unrestored: None,
             shared: None,
             param_tx: None,
             pending: VecDeque::new(),
@@ -350,6 +458,12 @@ impl Slot {
 
     fn send(&mut self, event: Event) {
         let Some(tx) = self.param_tx.as_mut() else {
+            // Restarting: kept for its next processor, which gets it as
+            // soon as it runs (a recall that also connects a sidechain
+            // restarts the plugin it sets).
+            if self.restarting {
+                self.backlog(event);
+            }
             return;
         };
         if self.pending.is_empty() {
@@ -358,8 +472,13 @@ impl Slot {
             }
             return;
         }
-        // The queue is backed up. Coalesce repeated moves of one parameter so
-        // a controller sweep cannot grow the backlog without bound.
+        self.backlog(event);
+    }
+
+    /// Queue an event behind those already waiting. Repeated moves of one
+    /// parameter are coalesced so a controller sweep cannot grow the
+    /// backlog without bound.
+    fn backlog(&mut self, event: Event) {
         if let (EventKind::Param { id, .. }, true) = (event.kind, self.pending.len() <= 512) {
             if let Some(slot) = self
                 .pending
@@ -376,7 +495,10 @@ impl Slot {
 
     fn flush(&mut self) {
         let Some(tx) = self.param_tx.as_mut() else {
-            self.pending.clear();
+            // Kept while it restarts; gone with a plugin switched off.
+            if !self.restarting {
+                self.pending.clear();
+            }
             return;
         };
         while let Some(event) = self.pending.pop_front() {
@@ -410,7 +532,7 @@ impl Slot {
         });
         match result {
             Ok(processor) => {
-                self.latency = instance.latency_samples();
+                self.latency = sane_latency(instance.latency_samples(), &self.descriptor.name);
                 let (shared, tx) = SlotShared::new(
                     self.id,
                     processor,
@@ -425,7 +547,9 @@ impl Slot {
                 );
                 self.shared = Some(shared);
                 self.param_tx = Some(tx);
-                self.pending.clear();
+                // Changes that waited while it was restarting are its
+                // first: the values its editor already shows.
+                self.flush();
                 self.error = None;
                 self.place = Some(place);
             }
@@ -808,6 +932,12 @@ pub struct Engine {
     control_runtime: controller_runtime::ControlRuntime,
     /// Values of the parameters controls drive, kept for feedback.
     param_cache: HashMap<(SlotId, u32), f32>,
+    /// Whether each continuous source of a one-shot action (a pedal on
+    /// GO) is past its middle: it fires on the way up only.
+    one_shot_high: HashMap<(OneShotSource, ControlTarget), bool>,
+    /// Targets a controller's control drove from the MIDI message being
+    /// handled, which MIDI learn mappings of it then leave alone.
+    driven: Vec<ControlTarget>,
     /// The time signature, following a MIDI clock, tap tempo's settings.
     time_signature: crate::transport::TimeSignature,
     midi_clock: crate::transport::MidiClockSettings,
@@ -876,6 +1006,8 @@ impl Engine {
             touch_turn: None,
             control_runtime: Default::default(),
             param_cache: HashMap::new(),
+            one_shot_high: HashMap::new(),
+            driven: Vec::new(),
             time_signature: Default::default(),
             midi_clock: Default::default(),
             clock_state: Default::default(),
@@ -1103,7 +1235,8 @@ impl Engine {
                             self.modified = true;
                         }
                         PluginEvent::LatencyChanged => {
-                            slot.latency = instance.latency_samples();
+                            slot.latency =
+                                sane_latency(instance.latency_samples(), &slot.descriptor.name);
                             self.events.push(EngineEvent::LatencyChanged { slot: id });
                         }
                         PluginEvent::RestartRequested => restart.push(id),
@@ -1291,7 +1424,9 @@ impl Engine {
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        // Saturating: a file with an absurd id must not make the counter
+        // wrap round to ids already in use (or panic in a debug build).
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 
@@ -2061,7 +2196,7 @@ impl Engine {
         slot.place = None;
         if let Some(shared) = slot.shared.take() {
             slot.param_tx = None;
-            slot.pending.clear();
+            // What has not been delivered yet waits for the next processor.
             slot.restarting = true;
             retired.push(Retired {
                 shared,
@@ -2106,7 +2241,8 @@ impl Engine {
                 i += 1;
                 continue;
             };
-            let entry = self.retired.swap_remove(i);
+            let mut entry = self.retired.swap_remove(i);
+            let undelivered = SlotShared::take_undelivered(&mut entry.shared);
             match entry.instance {
                 Some(mut instance) => {
                     if let Some(processor) = processor {
@@ -2122,6 +2258,11 @@ impl Engine {
                     let slot = &mut chain.slots[si];
                     if let (Some(processor), Some(instance)) = (processor, slot.instance.as_mut()) {
                         instance.deactivate(processor);
+                    }
+                    // Changes the old processor never took go first, then
+                    // those sent while it restarted.
+                    for event in undelivered.into_iter().rev() {
+                        slot.pending.push_front(event);
                     }
                     slot.restarting = false;
                     if let (true, Some(config)) = (reactivate, self.config) {
@@ -2225,7 +2366,7 @@ impl Engine {
                 return Err(EngineError::InvalidRoute(format!(
                     "{} has no channel {}",
                     c.name,
-                    channel + 1
+                    u64::from(channel) + 1
                 )));
             }
             Ok(())
@@ -2247,7 +2388,7 @@ impl Engine {
                     return Err(EngineError::InvalidRoute(if target.sidechain_inputs == 0 {
                         format!("{name} has no sidechain input")
                     } else {
-                        format!("{name} has no sidechain channel {}", channel + 1)
+                        format!("{name} has no sidechain channel {}", u64::from(channel) + 1)
                     }));
                 }
             }
@@ -2346,7 +2487,7 @@ impl Engine {
                 .map(|ch| {
                     Route::new(
                         Source::Hardware {
-                            channel: first + ch as u32,
+                            channel: first.saturating_add(ch as u32),
                         },
                         to(ch),
                     )
@@ -2522,7 +2663,7 @@ impl Engine {
             for ch in 0..channels {
                 self.routes.push(Route::new(
                     Source::Hardware {
-                        channel: first + ch,
+                        channel: first.saturating_add(ch),
                     },
                     Dest::Chain {
                         chain: id,
@@ -2553,7 +2694,7 @@ impl Engine {
                         channel: ch,
                     },
                     Dest::Hardware {
-                        channel: first + ch,
+                        channel: first.saturating_add(ch),
                     },
                 ));
             }
@@ -2770,12 +2911,12 @@ impl Engine {
             match history {
                 Some(history) if delay.max(from) > 0 => MixSource {
                     kind,
-                    gain: db_to_gain(route.gain_db),
+                    gain: route_gain(route.gain_db),
                     delay,
                     from_delay: from,
                     history: Some(history),
                 },
-                _ => MixSource::direct(kind, db_to_gain(route.gain_db)),
+                _ => MixSource::direct(kind, route_gain(route.gain_db)),
             }
         };
 
@@ -3302,16 +3443,49 @@ impl Engine {
             }
             return;
         }
-        let hits: Vec<(ControlTarget, TriggerValue)> = self
+        let hits: Vec<(MidiTrigger, ControlTarget, TriggerValue)> = self
             .mappings
             .iter()
-            .filter_map(|m| m.trigger.matches(&message).map(|v| (m.target, v)))
+            .filter_map(|m| {
+                m.trigger
+                    .matches(&message)
+                    .map(|v| (m.trigger, m.target, v))
+            })
             .collect();
-        for (target, value) in hits {
+        for (trigger, target, value) in hits {
+            // A controller's control already drove it from this message.
+            if self.driven.contains(&target) {
+                continue;
+            }
+            // A pedal or fader on a GO, a recall or a tap: once per push
+            // past the middle.
+            if let TriggerValue::Continuous(v) = value {
+                if controller_runtime::is_one_shot(target)
+                    && !self.one_shot_rises(OneShotSource::Mapping(trigger), target, v)
+                {
+                    continue;
+                }
+            }
             if let Err(err) = self.apply_control(target, value) {
                 log::debug!("MIDI mapping target unavailable: {err}");
             }
         }
+    }
+
+    /// Whether a continuous value driving a one-shot target crosses the
+    /// middle on its way up: one press, one fire.
+    pub(super) fn one_shot_rises(
+        &mut self,
+        source: OneShotSource,
+        target: ControlTarget,
+        value: f32,
+    ) -> bool {
+        let high = value >= 0.5;
+        let was = self
+            .one_shot_high
+            .insert((source, target), high)
+            .unwrap_or(false);
+        high && !was
     }
 
     fn apply_control(
@@ -3510,9 +3684,21 @@ impl Engine {
                 .map(|slot| {
                     let state = match slot.instance.as_mut() {
                         Some(instance) => match instance.save_state() {
-                            Ok(data) => Some(data),
+                            // Never restored and not touched since: what
+                            // the file had, not the plugin's defaults.
+                            Ok(data) if slot.unrestored.as_ref() == Some(&data) => {
+                                slot.saved_state.clone()
+                            }
+                            Ok(data) => {
+                                slot.unrestored = None;
+                                slot.saved_state = Some(data.clone());
+                                Some(data)
+                            }
                             Err(err) => {
-                                log::warn!("{}: state not saved: {err}", slot.descriptor.name);
+                                log::warn!(
+                                    "{}: state not saved, the last one kept: {err}",
+                                    slot.descriptor.name
+                                );
                                 slot.saved_state.clone()
                             }
                         },
@@ -3622,14 +3808,19 @@ impl Engine {
             slot.active_snapshot = ss
                 .active_snapshot
                 .filter(|id| ss.snapshots.iter().any(|s| s.id == *id));
+            // Kept whatever happens: the fallback when the plugin cannot give
+            // its state at save time.
+            slot.saved_state = ss.state.as_ref().map(|b| b.0.clone());
             match self.loader.instantiate(&ss.plugin) {
                 Ok(mut instance) => {
                     if let Some(state) = &ss.state {
                         if let Err(err) = instance.load_state(&state.0) {
                             warnings.push(format!(
-                                "{}: saved settings could not be restored ({err})",
+                                "{}: saved settings could not be restored ({err}); they are \
+                                 kept in the session until the plugin is changed",
                                 ss.plugin.name
                             ));
+                            slot.unrestored = instance.save_state().ok();
                         }
                     }
                     slot.set_instance(instance);
@@ -3833,7 +4024,14 @@ impl Engine {
         self.player = cue_runtime::CuePlayer::default();
         self.last_recalled = None;
 
-        self.next_id = session.next_id.max(session.max_id() + 1).max(1);
+        // No show comes near 2^63 ids: a counter that high is damage, and
+        // would leave new chains, cues and snapshots sharing one id.
+        let from_file = if session.next_id > u64::MAX / 2 {
+            0
+        } else {
+            session.next_id
+        };
+        self.next_id = from_file.max(session.max_id().saturating_add(1)).max(1);
         self.name = session.name;
         self.shared
             .tempo_bpm
@@ -3857,7 +4055,36 @@ impl Engine {
             })
             .collect();
 
-        for cs in session.chains {
+        // Ids are how everything else finds a chain or a plugin: two with
+        // the same id (a file merged or edited by hand) would make every
+        // gain, mute, snapshot and cue meant for one act on the other. A
+        // repeated id gets a new one; the chain or plugin still plays.
+        let mut chain_ids = HashSet::new();
+        let mut slot_ids = HashSet::new();
+        for mut cs in session.chains {
+            if !chain_ids.insert(cs.id) {
+                let fresh = ChainId(self.alloc_id());
+                warnings.push(format!(
+                    "chain “{}” had the same id as another chain in the file; it was given a new one",
+                    cs.name
+                ));
+                cs.id = fresh;
+                chain_ids.insert(fresh);
+            }
+            for ss in &mut cs.slots {
+                if !slot_ids.insert(ss.id) {
+                    let fresh = SlotId(self.alloc_id());
+                    warnings.push(format!(
+                        "{} on “{}” had the same id as another plugin in the file; it was given a new one",
+                        ss.plugin.name, cs.name
+                    ));
+                    if cs.stereo_from == Some(ss.id) {
+                        cs.stereo_from = Some(fresh);
+                    }
+                    ss.id = fresh;
+                    slot_ids.insert(fresh);
+                }
+            }
             let chain = self.build_chain(cs, &keyed, &mut warnings);
             self.chains.push(chain);
         }
@@ -3941,6 +4168,7 @@ impl Engine {
             .filter(|id| self.cue_lists.iter().any(|l| l.id == *id))
             .or_else(|| self.cue_lists.first().map(|l| l.id));
         self.mappings = session.midi_mappings;
+        self.renumber_repeats(&mut warnings);
 
         self.commit_needed = true;
         self.end_batch();
@@ -3974,7 +4202,7 @@ fn classify_patch(mut pairs: Vec<(u32, u32)>, channels: u32) -> HardwarePatch {
         && pairs
             .iter()
             .enumerate()
-            .all(|(i, (ch, hw))| *ch == i as u32 && *hw == first + i as u32);
+            .all(|(i, (ch, hw))| *ch == i as u32 && first.checked_add(i as u32) == Some(*hw));
     if consecutive {
         HardwarePatch::Consecutive(first)
     } else {

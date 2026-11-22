@@ -485,6 +485,20 @@ pub trait PluginProcessor: Send {
     /// Clear delay lines, envelopes and other processing state.
     fn reset(&mut self) {}
 
+    /// The most parameter changes it can take in one block. Changes beyond
+    /// that wait for the next block instead of being lost (a format whose
+    /// per-block tables are fixed in size, like VST3's).
+    fn max_param_events(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Whether changes made in its own editor are waiting to reach its
+    /// processing (VST3's separate controller): a bypassed plugin is then
+    /// still processed, so they are not held back until it is engaged.
+    fn has_waiting_input(&self) -> bool {
+        false
+    }
+
     /// Used by adapters to get their concrete processor back in
     /// [`PluginInstance::deactivate`].
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;

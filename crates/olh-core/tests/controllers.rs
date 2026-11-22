@@ -345,6 +345,43 @@ fn osc_controls_move_and_are_shown_back() {
         .any(|(to, m)| to.host == "10.0.0.5" && to.port == 9000 && m.address == "/1/fader1"));
 }
 
+/// A tablet script that divides by zero sends NaN: it must not throw a
+/// chain to full gain (or unmute it).
+#[test]
+fn a_nan_from_an_osc_fader_is_ignored() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let chain = engine.add_chain("Vox", 1);
+    let tablet = engine.add_controller(
+        "Tablet",
+        ControllerKind::Osc {
+            host: String::new(),
+            port: 0,
+        },
+    );
+    let map = engine.add_controller_map("Map");
+    let fader = engine.add_control(tablet, ControlKind::Fader).unwrap();
+    engine.learn_control(Some(fader));
+    engine.handle_osc_control(&OscMessage::new("/1/fader1", vec![OscArg::Float(0.2)]));
+    engine
+        .assign_control(map, fader, ControlTarget::ChainOutputGain { chain })
+        .unwrap();
+    engine.handle_osc_control(&OscMessage::new("/1/fader1", vec![OscArg::Float(0.2)]));
+    let before = engine.chain(chain).unwrap().output_gain_db();
+    for bad in [
+        OscArg::Float(f32::NAN),
+        OscArg::Float(f32::INFINITY),
+        OscArg::Double(f64::NAN),
+    ] {
+        engine.handle_osc_control(&OscMessage::new("/1/fader1", vec![bad]));
+        assert_eq!(engine.chain(chain).unwrap().output_gain_db(), before);
+    }
+    // And the gain law itself never turns NaN into full gain.
+    assert_eq!(
+        olh_core::util::position_to_gain_db(f32::NAN),
+        olh_core::util::GAIN_MIN_DB
+    );
+}
+
 #[test]
 fn a_mackie_surface_shows_what_its_faders_drive() {
     let mut engine = Engine::new(Box::new(BuiltinLoader));
@@ -418,4 +455,106 @@ fn controllers_and_maps_are_saved_and_shared() {
         third.import_controller(olh_core::controllers::Controller::from_json(&json).unwrap());
     assert_eq!(third.controller(imported).unwrap().controls.len(), 1);
     assert_eq!(CONTROLLER_EXTENSION, "olhcontroller");
+}
+
+/// Replacing a plugin with another kind (a reverb missing on this laptop,
+/// swapped for a delay): a fader mapped to the old one's parameter must not
+/// start moving whatever the new one has at that number.
+#[test]
+fn replacing_a_plugin_forgets_controls_of_its_parameters() {
+    let mut rig = Rig::new();
+    let slot = rig
+        .engine
+        .add_plugin(
+            rig.chain,
+            None,
+            &olh_core::builtin::descriptor("gain").unwrap(),
+        )
+        .unwrap();
+    let fader = rig.control(ControlKind::Fader, &[0xB0, 20, 0]);
+    rig.assign(fader, ControlTarget::Param { slot, param: 0 });
+    rig.engine.set_touch_and_turn(Some(fader));
+    rig.engine.param_touched(slot, 0);
+    rig.engine
+        .replace_plugin(slot, &olh_core::builtin::descriptor("delay").unwrap())
+        .unwrap();
+    let map = rig
+        .engine
+        .controller_maps()
+        .iter()
+        .find(|m| m.id == rig.map)
+        .unwrap();
+    assert!(
+        map.assignments
+            .iter()
+            .all(|a| !matches!(a.target, ControlTarget::Param { slot: s, .. } if s == slot)),
+        "the map still drives the replaced plugin: {:?}",
+        map.assignments
+    );
+    // Nor does Touch'n turn reach into it.
+    let before = rig.engine.param_value(slot, 0).unwrap();
+    rig.engine.handle_midi_from("Faders", &[0xB0, 20, 127]);
+    assert_eq!(rig.engine.param_value(slot, 0).unwrap(), before);
+}
+
+/// A show with three cues, and how many GOs got through.
+fn cue_rig() -> (Rig, impl Fn(&Engine) -> usize) {
+    let mut rig = Rig::new();
+    let list = rig.engine.add_cue_list("Show");
+    for name in ["1", "2", "3", "4", "5", "6"] {
+        rig.engine
+            .add_cue(
+                list,
+                None,
+                None,
+                olh_core::Cue::new(olh_core::CueId(0), name, olh_core::CueAction::Note),
+            )
+            .unwrap();
+    }
+    let fired = move |engine: &Engine| {
+        engine
+            .last_fired_cue(list)
+            .and_then(|id| engine.cue(id))
+            .map_or(0, |(_, cue)| cue.name.parse::<usize>().unwrap())
+    };
+    (rig, fired)
+}
+
+/// An expression pedal (or a fader) learned to GO fires once per press,
+/// not once for every value it sweeps through above the middle.
+#[test]
+fn a_continuous_control_fires_go_once_per_press() {
+    let (mut rig, fired) = cue_rig();
+    rig.engine.start_midi_learn(ControlTarget::NextCue);
+    rig.engine.handle_midi(&[0xB0, 11, 0]);
+    for value in [0u8, 70, 80, 127, 100, 64] {
+        rig.engine.handle_midi(&[0xB0, 11, value]);
+    }
+    assert_eq!(fired(&rig.engine), 1, "one sweep up is one GO");
+    // Back down and up again: the second press.
+    for value in [30u8, 0, 90, 127] {
+        rig.engine.handle_midi(&[0xB0, 11, value]);
+    }
+    assert_eq!(fired(&rig.engine), 2);
+    // A controller fader mapped to GO, the same.
+    let fader = rig.control(ControlKind::Fader, &[0xB0, 12, 0]);
+    rig.assign(fader, ControlTarget::NextCue);
+    for value in [0u8, 40, 70, 90, 127, 127, 80] {
+        rig.engine.handle_midi_from("Faders", &[0xB0, 12, value]);
+    }
+    assert_eq!(fired(&rig.engine), 3);
+}
+
+/// A footswitch both learned to GO and mapped to GO on a controller fires
+/// one GO per press, not two.
+#[test]
+fn one_press_mapped_twice_to_go_fires_once() {
+    let (mut rig, fired) = cue_rig();
+    let button = rig.control(ControlKind::Button, &[0x90, 60, 127]);
+    rig.assign(button, ControlTarget::NextCue);
+    rig.engine.start_midi_learn(ControlTarget::NextCue);
+    rig.engine.handle_midi(&[0x90, 60, 127]);
+    rig.engine.handle_midi_from("Faders", &[0x90, 60, 127]);
+    rig.engine.handle_midi_from("Faders", &[0x80, 60, 0]);
+    assert_eq!(fired(&rig.engine), 1);
 }

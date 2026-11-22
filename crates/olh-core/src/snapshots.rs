@@ -325,22 +325,33 @@ pub fn insertion_index(
 ///
 /// Used to put chains and plugins back in a snapshot's order: those the
 /// snapshot does not know, or is told to leave alone, keep their places.
+///
+/// Whatever the lists hold (an item twice in either, from a damaged file),
+/// every item of `current` is in the result as often as it was: nothing is
+/// lost or doubled, so a chain never disappears from the show.
 pub fn restore_order<T: Copy + PartialEq>(
     current: &[T],
     stored: &[T],
     movable: impl Fn(T) -> bool,
 ) -> Vec<T> {
-    let moving: Vec<T> = stored
-        .iter()
-        .copied()
-        .filter(|item| current.contains(item) && movable(*item))
-        .collect();
+    // The items that move, each once, in the stored order.
+    let mut moving: Vec<T> = Vec::new();
+    for &item in stored {
+        if current.contains(&item) && movable(item) && !moving.contains(&item) {
+            moving.push(item);
+        }
+    }
+    // They take the places where they first are now; a repeat of an item
+    // keeps its place.
+    let mut placed: Vec<T> = Vec::new();
     let mut next = moving.iter();
     current
         .iter()
         .map(|&item| {
-            if moving.contains(&item) {
-                *next.next().expect("as many places as items moving")
+            if moving.contains(&item) && !placed.contains(&item) {
+                placed.push(item);
+                // As many first places as items moving: one each.
+                next.next().copied().unwrap_or(item)
             } else {
                 item
             }
@@ -351,6 +362,22 @@ pub fn restore_order<T: Copy + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_is_restored_whatever_the_lists_hold() {
+        let all = |_: u32| true;
+        assert_eq!(restore_order(&[1, 2, 3], &[3, 1, 2], all), [3, 1, 2]);
+        // A stored item twice: still each once.
+        assert_eq!(restore_order(&[1, 2], &[2, 2, 1], all), [2, 1]);
+        // A current item twice (a damaged file): no panic, nothing lost.
+        let mut got = restore_order(&[1, 1, 2], &[2, 1], all);
+        assert_eq!(got.len(), 3);
+        got.sort();
+        assert_eq!(got, [1, 1, 2]);
+        // Items kept out stay where they are.
+        assert_eq!(restore_order(&[1, 2, 3], &[3, 2, 1], |i| i != 2), [3, 2, 1]);
+        assert_eq!(restore_order(&[1, 2, 3], &[2, 1], |i| i != 3), [2, 1, 3]);
+    }
 
     fn snapshot(id: u64, folder: Option<u64>) -> Snapshot {
         Snapshot {

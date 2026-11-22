@@ -14,7 +14,7 @@
 use std::ffi::{c_void, CStr};
 use std::mem::{size_of, MaybeUninit};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -720,6 +720,19 @@ fn io_workgroup(device: AudioObjectID) -> Option<Workgroup> {
 struct CallbackState {
     processor: RtProcessor,
     channels: ChannelMap,
+    /// Set if processing ever panicked: from then on the outputs are
+    /// silent and the engine is not touched (its state may be torn), until
+    /// the stream is reopened.
+    crashed: Arc<AtomicBool>,
+}
+
+/// Zero every output buffer the HAL gave us.
+unsafe fn silence(outputs: &[AudioBuffer]) {
+    for buffer in outputs {
+        if !buffer.mData.is_null() {
+            std::ptr::write_bytes(buffer.mData as *mut u8, 0, buffer.mDataByteSize as usize);
+        }
+    }
 }
 
 /// The HAL calls this once per I/O cycle on its real-time thread with the
@@ -740,13 +753,36 @@ unsafe extern "C-unwind" fn io_proc(
     let state = &mut *(client as *mut CallbackState);
     let inputs = buffers(input);
     let outputs = buffers(output as *const AudioBufferList);
+    if state.crashed.load(Ordering::Relaxed) {
+        silence(outputs);
+        return 0;
+    }
+    // A panic must never unwind into the HAL's frames (undefined behaviour:
+    // a crash, or a dead I/O thread mid-show). Caught here, it silences the
+    // outputs and is reported through `failure`, which reopens the stream.
+    let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        process_cycle(state, inputs, outputs)
+    }));
+    if processed.is_err() {
+        state.crashed.store(true, Ordering::Relaxed);
+        silence(outputs);
+    }
+    0
+}
 
+/// One I/O cycle: the inputs into the engine, block by block, and its
+/// outputs back.
+unsafe fn process_cycle(
+    state: &mut CallbackState,
+    inputs: &[AudioBuffer],
+    outputs: &[AudioBuffer],
+) {
     let frames_of = |b: &AudioBuffer| {
         (b.mNumberChannels > 0 && !b.mData.is_null())
             .then(|| b.mDataByteSize as usize / (size_of::<f32>() * b.mNumberChannels as usize))
     };
     let Some(frames) = outputs.iter().chain(inputs.iter()).find_map(frames_of) else {
-        return 0;
+        return;
     };
 
     let max_block = state.processor.config().max_block.max(1);
@@ -811,7 +847,6 @@ unsafe extern "C-unwind" fn io_proc(
 
         done += block;
     }
-    0
 }
 
 /// Counts processing overloads reported by the HAL.
@@ -849,9 +884,11 @@ impl Prepared {
             Some(cores::helper_setup(workgroup, period)),
         );
         let xruns = Arc::new(AtomicU64::new(0));
+        let crashed = Arc::new(AtomicBool::new(false));
         let state = Box::into_raw(Box::new(CallbackState {
             processor,
             channels,
+            crashed: crashed.clone(),
         }));
 
         // SAFETY: `state` stays alive until the IOProc has been destroyed in
@@ -913,6 +950,7 @@ impl Prepared {
                 proc_id,
                 state,
                 xruns,
+                crashed,
                 watched,
                 aggregate,
             };
@@ -937,6 +975,7 @@ pub struct CoreAudioStream {
     proc_id: AudioDeviceIOProcID,
     state: *mut CallbackState,
     xruns: Arc<AtomicU64>,
+    crashed: Arc<AtomicBool>,
     watched: Vec<(AudioObjectID, String)>,
     /// Destroyed after the IOProc, when the stream is dropped.
     aggregate: Option<Aggregate>,
@@ -952,6 +991,9 @@ impl AudioStream for CoreAudioStream {
     }
 
     fn failure(&self) -> Option<String> {
+        if self.crashed.load(Ordering::Relaxed) {
+            return Some("audio processing stopped after an internal error".into());
+        }
         // SAFETY: plain property queries; a vanished device simply errors.
         unsafe {
             for (device, name) in &self.watched {

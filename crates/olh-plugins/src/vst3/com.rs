@@ -478,8 +478,9 @@ impl IComponentHandlerTrait for ComponentHandler {
 const MAX_POINTS: usize = 16;
 /// Parameters that can change in one block.
 pub(crate) const MAX_CHANGED_PARAMS: usize = 512;
-/// Note events that can be delivered in one block.
-pub(crate) const MAX_EVENTS: usize = 256;
+/// Note events that can be delivered in one block: as many as the host
+/// hands a plugin, so no note-off is dropped (a stuck note on stage).
+pub(crate) const MAX_EVENTS: usize = 1024;
 
 /// `IParamValueQueue`: the changes of one parameter within a block.
 pub(crate) struct ParamQueue {

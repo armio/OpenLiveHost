@@ -1154,6 +1154,16 @@ impl Vst3Processor {
 }
 
 impl PluginProcessor for Vst3Processor {
+    /// Its table of changed parameters is fixed in size and also takes the
+    /// edits made in its own editor: half for the host, half for those.
+    fn max_param_events(&self) -> usize {
+        super::com::MAX_CHANGED_PARAMS / 2
+    }
+
+    fn has_waiting_input(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
     fn process(&mut self, ctx: &mut HostContext<'_>) {
         let frames = ctx.audio.frames();
         if frames == 0 {
