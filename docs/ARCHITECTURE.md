@@ -190,6 +190,44 @@ Two things follow from treating a key as a route:
 or consecutive hardware inputs); anything else can be patched route by route
 in the matrix.
 
+### MIDI routing
+
+A MIDI route (`midi_route::MidiRoute`) goes from one input port, or all of
+them, to a plugin that takes MIDI (`PluginInstance::accepts_midi`: an Audio
+Unit instrument or music effect, a VST3 plugin with an event input, the
+built-in Test Synth). Its filter decides what gets through and its
+transform what is changed; both are plain data, saved with the session.
+
+**MIDI never waits for the interface.** Each port's callback (on its own
+thread) splits what arrives into messages and pushes each, with the port's
+number, into one lock-free queue (`MidiInput`). Only the MIDI threads take
+the lock in front of the queue's writing end; the audio thread reads the
+other end without waiting, at the start of every block, and runs the
+routes there, before any chain is processed, so no helper thread is
+running yet. What a route lets through is given to its plugin with the
+block's other events. While no audio runs the queue is closed, so MIDI
+played meanwhile does not all arrive at once when audio starts. The same
+messages also go to the control thread, as before, for MIDI learn and the
+controls assigned with it; a message assigned to a control plays no plugin
+(the graph has a copy of the assignments).
+
+**No hanging notes.** Each route's state lives in a cell shared by the
+graphs that have the route (`MidiRouteShared`), touched only by the audio
+thread outside chain processing. It remembers, for each key held, the note
+and channel it was sent on: a note off is not filtered but sent where its
+note started, so a route changed while a key is down still stops the
+note. When a new graph arrives, the routes of the old one that it no longer
+has, has switched off, or sends to another plugin release what they left
+sounding (note offs, and the sustain pedal lifted) through the new graph.
+*Stop all notes* does the same for every route and also sends *all notes
+off* and pedal up on every channel to each plugin a route plays.
+
+VST3 has events only for notes and polyphonic aftertouch. Controllers,
+channel aftertouch, pitch bend and program changes go through
+`IMidiMapping`: when the plugin is activated, it is asked which parameter
+each of them sets on each channel, and the processor turns them into
+changes of those parameters.
+
 ## The plugin abstraction
 
 Every format is adapted to two traits in `olh_core::plugin`:

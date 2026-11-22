@@ -209,6 +209,22 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
                 state.show_mappings = true;
                 ui.close();
             }
+            if ui
+                .button("MIDI routing…")
+                .on_hover_text("Which MIDI plays which plugin, filtered and changed on the way")
+                .clicked()
+            {
+                state.show_midi_routing = true;
+                ui.close();
+            }
+            if ui
+                .button("Stop all notes")
+                .on_hover_text("Stop every note the MIDI routes are playing")
+                .clicked()
+            {
+                actions.push(Action::StopAllNotes);
+                ui.close();
+            }
             ui.separator();
             let mut compensate = info.latency_compensation;
             if kit::check(ui, &mut compensate, "Latency compensation")

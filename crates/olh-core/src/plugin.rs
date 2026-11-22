@@ -551,6 +551,13 @@ pub trait PluginInstance {
         None
     }
 
+    /// Whether it takes MIDI: an instrument, or an effect that is played or
+    /// controlled with MIDI. Only these are offered as destinations of MIDI
+    /// routes.
+    fn accepts_midi(&self) -> bool {
+        false
+    }
+
     /// Whether it can take one channel in and give two out: the plugin that
     /// widens a mono-in chain to stereo, then activated with one input
     /// channel. `None` if that cannot be known before trying.

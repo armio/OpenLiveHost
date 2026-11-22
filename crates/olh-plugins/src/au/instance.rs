@@ -841,6 +841,12 @@ impl PluginInstance for AuInstance {
         &self.descriptor
     }
 
+    fn accepts_midi(&self) -> bool {
+        // Instruments and music effects take MIDI through
+        // `MusicDeviceMIDIEvent`; plain effects do not.
+        self.wants_midi
+    }
+
     fn activate(
         &mut self,
         config: &ActivateConfig,

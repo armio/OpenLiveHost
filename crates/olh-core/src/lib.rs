@@ -4,11 +4,12 @@
 //!
 //! * [`plugin`] — the abstraction every plugin format is adapted to
 //! * [`engine`] — the control-thread [`Engine`]: chains, routing,
-//!   snapshots, cues, MIDI mappings, sessions
+//!   snapshots, cues, MIDI mappings and routes, sessions
 //! * [`graph`] — the audio-thread [`RtProcessor`] the engine feeds
 //! * [`parallel`] — chains processed on several cores at once
 //! * [`layout`] — how wide the signal is at each plugin of a chain
 //! * [`load`] — the recorded timeline of DSP load
+//! * [`midi_route`] — MIDI from the inputs to plugins, filtered and scaled
 //! * [`session`] — the serializable show file model
 //! * [`builtin`] — utility plugins (trim, alignment delay, test tone)
 //!
@@ -23,6 +24,7 @@ pub mod graph;
 pub mod layout;
 pub mod load;
 pub mod midi;
+pub mod midi_route;
 pub mod parallel;
 pub mod plugin;
 pub mod session;
@@ -36,6 +38,11 @@ pub use engine::{
 pub use graph::{AudioConfig, RtProcessor};
 pub use load::{CoreKind, CoreProbe, LoadHistory, LoadMarker, LoadPoint, LoadSummary, MarkerKind};
 pub use midi::{ControlTarget, MidiMapping, MidiMessage, MidiTrigger};
+pub use midi_route::{note_name, parse_note};
+pub use midi_route::{
+    Channels, Controllers, Kinds, MessageKind, MidiDest, MidiFilter, MidiInput, MidiPortInput,
+    MidiRoute, MidiSource, MidiTransform, ValueRange,
+};
 pub use parallel::{HelperSetup, MAX_HELPERS};
 pub use plugin::{
     ActivateConfig, Event, EventKind, EventQueue, ParamInfo, ParentWindow, PluginDescriptor,
@@ -43,6 +50,6 @@ pub use plugin::{
     PortBuffers, ProcessContext, Transport, Widths, MAX_WIDTH,
 };
 pub use session::{
-    ChainId, Cue, CueId, Dest, RecallMode, Route, Session, SessionError, SlotId, Snapshot,
-    SnapshotId, Source,
+    ChainId, Cue, CueId, Dest, MidiRouteId, RecallMode, Route, Session, SessionError, SlotId,
+    Snapshot, SnapshotId, Source,
 };

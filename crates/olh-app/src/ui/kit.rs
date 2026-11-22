@@ -4,8 +4,8 @@
 //! something this file lacks, it belongs here first.
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, Response, RichText,
-    Role, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo,
+    self, Align, Color32, CornerRadius, DragValue, FontId, Frame, Layout, Margin, Rect, Response,
+    RichText, Role, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo,
 };
 
 use super::theme;
@@ -520,6 +520,7 @@ pub enum Icon {
     /// Three dots: more actions.
     More,
     Plus,
+    Minus,
     Search,
     /// A small arrow pointing down: this opens a list.
     Chevron,
@@ -542,6 +543,12 @@ pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color
             );
             painter.line_segment(
                 [center - egui::vec2(0.0, 5.0), center + egui::vec2(0.0, 5.0)],
+                stroke,
+            );
+        }
+        Icon::Minus => {
+            painter.line_segment(
+                [center - egui::vec2(5.0, 0.0), center + egui::vec2(5.0, 0.0)],
                 stroke,
             );
         }
@@ -606,6 +613,102 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, name: &str) -> Response {
 
 /// Width of the disc an icon button shows under the pointer.
 pub const ICON_DISC: f32 = 34.0;
+
+/// A whole number stepped with − and +, each a fingertip; the figure
+/// between them can also be dragged sideways, or clicked and typed into
+/// (`parse` reads what is typed, `text` writes the figure). Returns whether
+/// the value changed.
+pub fn stepper(
+    ui: &mut Ui,
+    value: &mut i32,
+    range: std::ops::RangeInclusive<i32>,
+    spoken: &str,
+    text: impl Fn(i32) -> String,
+    parse: impl Fn(&str) -> Option<i32>,
+) -> bool {
+    let before = *value;
+    let (low, high) = (*range.start(), *range.end());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let lower = ui
+            .add_enabled_ui(*value > low, |ui| {
+                icon_button(ui, Icon::Minus, &format!("Lower {spoken}"))
+            })
+            .inner;
+        if lower.clicked() {
+            *value = (*value - 1).max(low);
+        }
+        let figure = DragValue::new(value)
+            .range(range.clone())
+            .speed(0.25)
+            .custom_formatter(|v, _| text(v.round() as i32))
+            .custom_parser(|typed| parse(typed.trim()).map(f64::from));
+        ui.add_sized([STEPPER_FIGURE, theme::TOUCH], figure)
+            .on_hover_text(format!("{spoken}: drag sideways, or click and type"));
+        let raise = ui
+            .add_enabled_ui(*value < high, |ui| {
+                icon_button(ui, Icon::Plus, &format!("Raise {spoken}"))
+            })
+            .inner;
+        if raise.clicked() {
+            *value = (*value + 1).min(high);
+        }
+    });
+    *value != before
+}
+
+/// Width of a stepper's figure: room for `C♯-2` or `−48`.
+pub const STEPPER_FIGURE: f32 = 64.0;
+
+/// One of a row of small on/off choices (the sixteen MIDI channels): a
+/// fingertip square, raised and set in medium when on, ringed when off. The
+/// caller flips the value when it is clicked.
+pub fn toggle_chip(ui: &mut Ui, on: bool, label: &str, spoken: &str) -> Response {
+    let font = if on {
+        theme::medium(theme::SIZE_BODY)
+    } else {
+        FontId::proportional(theme::SIZE_BODY)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let width = (galley.size().x + 16.0).max(theme::TOUCH);
+    let (hit, response) = ui.allocate_exact_size(Vec2::new(width, theme::TOUCH), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, spoken));
+    if ui.is_rect_visible(hit) {
+        let rect = hit.shrink(4.0);
+        let painter = ui.painter();
+        let radius = theme::RADIUS_ROW as f32;
+        let pressed = response.is_pointer_button_down_on();
+        if on || pressed {
+            painter.rect_filled(rect, radius, theme::ROW_HOVER);
+        } else if response.hovered() {
+            painter.rect_filled(rect, radius, theme::ROW);
+        }
+        if !on {
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, theme::RING),
+                StrokeKind::Inside,
+            );
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect.expand(2.0),
+                radius + 2.0,
+                Stroke::new(1.5, theme::SIGNAL),
+                StrokeKind::Inside,
+            );
+        }
+        let color = if on { theme::INK } else { theme::INK_QUIET };
+        let size = galley.size();
+        painter.galley_with_override_text_color(rect.center() - size / 2.0, galley, color);
+    }
+    response
+        .on_hover_text(spoken)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 
 /// A choice between a few options, all visible: the chosen one is raised.
 /// Returns the option that was picked, if one was.

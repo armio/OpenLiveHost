@@ -9,7 +9,8 @@ use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
 use olh_audio::midi::MidiInputs;
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
-use olh_core::session::{Dest, Route, Session, Source, SESSION_EXTENSION};
+use olh_core::midi_route::{note_name, MidiDest, MidiSource, ValueRange};
+use olh_core::session::{Dest, MidiRouteId, Route, Session, Source, SESSION_EXTENSION};
 use olh_core::{
     ChainId, Engine, EngineError, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat,
     SidechainSource, SlotId,
@@ -21,6 +22,7 @@ use crate::audio::AudioManager;
 use crate::editor_window::EditorWindows;
 use crate::settings::AppSettings;
 use crate::ui::kit::{self, Confirmation};
+use crate::ui::midi::{self as midi_ui, KeyEnd, MidiInfo, MidiTarget, RouteView};
 use crate::ui::snapshots::ShowInfo;
 use crate::ui::top_bar::TopBarInfo;
 use crate::ui::{
@@ -100,14 +102,18 @@ impl App {
             }
         };
 
+        let engine = Engine::new(Box::new(HostLoader::new()));
         let repaint = cc.egui_ctx.clone();
-        let midi = MidiInputs::open(Some(Arc::new(move || repaint.request_repaint())));
+        let midi = MidiInputs::open(
+            Some(Arc::new(move || repaint.request_repaint())),
+            Some(engine.midi_input()),
+        );
 
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
         let mut app = Self {
             _show: olh_audio::cores::ShowActivity::begin(),
-            engine: Engine::new(Box::new(HostLoader::new())),
+            engine,
             audio: AudioManager::new(request.clone()),
             midi,
             settings,
@@ -290,6 +296,7 @@ impl App {
         let delay = builtin::descriptor("delay").expect("built-in");
         let tone_generator = builtin::descriptor("tone").expect("built-in");
         let ducker = builtin::descriptor("ducker").expect("built-in");
+        let synth = builtin::descriptor("synth").expect("built-in");
         let eq = has(&self.plugins, "aufx:nbeq:appl");
         let dynamics = has(&self.plugins, "aufx:dcmp:appl");
         let reverb = has(&self.plugins, "aufx:mrev:appl");
@@ -305,6 +312,21 @@ impl App {
         }
 
         let keys = engine.add_chain("Keys", 2);
+        // Any keyboard plays the test synth: an octave down below middle C,
+        // as it is from middle C up.
+        if let Ok(slot) = engine.add_plugin(keys, None, &synth) {
+            let to = MidiDest::Plugin { slot };
+            for (notes, transpose) in [(ValueRange::new(60, 127), 0), (ValueRange::new(0, 59), -12)]
+            {
+                if let Ok(id) = engine.add_midi_route(MidiSource::AllInputs, to) {
+                    if let Some(mut route) = engine.midi_route(id).cloned() {
+                        route.filter.notes = notes;
+                        route.transform.transpose = transpose;
+                        let _ = engine.update_midi_route(route);
+                    }
+                }
+            }
+        }
         if let Ok(slot) = engine.add_plugin(keys, None, &tone_generator) {
             let _ = engine.set_param(slot, tone::ENABLED, 1.0);
             let _ = engine.set_param(slot, tone::LEVEL, tone::db_to_normalized(-18.0));
@@ -398,6 +420,16 @@ impl App {
                     .and_then(|chain| self.engine.chain(chain))
                     .map_or("its chain", |chain| chain.name());
                 Some(questions::remove_plugin(&slot.descriptor().name, chain))
+            }
+            Action::RemoveMidiRoute(id) => {
+                let route = self.engine.midi_route(*id)?;
+                let plugin = self
+                    .engine
+                    .slot(route.to.slot())
+                    .map_or("its plugin", |slot| slot.descriptor().name.as_str());
+                Some(questions::remove_midi_route(&midi_ui::route_title(
+                    route, plugin,
+                )))
             }
             Action::DeleteSnapshot(id) => {
                 let snapshot = self.engine.snapshots().iter().find(|s| s.id == *id)?;
@@ -533,6 +565,16 @@ impl App {
                 let added = self.engine.add_plugin(chain, None, &descriptor);
                 self.learn_widths();
                 match added {
+                    // An instrument is silent without MIDI: it plays from
+                    // every input until its route is changed.
+                    Ok(slot) if descriptor.is_instrument && self.engine.takes_midi(slot) => {
+                        let to = MidiDest::Plugin { slot };
+                        let _ = self.engine.add_midi_route(MidiSource::AllInputs, to);
+                        Ok(Some(format!(
+                            "Added {}; it plays from all MIDI inputs (Setup → MIDI routing)",
+                            descriptor.name
+                        )))
+                    }
                     Ok(_) => Ok(Some(format!("Added {}", descriptor.name))),
                     // A width refusal names the plugin itself.
                     Err(err @ EngineError::Width(_)) => Err(err.to_string()),
@@ -626,6 +668,38 @@ impl App {
             Action::RemoveMapping(target) => {
                 self.engine.remove_mapping(target);
                 Ok(None)
+            }
+
+            Action::ShowMidiRouting(slot) => {
+                self.state.show_midi_routing = true;
+                let Some(slot) = slot else {
+                    return Ok(None);
+                };
+                let first = self
+                    .engine
+                    .midi_routes()
+                    .iter()
+                    .find(|r| r.to.slot() == slot)
+                    .map(|r| r.id);
+                match first {
+                    Some(id) => {
+                        self.select_midi_route(id);
+                        Ok(None)
+                    }
+                    None => self.add_midi_route(MidiSource::AllInputs, slot),
+                }
+            }
+            Action::AddMidiRoute(from, slot) => self.add_midi_route(from, slot),
+            Action::UpdateMidiRoute(route) => done(self.engine.update_midi_route(route)),
+            Action::RemoveMidiRoute(id) => done(self.engine.remove_midi_route(id)),
+            Action::MoveMidiRoute(id, index) => done(self.engine.move_midi_route(id, index)),
+            Action::LearnKey(learn) => {
+                self.state.key_learn = learn;
+                Ok(None)
+            }
+            Action::StopAllNotes => {
+                self.engine.stop_all_notes();
+                Ok(Some("Stopped all notes".to_string()))
             }
 
             Action::ToggleRoute(from, to) => {
@@ -963,11 +1037,139 @@ impl App {
                         chain_bypass: chain.bypass(),
                         widths: slot.widths(),
                         widens: slot.widens(),
+                        takes_midi: self.engine.takes_midi(slot.id()),
+                        is_instrument: slot.descriptor().is_instrument,
+                        midi_routes: self
+                            .engine
+                            .midi_routes()
+                            .iter()
+                            .filter(|r| r.to.slot() == slot.id())
+                            .count(),
                     })
                     .collect(),
             });
         }
         views
+    }
+
+    fn select_midi_route(&mut self, id: MidiRouteId) {
+        self.state.selected_midi_route = Some(id);
+        self.state.controllers_draft = None;
+    }
+
+    fn add_midi_route(&mut self, from: MidiSource, slot: SlotId) -> Result<Option<String>, String> {
+        let plugin = self
+            .engine
+            .slot(slot)
+            .map(|s| s.descriptor().name.clone())
+            .unwrap_or_default();
+        let source = from.label().to_string();
+        let id = self
+            .engine
+            .add_midi_route(from, MidiDest::Plugin { slot })
+            .map_err(|e| e.to_string())?;
+        self.state.show_midi_routing = true;
+        self.select_midi_route(id);
+        Ok(Some(format!(
+            "{plugin} plays from {}",
+            source.to_lowercase()
+        )))
+    }
+
+    /// Set the end of a key zone being learned from a key just played.
+    fn learn_key(&mut self, message: &[u8]) {
+        let Some((id, end)) = self.state.key_learn else {
+            return;
+        };
+        let Some(olh_core::MidiMessage::NoteOn { note, .. }) =
+            olh_core::MidiMessage::parse(message)
+        else {
+            return;
+        };
+        self.state.key_learn = None;
+        let Some(mut route) = self.engine.midi_route(id).cloned() else {
+            return;
+        };
+        let notes = &mut route.filter.notes;
+        let word = match end {
+            KeyEnd::Lowest => {
+                notes.low = note;
+                notes.high = notes.high.max(note);
+                "Lowest"
+            }
+            KeyEnd::Highest => {
+                notes.high = note;
+                notes.low = notes.low.min(note);
+                "Highest"
+            }
+        };
+        match self.engine.update_midi_route(route) {
+            Ok(()) => self.info(format!("{word} key set to {}", note_name(note))),
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    /// The routes for the MIDI routing window, each with its light: lit
+    /// for a moment after MIDI got through.
+    fn midi_route_views(&mut self, now: Instant) -> Vec<RouteView> {
+        const LIT_FOR: Duration = Duration::from_millis(150);
+        let routes: Vec<_> = self.engine.midi_routes().to_vec();
+        self.state
+            .midi_activity
+            .retain(|id, _| routes.iter().any(|r| r.id == *id));
+        routes
+            .into_iter()
+            .map(|route| {
+                let count = self.engine.midi_route_activity(route.id);
+                let seen = self
+                    .state
+                    .midi_activity
+                    .entry(route.id)
+                    .or_insert((count, now - LIT_FOR));
+                if seen.0 != count {
+                    *seen = (count, now);
+                }
+                let active = now.duration_since(seen.1) < LIT_FOR;
+                let slot = route.to.slot();
+                let plugin = self
+                    .engine
+                    .slot(slot)
+                    .map(|s| s.descriptor().name.clone())
+                    .unwrap_or_else(|| "a plugin that is gone".to_string());
+                let chain = self
+                    .engine
+                    .chain_of(slot)
+                    .and_then(|c| self.engine.chain(c))
+                    .map(|c| c.name().to_string())
+                    .unwrap_or_default();
+                RouteView {
+                    resting: !self.engine.takes_midi(slot),
+                    route,
+                    plugin,
+                    chain,
+                    active,
+                }
+            })
+            .collect()
+    }
+
+    /// Every plugin a MIDI route can play, chain by chain.
+    fn midi_targets(&self) -> Vec<MidiTarget> {
+        self.engine
+            .chains()
+            .iter()
+            .flat_map(|chain| {
+                chain
+                    .slots()
+                    .iter()
+                    .filter(|slot| self.engine.takes_midi(slot.id()))
+                    .map(move |slot| MidiTarget {
+                        slot: slot.id(),
+                        plugin: slot.descriptor().name.clone(),
+                        chain: chain.name().to_string(),
+                    })
+            })
+            .collect()
     }
 
     fn shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -1029,6 +1231,7 @@ fn file_stem(path: &Path) -> String {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Some(message) = self.midi.try_recv() {
+            self.learn_key(&message.data);
             self.engine.handle_midi(&message.data);
         }
         self.handle_engine_events();
@@ -1248,6 +1451,20 @@ impl eframe::App for App {
             .map(|m| (*m, windows::target_label(m.target, &self.engine)))
             .collect();
         windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+        if self.state.show_midi_routing {
+            let routes = self.midi_route_views(now);
+            let targets = self.midi_targets();
+            midi_ui::midi_routing_window(
+                &ctx,
+                &MidiInfo {
+                    routes: &routes,
+                    targets: &targets,
+                    ports: &midi_ports,
+                },
+                &mut self.state,
+                &mut actions,
+            );
+        }
 
         for action in actions {
             self.apply(action);

@@ -13,7 +13,8 @@ use std::collections::HashMap;
 
 use olh_audio::StreamRequest;
 use olh_core::layout::{self, Shape, SlotCaps};
-use olh_core::session::{CueId, Dest, RecallMode, SnapshotId, Source};
+use olh_core::midi_route::{MidiRoute, MidiSource};
+use olh_core::session::{CueId, Dest, MidiRouteId, RecallMode, SnapshotId, Source};
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
     PluginFormat, SidechainPatch, SidechainSource, SlotId, Widths,
@@ -23,6 +24,7 @@ pub mod browser;
 pub mod chains;
 pub mod drag;
 pub mod kit;
+pub mod midi;
 pub mod processing;
 pub mod questions;
 pub mod snapshots;
@@ -58,6 +60,12 @@ pub struct SlotView {
     pub widths: Option<Widths>,
     /// Whether it takes one channel in and gives two out, if known.
     pub widens: Option<bool>,
+    /// Whether it takes MIDI, and whether it is an instrument (silent
+    /// without a MIDI route).
+    pub takes_midi: bool,
+    pub is_instrument: bool,
+    /// How many MIDI routes play it.
+    pub midi_routes: usize,
 }
 
 impl SlotView {
@@ -279,6 +287,16 @@ pub struct UiState {
     pub show_audio_settings: bool,
     pub show_routing: bool,
     pub show_mappings: bool,
+    pub show_midi_routing: bool,
+    /// The MIDI route being edited.
+    pub selected_midi_route: Option<MidiRouteId>,
+    /// A list of controllers being typed for a route, before it is tidied.
+    pub controllers_draft: Option<(MidiRouteId, String)>,
+    /// The end of a route's key zone to set from the next key played.
+    pub key_learn: Option<(MidiRouteId, midi::KeyEnd)>,
+    /// How many messages each MIDI route had passed, and when that last
+    /// changed: its light is on for a moment after.
+    pub midi_activity: HashMap<MidiRouteId, (u64, std::time::Instant)>,
     pub audio_draft: AudioSettingsDraft,
     /// Whether the CPU timeline panel is shown (remembered in the settings).
     pub show_timeline: bool,
@@ -355,6 +373,17 @@ pub enum Action {
     Learn(ControlTarget),
     CancelLearn,
     RemoveMapping(ControlTarget),
+
+    /// Open the MIDI routing window; with a plugin, on its first route, or
+    /// a new one from every input if it has none.
+    ShowMidiRouting(Option<SlotId>),
+    AddMidiRoute(MidiSource, SlotId),
+    UpdateMidiRoute(MidiRoute),
+    RemoveMidiRoute(MidiRouteId),
+    MoveMidiRoute(MidiRouteId, usize),
+    /// Set an end of a route's key zone from the next key played, or stop.
+    LearnKey(Option<(MidiRouteId, midi::KeyEnd)>),
+    StopAllNotes,
 
     ToggleRoute(Source, Dest),
     ApplyAudioSettings(StreamRequest),
@@ -580,6 +609,9 @@ mod tests {
             chain_bypass: false,
             widths,
             widens: None,
+            takes_midi: false,
+            is_instrument: false,
+            midi_routes: 0,
         }
     }
 
