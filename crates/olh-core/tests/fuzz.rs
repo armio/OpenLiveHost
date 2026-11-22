@@ -290,6 +290,8 @@ struct Show {
     now: Rc<Cell<Instant>>,
     vox: ChainId,
     keys: ChainId,
+    /// The loudest sample that is not a finding.
+    loudest: f32,
 }
 
 fn config() -> AudioConfig {
@@ -431,6 +433,7 @@ impl Show {
             now,
             vox,
             keys,
+            loudest: LOUDEST,
         };
         show.run(4).expect("the show plays cleanly before fuzzing");
         show
@@ -451,7 +454,7 @@ impl Show {
             let out = self.rt.output();
             for ch in 0..out.channels() {
                 for (i, s) in out.channel(ch).iter().enumerate() {
-                    if !s.is_finite() || s.abs() > LOUDEST {
+                    if !s.is_finite() || s.abs() > self.loudest {
                         let kind = if s.is_finite() {
                             "runaway level"
                         } else {
@@ -1175,7 +1178,16 @@ fn control_seeds(show: &Show) -> Vec<serde_json::Value> {
 #[ignore = "fuzzing: run with --ignored"]
 fn fuzz_control() {
     let mut findings = Findings::new("control");
-    let mut show = Show::new();
+    // Commands can turn every gain up as far as it goes, as a person can:
+    // a route at +24 dB into a chain at +24 dB in and +24 dB out is over
+    // +60 dBFS, as asked (whether to limit it is BH-026). Only what is not
+    // a number at all is garbage here.
+    let quiet = || {
+        let mut show = Show::new();
+        show.loudest = f32::INFINITY;
+        show
+    };
+    let mut show = quiet();
     let seeds = control_seeds(&show);
     let mut rng = Rng::new(findings.seed);
     let scratch = std::env::temp_dir().join(format!("olh-fuzz-control-{}", std::process::id()));
@@ -1207,7 +1219,7 @@ fn fuzz_control() {
         // A show changed past recognition, or half-way through something:
         // a fresh one.
         if went_wrong || iter % 500 == 499 {
-            show = Show::new();
+            show = quiet();
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
