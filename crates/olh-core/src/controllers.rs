@@ -508,7 +508,11 @@ impl Controller {
     }
 
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        // Numbers out of range (a damaged file) kept finite, as for a
+        // session: an infinite transform would make the show unsavable.
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        crate::session::keep_numbers_finite(&mut value);
+        serde_json::from_value(value)
     }
 }
 

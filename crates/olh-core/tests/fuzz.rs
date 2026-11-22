@@ -280,8 +280,11 @@ fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------
 
 struct Show {
-    engine: Engine,
+    // The audio side goes first: an engine dropped while its processor
+    // lives keeps its plugins (on purpose), which over thousands of cases
+    // is gigabytes.
     rt: RtProcessor,
+    engine: Engine,
     now: Rc<Cell<Instant>>,
     vox: ChainId,
     keys: ChainId,
@@ -421,8 +424,8 @@ impl Show {
 
         let rt = engine.start(config()).unwrap();
         let mut show = Self {
-            engine,
             rt,
+            engine,
             now,
             vox,
             keys,
@@ -608,6 +611,11 @@ fn fuzz_osc() {
             mutate(&mut rng, &base, &seeds)
         };
         let input = hex(&packet);
+        // Commands like "add a snapshot" pile up over a long run: a fresh
+        // show now and then keeps each case about as quick as the first.
+        if iter > 0 && iter % 5000 == 0 {
+            show = Show::new();
+        }
         let went_wrong = findings.case(iter, &input, || {
             let messages = match osc::decode(&packet) {
                 Ok(messages) => messages,

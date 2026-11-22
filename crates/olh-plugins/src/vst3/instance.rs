@@ -1160,6 +1160,10 @@ impl PluginProcessor for Vst3Processor {
         super::com::MAX_CHANGED_PARAMS / 2
     }
 
+    fn has_waiting_input(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
     fn process(&mut self, ctx: &mut HostContext<'_>) {
         let frames = ctx.audio.frames();
         if frames == 0 {

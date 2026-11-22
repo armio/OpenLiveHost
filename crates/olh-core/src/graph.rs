@@ -344,7 +344,9 @@ impl SlotShared {
         // Fully bypassed: skip the plugin entirely, unless it has parameter
         // changes or MIDI waiting (a snapshot recall must still reach it,
         // and so must the end of a note).
-        if bypass && !fading && rt.events_in.is_empty() {
+        // Edits made in its own editor while it is bypassed count too: they
+        // reach it now, not as a stale burst when it is engaged.
+        if bypass && !fading && rt.events_in.is_empty() && !processor.has_waiting_input() {
             if let Some(line) = rt.dry_line.as_ref() {
                 for ch in 0..audio.channels() {
                     line.read(ch, audio.channel_mut(ch), rt.latency);

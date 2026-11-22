@@ -571,3 +571,32 @@ fn full_state_can_be_left_out_for_parameters_only() {
     engine.recall_snapshot(snapshot).unwrap();
     assert!((trim_db(&mut engine, slot) + 3.0).abs() < 1e-6);
 }
+
+/// A session file with a number too big for its field (damaged, or edited
+/// by hand): it opens, and what is saved from it opens again. Before, the
+/// value became infinity, was saved as `null`, and the saved show no
+/// longer opened.
+#[test]
+fn what_is_saved_from_a_damaged_file_opens_again() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let chain = engine.add_chain("Vox", 1);
+    engine.capture_snapshot("Verse");
+    let text = engine.to_session().to_json().unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    json["snapshots"][0]["chains"][0]["output_gain_db"] = serde_json::json!(1e300);
+    let session = Session::from_json(&json.to_string()).unwrap();
+    engine.load_session(session);
+    let saved = engine.to_session().to_json().unwrap();
+    let reopened = Session::from_json(&saved).expect("the saved show opens again");
+    engine.load_session(reopened);
+    let verse = engine.snapshots()[0].id;
+    engine.recall_snapshot(verse).unwrap();
+    assert!(engine.chain(chain).unwrap().output_gain_db().is_finite());
+    // And a file that would not open again is never written.
+    let dir = std::env::temp_dir().join(format!("olh-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("show.olh");
+    engine.to_session().save(&path).unwrap();
+    assert!(Session::load(&path).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}

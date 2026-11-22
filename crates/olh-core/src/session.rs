@@ -200,7 +200,9 @@ impl PluginSettings {
     }
 
     pub fn from_json(json: &str) -> Result<Self, SessionError> {
-        Ok(serde_json::from_str(json)?)
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        keep_numbers_finite(&mut value);
+        Ok(serde_json::from_value(value)?)
     }
 
     pub fn load(path: &Path) -> Result<Self, SessionError> {
@@ -534,9 +536,33 @@ pub enum SessionError {
     TooNew(u32),
 }
 
+/// Clamp every number in a JSON value to the range of an `f32`, the
+/// narrowest field a session has numbers in. No real value comes near it;
+/// ids and counts are whole numbers, which this leaves alone.
+pub(crate) fn keep_numbers_finite(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Number(n) if n.is_f64() => {
+            if let Some(x) = n.as_f64() {
+                let max = f32::MAX as f64;
+                if x.abs() > max {
+                    *value = serde_json::json!(x.clamp(-max, max));
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(keep_numbers_finite),
+        serde_json::Value::Object(map) => map.values_mut().for_each(keep_numbers_finite),
+        _ => {}
+    }
+}
+
 impl Session {
     pub fn from_json(json: &str) -> Result<Self, SessionError> {
-        let session: Session = serde_json::from_str(json)?;
+        // Numbers too big for any field (a damaged file): kept finite. One
+        // that overflowed an `f32` became infinity, which is saved as
+        // `null`, and then the saved show would not open again.
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        keep_numbers_finite(&mut value);
+        let session: Session = serde_json::from_value(value)?;
         if session.version > SESSION_VERSION {
             return Err(SessionError::TooNew(session.version));
         }
@@ -555,6 +581,9 @@ impl Session {
     /// never leave a truncated show file behind.
     pub fn save(&self, path: &Path) -> Result<(), SessionError> {
         let json = self.to_json()?;
+        // Never write a show that would not open again: better that the
+        // save fails, saying why, with the last good file still there.
+        Self::from_json(&json)?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp);

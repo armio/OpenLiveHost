@@ -23,6 +23,7 @@ struct Narrow {
 
 struct NarrowProcessor {
     seen: Arc<Mutex<Vec<Vec<u32>>>>,
+    waiting: Arc<AtomicBool>,
 }
 
 impl PluginInstance for Narrow {
@@ -32,6 +33,7 @@ impl PluginInstance for Narrow {
     fn activate(&mut self, _: &ActivateConfig) -> Result<Box<dyn PluginProcessor>, PluginError> {
         Ok(Box::new(NarrowProcessor {
             seen: self.seen.clone(),
+            waiting: self.restart.clone(),
         }))
     }
     fn deactivate(&mut self, _: Box<dyn PluginProcessor>) {}
@@ -63,6 +65,9 @@ impl PluginInstance for Narrow {
 impl PluginProcessor for NarrowProcessor {
     fn max_param_events(&self) -> usize {
         PER_BLOCK
+    }
+    fn has_waiting_input(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst)
     }
     fn process(&mut self, ctx: &mut ProcessContext<'_>) {
         let ids: Vec<u32> = ctx
@@ -185,4 +190,46 @@ fn parameter_changes_survive_a_plugin_restart() {
     all.sort();
     all.dedup();
     assert_eq!(all, (0..PARAMS).collect::<Vec<_>>());
+}
+
+/// A bypassed VST3 plugin whose own editor is being used: its edits reach
+/// its processing as they are made, instead of piling up until it is
+/// engaged. With nothing waiting, a bypassed plugin is not processed.
+#[test]
+fn a_bypassed_plugin_with_editor_edits_waiting_is_still_processed() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let waiting = Arc::new(AtomicBool::new(false));
+    let mut engine = Engine::new(Box::new(Loader(seen.clone(), waiting.clone())));
+    let chain = engine.add_chain("Fx", 2);
+    let slot = engine.add_plugin(chain, None, &narrow()).unwrap();
+    let mut rt = engine
+        .start(AudioConfig {
+            sample_rate: 48_000.0,
+            max_block: 64,
+            inputs: 2,
+            outputs: 2,
+        })
+        .unwrap();
+    engine.set_bypass(slot, true).unwrap();
+    // Past the bypass fade.
+    for _ in 0..200 {
+        rt.begin_block(64);
+        rt.process_block();
+    }
+    let before = seen.lock().unwrap().len();
+    for _ in 0..10 {
+        rt.begin_block(64);
+        rt.process_block();
+    }
+    assert_eq!(seen.lock().unwrap().len(), before, "skipped while bypassed");
+    waiting.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        rt.begin_block(64);
+        rt.process_block();
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        before + 10,
+        "processed with edits waiting"
+    );
 }
