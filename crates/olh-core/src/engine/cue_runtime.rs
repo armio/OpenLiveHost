@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use super::plugin_runtime::ParamMove;
-use super::snapshot_runtime::{GainMove, SnapshotMoves};
+use super::snapshot_runtime::{Claimed, GainMove, SnapshotMoves};
 use super::{Engine, EngineError, EngineEvent};
 use crate::cues::{self, Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, Step};
 use crate::load::MarkerKind;
@@ -53,13 +53,89 @@ enum FadeKind {
         to: f64,
     },
     Snapshot {
-        snapshot: SnapshotId,
         moves: SnapshotMoves,
     },
     /// A plugin snapshot's parameters.
     Params {
         moves: Vec<ParamMove>,
     },
+}
+
+impl FadeKind {
+    /// What it sets.
+    fn claims(&self) -> Claimed {
+        let mut claimed = Claimed::default();
+        match self {
+            FadeKind::Gain {
+                chain,
+                input,
+                output,
+            } => {
+                if input.is_some() {
+                    claimed.input_gains.insert(*chain);
+                }
+                if output.is_some() {
+                    claimed.output_gains.insert(*chain);
+                }
+            }
+            FadeKind::Tempo { .. } => claimed.tempo = true,
+            FadeKind::Snapshot { moves } => {
+                claimed.tempo = moves.tempo.is_some();
+                for gain in &moves.gains {
+                    claimed.output_gains.insert(gain.chain);
+                    if gain.input.is_some() {
+                        claimed.input_gains.insert(gain.chain);
+                    }
+                }
+                claimed.plugins = moves.params.iter().map(|(slot, ..)| *slot).collect();
+            }
+            FadeKind::Params { moves } => {
+                claimed.plugins = moves.iter().map(|(slot, ..)| *slot).collect();
+            }
+        }
+        claimed
+    }
+
+    /// Give up what something newer set; whether anything is left to fade.
+    fn release(&mut self, claimed: &Claimed) -> bool {
+        match self {
+            FadeKind::Gain {
+                chain,
+                input,
+                output,
+            } => {
+                if claimed.input_gains.contains(chain) {
+                    *input = None;
+                }
+                if claimed.output_gains.contains(chain) {
+                    *output = None;
+                }
+                input.is_some() || output.is_some()
+            }
+            FadeKind::Tempo { .. } => !claimed.tempo,
+            FadeKind::Snapshot { moves } => {
+                if claimed.tempo {
+                    moves.tempo = None;
+                }
+                for gain in &mut moves.gains {
+                    if claimed.input_gains.contains(&gain.chain) {
+                        gain.input = None;
+                    }
+                }
+                moves
+                    .gains
+                    .retain(|gain| !claimed.output_gains.contains(&gain.chain));
+                moves
+                    .params
+                    .retain(|(slot, ..)| !claimed.plugins.contains(slot));
+                moves.tempo.is_some() || !moves.gains.is_empty() || !moves.params.is_empty()
+            }
+            FadeKind::Params { moves } => {
+                moves.retain(|(slot, ..)| !claimed.plugins.contains(slot));
+                !moves.is_empty()
+            }
+        }
+    }
 }
 
 /// The waits and fades going on.
@@ -571,10 +647,21 @@ impl Engine {
             self.apply_fade(&fade.kind, t);
             if t < 1.0 {
                 self.player.fades.push(fade);
-            } else {
-                self.finish_fade(&fade.kind);
             }
         }
+    }
+
+    /// Fades still running give up what something newer set.
+    pub(super) fn release_fades(&mut self, claimed: &Claimed) {
+        self.player
+            .fades
+            .retain_mut(|fade| fade.kind.release(claimed));
+    }
+
+    /// Start a fade: the fades before it give up what it moves.
+    fn start_fade(&mut self, fade: Fade) {
+        self.release_fades(&fade.kind.claims());
+        self.player.fades.push(fade);
     }
 
     fn apply_fade(&mut self, kind: &FadeKind, t: f64) {
@@ -623,16 +710,6 @@ impl Engine {
         }
     }
 
-    fn finish_fade(&mut self, kind: &FadeKind) {
-        if let FadeKind::Snapshot { snapshot, .. } = kind {
-            self.last_recalled = Some(*snapshot);
-            self.snapshot_recalls += 1;
-            self.events.push(EngineEvent::SnapshotRecalled {
-                snapshot: *snapshot,
-            });
-        }
-    }
-
     /// Carry out what one cue does.
     fn run_cue(&mut self, step: CueId, cue: &Cue, now: Instant) {
         let fade =
@@ -659,19 +736,23 @@ impl Engine {
                 }
                 match fade {
                     None => {
+                        let mut claimed = Claimed::default();
                         if let Some(db) = input_gain_db {
                             let _ = self.set_chain_input_gain_db(*chain, *db);
+                            claimed.input_gains.insert(*chain);
                         }
                         if let Some(db) = output_gain_db {
                             let _ = self.set_chain_output_gain_db(*chain, *db);
+                            claimed.output_gains.insert(*chain);
                         }
+                        self.release_fades(&claimed);
                     }
                     Some(length) => {
                         let Some(current) = self.chain(*chain) else {
                             return;
                         };
                         let (now_in, now_out) = (current.input_gain_db(), current.output_gain_db());
-                        self.player.fades.push(Fade {
+                        self.start_fade(Fade {
                             step,
                             start: now,
                             length,
@@ -701,12 +782,16 @@ impl Engine {
                         fade.is_some(),
                     );
                     if let (Some(length), false) = (fade, moves.is_empty()) {
-                        self.player.fades.push(Fade {
+                        self.start_fade(Fade {
                             step,
                             start: now,
                             length,
                             kind: FadeKind::Params { moves },
                         });
+                    } else {
+                        let mut claimed = Claimed::default();
+                        claimed.plugins.insert(*slot);
+                        self.release_fades(&claimed);
                     }
                 }
             }
@@ -769,14 +854,18 @@ impl Engine {
                     if let Some(signature) = time_signature {
                         self.set_time_signature(*signature);
                     }
-                    self.set_tempo(*bpm)
+                    self.set_tempo(*bpm);
+                    self.release_fades(&Claimed {
+                        tempo: true,
+                        ..Claimed::default()
+                    });
                 }
                 Some(length) => {
                     if let Some(signature) = time_signature {
                         self.set_time_signature(*signature);
                     }
                     let from = self.tempo();
-                    self.player.fades.push(Fade {
+                    self.start_fade(Fade {
                         step,
                         start: now,
                         length,
@@ -859,11 +948,18 @@ impl Engine {
             return;
         };
         let moves = self.apply_snapshot(&target, true);
-        self.player.fades.push(Fade {
+        // The snapshot being faded to is the one recalled from now on:
+        // Update stores into it, Next steps on from it, controllers show it.
+        self.last_recalled = Some(snapshot);
+        self.snapshot_recalls += 1;
+        self.events.push(EngineEvent::SnapshotRecalled { snapshot });
+        // Older fades give up all this recall set, faded or not.
+        self.release_fades(&moves.claimed);
+        self.start_fade(Fade {
             step,
             start: now,
             length,
-            kind: FadeKind::Snapshot { snapshot, moves },
+            kind: FadeKind::Snapshot { moves },
         });
     }
 }

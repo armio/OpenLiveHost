@@ -3857,7 +3857,36 @@ impl Engine {
             })
             .collect();
 
-        for cs in session.chains {
+        // Ids are how everything else finds a chain or a plugin: two with
+        // the same id (a file merged or edited by hand) would make every
+        // gain, mute, snapshot and cue meant for one act on the other. A
+        // repeated id gets a new one; the chain or plugin still plays.
+        let mut chain_ids = HashSet::new();
+        let mut slot_ids = HashSet::new();
+        for mut cs in session.chains {
+            if !chain_ids.insert(cs.id) {
+                let fresh = ChainId(self.alloc_id());
+                warnings.push(format!(
+                    "chain “{}” had the same id as another chain in the file; it was given a new one",
+                    cs.name
+                ));
+                cs.id = fresh;
+                chain_ids.insert(fresh);
+            }
+            for ss in &mut cs.slots {
+                if !slot_ids.insert(ss.id) {
+                    let fresh = SlotId(self.alloc_id());
+                    warnings.push(format!(
+                        "{} on “{}” had the same id as another plugin in the file; it was given a new one",
+                        ss.plugin.name, cs.name
+                    ));
+                    if cs.stereo_from == Some(ss.id) {
+                        cs.stereo_from = Some(fresh);
+                    }
+                    ss.id = fresh;
+                    slot_ids.insert(fresh);
+                }
+            }
             let chain = self.build_chain(cs, &keyed, &mut warnings);
             self.chains.push(chain);
         }

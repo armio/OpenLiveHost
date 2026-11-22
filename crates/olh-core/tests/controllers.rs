@@ -345,6 +345,43 @@ fn osc_controls_move_and_are_shown_back() {
         .any(|(to, m)| to.host == "10.0.0.5" && to.port == 9000 && m.address == "/1/fader1"));
 }
 
+/// A tablet script that divides by zero sends NaN: it must not throw a
+/// chain to full gain (or unmute it).
+#[test]
+fn a_nan_from_an_osc_fader_is_ignored() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let chain = engine.add_chain("Vox", 1);
+    let tablet = engine.add_controller(
+        "Tablet",
+        ControllerKind::Osc {
+            host: String::new(),
+            port: 0,
+        },
+    );
+    let map = engine.add_controller_map("Map");
+    let fader = engine.add_control(tablet, ControlKind::Fader).unwrap();
+    engine.learn_control(Some(fader));
+    engine.handle_osc_control(&OscMessage::new("/1/fader1", vec![OscArg::Float(0.2)]));
+    engine
+        .assign_control(map, fader, ControlTarget::ChainOutputGain { chain })
+        .unwrap();
+    engine.handle_osc_control(&OscMessage::new("/1/fader1", vec![OscArg::Float(0.2)]));
+    let before = engine.chain(chain).unwrap().output_gain_db();
+    for bad in [
+        OscArg::Float(f32::NAN),
+        OscArg::Float(f32::INFINITY),
+        OscArg::Double(f64::NAN),
+    ] {
+        engine.handle_osc_control(&OscMessage::new("/1/fader1", vec![bad]));
+        assert_eq!(engine.chain(chain).unwrap().output_gain_db(), before);
+    }
+    // And the gain law itself never turns NaN into full gain.
+    assert_eq!(
+        olh_core::util::position_to_gain_db(f32::NAN),
+        olh_core::util::GAIN_MIN_DB
+    );
+}
+
 #[test]
 fn a_mackie_surface_shows_what_its_faders_drive() {
     let mut engine = Engine::new(Box::new(BuiltinLoader));

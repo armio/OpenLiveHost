@@ -23,13 +23,25 @@ use crate::snapshots::{
 };
 
 /// What a faded recall moves gradually, from where it is to where the
-/// snapshot has it.
+/// snapshot has it; and, faded or not, everything the recall set.
 #[derive(Default)]
 pub(super) struct SnapshotMoves {
     pub gains: Vec<GainMove>,
     /// `(plugin, parameter, from, to)`.
     pub params: Vec<(SlotId, u32, f64, f64)>,
     pub tempo: Option<(f64, f64)>,
+    pub claimed: Claimed,
+}
+
+/// What a recall, a fade or a cue sets. The newest one to set a thing wins
+/// it: older fades give it up, so they cannot drag it back afterwards.
+#[derive(Default)]
+pub(super) struct Claimed {
+    pub tempo: bool,
+    pub input_gains: HashSet<ChainId>,
+    pub output_gains: HashSet<ChainId>,
+    /// Plugins whose settings were set: all their parameters.
+    pub plugins: HashSet<SlotId>,
 }
 
 /// A chain's input gain (when the snapshot has one) and output gain, from
@@ -411,7 +423,9 @@ impl Engine {
             self.load_history
                 .mark(MarkerKind::Snapshot, format!("Snapshot: {}", snapshot.name));
         }
-        self.apply_snapshot(&snapshot, false);
+        let moves = self.apply_snapshot(&snapshot, false);
+        // Fades still running give up what this recall set.
+        self.release_fades(&moves.claimed);
         self.modified = true;
         self.last_recalled = Some(id);
         self.snapshot_recalls += 1;
@@ -466,6 +480,7 @@ impl Engine {
             }
             if let Some(bpm) = snapshot.tempo_bpm {
                 let from = self.tempo();
+                moves.claimed.tempo = true;
                 if !fade {
                     self.set_tempo(bpm);
                 } else if (from - bpm).abs() > 1e-9 {
@@ -577,6 +592,10 @@ impl Engine {
         };
         if part(SnapshotPart::Gains) {
             let chain = &self.chains[ci];
+            moves.claimed.output_gains.insert(cs.chain);
+            if cs.input_gain_db.is_some() {
+                moves.claimed.input_gains.insert(cs.chain);
+            }
             if fade {
                 moves.gains.push(GainMove {
                     chain: cs.chain,
@@ -677,6 +696,7 @@ impl Engine {
             None,
             fade,
         );
+        moves.claimed.plugins.insert(ss.slot);
         moves.params.extend(params);
     }
 

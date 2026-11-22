@@ -191,7 +191,9 @@ fn a_snapshot_cue_can_fade_parameters_and_gains() {
     let half = rig.engine.param_value(trim, gain::GAIN).unwrap();
     assert!((half - (start + end) / 2.0).abs() < 1e-3, "{half}");
     assert!((rig.output_gain() - -5.0).abs() < 0.01);
-    assert_ne!(rig.engine.last_recalled_snapshot(), Some(quiet));
+    // The snapshot faded to is the one recalled from the start of the fade
+    // (so Update during the fade does not store into the previous one).
+    assert_eq!(rig.engine.last_recalled_snapshot(), Some(quiet));
     rig.wait(1.5);
     assert!((rig.engine.param_value(trim, gain::GAIN).unwrap() - start).abs() < 1e-6);
     assert_eq!(rig.output_gain(), -10.0);
@@ -495,4 +497,113 @@ fn the_cue_list_of_an_older_session_becomes_a_list_of_groups() {
     assert!(!json.contains(
         "\"cues\": [\n    {\n      \"id\": 4,\n      \"name\": \"Song 1\",\n      \"snapshot\""
     ));
+}
+
+/// Two snapshots with the output gain at `a` and `b` dB.
+fn two_snapshots(rig: &mut Rig, a: f32, b: f32) -> (olh_core::SnapshotId, olh_core::SnapshotId) {
+    let chain = rig.chain;
+    rig.engine.set_chain_output_gain_db(chain, a).unwrap();
+    let first = rig.engine.capture_snapshot("A");
+    rig.engine.set_chain_output_gain_db(chain, b).unwrap();
+    let second = rig.engine.capture_snapshot("B");
+    (first, second)
+}
+
+fn snapshot_cue(snapshot: olh_core::SnapshotId, fade: f64) -> Cue {
+    Cue {
+        fade,
+        ..cue(CueAction::Snapshot {
+            snapshot: Some(snapshot),
+        })
+    }
+}
+
+/// A quick fade fired during a long one wins: when it ends, the long one
+/// does not take the gain back, and the show ends where the last cue put
+/// it.
+#[test]
+fn a_newer_fade_takes_over_from_an_older_one() {
+    let mut rig = Rig::new();
+    let (verse, chorus) = two_snapshots(&mut rig, -30.0, 0.0);
+    rig.engine
+        .set_chain_output_gain_db(rig.chain, -10.0)
+        .unwrap();
+    rig.add(None, snapshot_cue(verse, 10.0));
+    rig.add(None, snapshot_cue(chorus, 1.0));
+    rig.engine.go().unwrap();
+    rig.wait(2.0);
+    rig.engine.go().unwrap();
+    rig.wait(0.5);
+    rig.wait(1.0);
+    assert_eq!(
+        rig.output_gain(),
+        0.0,
+        "the newer fade has ended at its value"
+    );
+    // The long fade's remaining 7 seconds do not pull it back.
+    for _ in 0..10 {
+        rig.wait(1.0);
+        assert_eq!(rig.output_gain(), 0.0);
+    }
+    assert_eq!(rig.engine.last_recalled_snapshot(), Some(chorus));
+}
+
+/// A snapshot recalled directly (a "kill" button) during a fade sticks.
+#[test]
+fn a_direct_recall_during_a_fade_sticks() {
+    let mut rig = Rig::new();
+    let (verse, kill) = two_snapshots(&mut rig, 0.0, -60.0);
+    rig.engine
+        .set_chain_output_gain_db(rig.chain, -20.0)
+        .unwrap();
+    rig.add(None, snapshot_cue(verse, 10.0));
+    rig.engine.go().unwrap();
+    rig.wait(2.0);
+    rig.engine.recall_snapshot(kill).unwrap();
+    for _ in 0..12 {
+        rig.wait(1.0);
+        assert_eq!(rig.output_gain(), -60.0);
+    }
+    assert_eq!(rig.engine.last_recalled_snapshot(), Some(kill));
+}
+
+/// While a cue fades to a snapshot, that snapshot is the one recalled:
+/// Update stores into it, and Next steps on from it.
+#[test]
+fn a_fading_snapshot_is_the_one_recalled() {
+    let mut rig = Rig::new();
+    let (verse, chorus) = two_snapshots(&mut rig, -30.0, 0.0);
+    rig.engine.recall_snapshot(verse).unwrap();
+    rig.add(None, snapshot_cue(chorus, 4.0));
+    rig.engine.go().unwrap();
+    rig.wait(1.0);
+    assert_eq!(rig.engine.last_recalled_snapshot(), Some(chorus));
+    // Deleted while it fades: the end of the fade does not bring it back.
+    rig.engine.delete_snapshot(chorus).unwrap();
+    rig.wait(5.0);
+    assert_eq!(rig.engine.last_recalled_snapshot(), None);
+}
+
+/// A gain set directly by a cue during a fade on the same chain sticks.
+#[test]
+fn a_direct_gain_cue_during_a_fade_sticks() {
+    let mut rig = Rig::new();
+    let chain = rig.chain;
+    rig.engine.set_chain_output_gain_db(chain, -40.0).unwrap();
+    rig.add(
+        None,
+        Cue {
+            fade: 10.0,
+            ..cue(output_gain(chain, 0.0))
+        },
+    );
+    rig.add(None, cue(output_gain(chain, -6.0)));
+    rig.engine.go().unwrap();
+    rig.wait(2.0);
+    rig.engine.go().unwrap();
+    rig.wait(0.1);
+    for _ in 0..10 {
+        rig.wait(1.0);
+        assert_eq!(rig.output_gain(), -6.0);
+    }
 }

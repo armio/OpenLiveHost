@@ -1,0 +1,1008 @@
+//! Mutation fuzzing of everything that takes input from outside: OSC
+//! packets and the commands they carry, MIDI bytes from any port, session
+//! files, plugin settings and controller files. Each case runs against a
+//! running engine with a realistic show loaded, processing audio after
+//! every step, and checks two things a live show cannot survive: a panic
+//! (a crash on stage) and output that is not finite or is dangerously loud
+//! (garbage to the PA).
+//!
+//! The tests are ignored in the ordinary run. To hunt:
+//!
+//! ```text
+//! cargo test -p olh-core --release --test fuzz -- --ignored --nocapture
+//! OLH_FUZZ_ITERS=200000 OLH_FUZZ_SEED=7 cargo test ...   # longer, another seed
+//! ```
+//!
+//! A failure prints the seed and iteration, and writes the input to
+//! `target/bughunt/crashes/`. The same seed and iteration count replay it.
+//! See docs/BUGHUNT.md.
+
+use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
+use std::panic::{self, AssertUnwindSafe};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use olh_core::builtin::{self, BuiltinLoader};
+use olh_core::controllers::{ControlKind, ControllerKind};
+use olh_core::midi::{self, ControlTarget, MidiMessage};
+use olh_core::midi_route::{MidiDest, MidiSource};
+use olh_core::osc::{self, OscArg, OscMessage};
+use olh_core::remote::{self, Remote};
+use olh_core::session::PluginSettings;
+use olh_core::{AudioConfig, ChainId, Cue, CueAction, CueId, Engine, RtProcessor, Session};
+
+const BLOCK: usize = 64;
+/// Louder than this at the output is runaway, not loud music: +60 dBFS.
+/// (Above 1.0 the converter clips at full scale anyway; this catches the
+/// instability, feedback or absurd gain that produces numbers this big.)
+const LOUDEST: f32 = 1000.0;
+
+// ---------------------------------------------------------------------
+// The fuzzer itself: a seeded generator, byte mutations, panic capture.
+// ---------------------------------------------------------------------
+
+/// xorshift64*: small, fast and the same everywhere, so a seed replays.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+    fn chance(&mut self, one_in: usize) -> bool {
+        self.below(one_in) == 0
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+fn iterations() -> usize {
+    std::env::var("OLH_FUZZ_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000)
+}
+
+fn seed() -> u64 {
+    std::env::var("OLH_FUZZ_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x0b5e_55ed)
+}
+
+const INTERESTING: &[u8] = &[
+    0x00, 0x01, 0x7F, 0x80, 0xFF, 0xF0, 0xF7, 0xF8, 0xFA, 0xFC, b'/', b',', b'#',
+];
+
+/// One to four random edits of `seed`: flipped bits, interesting bytes,
+/// truncation, insertion, deletion, duplication, splicing in another seed.
+fn mutate(rng: &mut Rng, seed: &[u8], others: &[Vec<u8>]) -> Vec<u8> {
+    let mut data = seed.to_vec();
+    for _ in 0..1 + rng.below(4) {
+        let len = data.len();
+        match rng.below(9) {
+            0 if len > 0 => {
+                let at = rng.below(len);
+                data[at] ^= 1 << rng.below(8);
+            }
+            1 if len > 0 => {
+                let at = rng.below(len);
+                data[at] = *rng.pick(INTERESTING);
+            }
+            2 if len > 0 => {
+                let at = rng.below(len);
+                data[at] = rng.next() as u8;
+            }
+            3 => data.truncate(rng.below(len + 1)),
+            4 => {
+                let at = rng.below(len + 1);
+                let count = 1 + rng.below(8);
+                for i in 0..count {
+                    data.insert(at + i, rng.next() as u8);
+                }
+            }
+            5 if len > 1 => {
+                let at = rng.below(len);
+                let end = (at + 1 + rng.below(8)).min(len);
+                data.drain(at..end);
+            }
+            6 if len > 0 => {
+                let at = rng.below(len);
+                let end = (at + 1 + rng.below(16)).min(len);
+                let piece = data[at..end].to_vec();
+                let to = rng.below(data.len() + 1);
+                data.splice(to..to, piece);
+            }
+            7 if !others.is_empty() => {
+                let other = rng.pick(others);
+                let at = rng.below(len + 1);
+                data.truncate(at);
+                let from = rng.below(other.len() + 1);
+                data.extend_from_slice(&other[from..]);
+            }
+            // Big-endian lengths and counts in OSC: make one huge or odd.
+            _ if len >= 4 => {
+                let at = rng.below(len - 3) & !3;
+                let value: u32 = *rng.pick(&[0, 1, 3, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF]);
+                data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            _ => {}
+        }
+    }
+    data
+}
+
+thread_local! {
+    static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Panics are caught per case; this records where, without the noise of a
+/// backtrace for every case.
+fn install_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let default = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            if std::env::var("OLH_FUZZ_BACKTRACE").is_ok() {
+                default(info);
+            }
+            LAST_PANIC.with(|p| *p.borrow_mut() = Some(format!("{message} at {location}")));
+        }));
+    });
+}
+
+/// What a fuzz target found.
+#[derive(Default)]
+struct Findings {
+    target: &'static str,
+    seed: u64,
+    found: Vec<String>,
+    /// Distinct problems by where they happened: each is reported once.
+    seen: std::collections::BTreeSet<String>,
+    /// Cases tried, and how many got past parsing into the engine: a
+    /// fuzzer whose inputs never parse tests nothing.
+    tried: usize,
+    reached: usize,
+}
+
+impl Findings {
+    fn new(target: &'static str) -> Self {
+        install_hook();
+        Self {
+            target,
+            seed: seed(),
+            ..Self::default()
+        }
+    }
+
+    /// Run one case; a panic or a bad sample becomes a finding, with the
+    /// input written out for replay. Returns whether anything went wrong
+    /// (the engine may then be half-way through something).
+    fn case(
+        &mut self,
+        iter: usize,
+        input: &str,
+        body: impl FnOnce() -> Result<(), String>,
+    ) -> bool {
+        self.tried += 1;
+        let outcome = panic::catch_unwind(AssertUnwindSafe(body));
+        let problem = match outcome {
+            Ok(Ok(())) => return false,
+            Ok(Err(bad)) => bad,
+            Err(_) => LAST_PANIC
+                .with(|p| p.borrow_mut().take())
+                .map(|p| format!("panic: {p}"))
+                .unwrap_or_else(|| "panic".into()),
+        };
+        // One report per distinct problem (where a panic happened, or what
+        // kind of bad output), not per input.
+        let key: String = problem
+            .split(" (")
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(160)
+            .collect();
+        if !self.seen.insert(key) {
+            return true;
+        }
+        let folder =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/bughunt/crashes");
+        let _ = std::fs::create_dir_all(&folder);
+        let file = folder.join(format!("{}-{}-{iter}.txt", self.target, self.seed));
+        let _ = std::fs::write(&file, input);
+        let line = format!(
+            "{} seed {} iteration {iter}: {problem}\n    input: {}",
+            self.target,
+            self.seed,
+            file.display()
+        );
+        eprintln!("FOUND {line}");
+        self.found.push(line);
+        true
+    }
+
+    fn finish(self) {
+        eprintln!(
+            "{}: {} cases, {} reached the engine ({}%), seed {}",
+            self.target,
+            self.tried,
+            self.reached,
+            self.reached * 100 / self.tried.max(1),
+            self.seed
+        );
+        assert!(
+            self.found.is_empty(),
+            "{} problem(s) found by {}:\n{}",
+            self.found.len(),
+            self.target,
+            self.found.join("\n")
+        );
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for b in bytes {
+        let _ = write!(out, "{b:02x} ");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// A show to throw things at.
+// ---------------------------------------------------------------------
+
+struct Show {
+    engine: Engine,
+    rt: RtProcessor,
+    now: Rc<Cell<Instant>>,
+    vox: ChainId,
+}
+
+fn config() -> AudioConfig {
+    AudioConfig {
+        sample_rate: 48_000.0,
+        max_block: BLOCK,
+        inputs: 2,
+        outputs: 4,
+    }
+}
+
+impl Show {
+    /// Two chains with built-in plugins, a synth on a MIDI route, a MIDI
+    /// learned control, a hardware controller with a map, two snapshots,
+    /// and a cue list with a fade, running.
+    fn new() -> Self {
+        let mut engine = Engine::new(Box::new(BuiltinLoader));
+        let now = Rc::new(Cell::new(Instant::now()));
+        let clock = now.clone();
+        engine.set_clock(Box::new(move || clock.get()));
+        let vox = engine.add_chain("Vox", 1);
+        engine.set_chain_input(vox, Some(0)).unwrap();
+        engine.set_chain_output(vox, Some(0)).unwrap();
+        let gain = builtin::descriptor("gain").unwrap();
+        let delay = builtin::descriptor("delay").unwrap();
+        let synth = builtin::descriptor("synth").unwrap();
+        engine.add_plugin(vox, None, &gain).unwrap();
+        engine.add_plugin(vox, None, &delay).unwrap();
+        let keys = engine.add_chain("Keys", 2);
+        engine.set_chain_output(keys, Some(2)).unwrap();
+        let synth_slot = engine.add_plugin(keys, None, &synth).unwrap();
+        engine.add_plugin(keys, None, &gain).unwrap();
+        engine
+            .add_midi_route(MidiSource::AllInputs, MidiDest::Plugin { slot: synth_slot })
+            .unwrap();
+
+        // A MIDI-learned fader on the vocal's output gain.
+        engine.start_midi_learn(ControlTarget::ChainOutputGain { chain: vox });
+        engine.handle_midi(&[0xB0, 7, 64]);
+
+        // A controller with a learned fader and button, in a map.
+        let controller = engine.add_controller(
+            "Faders",
+            ControllerKind::Midi {
+                input: Some("Faders".into()),
+                output: Some("Faders".into()),
+            },
+        );
+        let map = engine.add_controller_map("Song 1");
+        let fader = engine.add_control(controller, ControlKind::Fader).unwrap();
+        engine.learn_control(Some(fader));
+        engine.handle_midi_from("Faders", &[0xB1, 1, 0]);
+        engine
+            .assign_control(map, fader, ControlTarget::ChainOutputGain { chain: keys })
+            .unwrap();
+        let button = engine.add_control(controller, ControlKind::Button).unwrap();
+        engine.learn_control(Some(button));
+        engine.handle_midi_from("Faders", &[0x91, 60, 127]);
+        engine
+            .assign_control(map, button, ControlTarget::ChainMute { chain: vox })
+            .unwrap();
+
+        let verse = engine.capture_snapshot("Verse");
+        engine.set_chain_output_gain_db(keys, -12.0).unwrap();
+        let chorus = engine.capture_snapshot("Chorus");
+
+        let list = engine.add_cue_list("Show");
+        let cue = |name: &str, action: CueAction, fade: f64| Cue {
+            fade,
+            ..Cue::new(CueId(0), name, action)
+        };
+        for c in [
+            cue(
+                "1 Verse",
+                CueAction::Snapshot {
+                    snapshot: Some(verse),
+                },
+                0.0,
+            ),
+            cue(
+                "2 Chorus",
+                CueAction::Snapshot {
+                    snapshot: Some(chorus),
+                },
+                2.0,
+            ),
+            cue(
+                "3 Faster",
+                CueAction::Tempo {
+                    bpm: 140.0,
+                    time_signature: None,
+                },
+                1.0,
+            ),
+            cue(
+                "4 Down",
+                CueAction::Gain {
+                    chain: keys,
+                    input_gain_db: None,
+                    output_gain_db: Some(-30.0),
+                    mute: None,
+                },
+                3.0,
+            ),
+        ] {
+            engine.add_cue(list, None, None, c).unwrap();
+        }
+        engine.set_osc_settings(true, 50055, 50056);
+
+        let rt = engine.start(config()).unwrap();
+        let mut show = Self {
+            engine,
+            rt,
+            now,
+            vox,
+        };
+        show.run(4).expect("the show plays cleanly before fuzzing");
+        show
+    }
+
+    /// Process `blocks` blocks with signal on the inputs, then let the
+    /// control thread catch up; any non-finite or too-loud sample is a
+    /// finding.
+    fn run(&mut self, blocks: usize) -> Result<(), String> {
+        for _ in 0..blocks {
+            let input = self.rt.begin_block(BLOCK);
+            for ch in 0..2 {
+                for (i, s) in input.channel_mut(ch).iter_mut().enumerate() {
+                    *s = ((i as f32) * 0.37).sin() * 0.5;
+                }
+            }
+            self.rt.process_block();
+            let out = self.rt.output();
+            for ch in 0..out.channels() {
+                for (i, s) in out.channel(ch).iter().enumerate() {
+                    if !s.is_finite() || s.abs() > LOUDEST {
+                        let kind = if s.is_finite() {
+                            "runaway level"
+                        } else {
+                            "non-finite sample"
+                        };
+                        return Err(format!(
+                            "{kind} at the output (output {ch} sample {i} is {s})"
+                        ));
+                    }
+                }
+            }
+        }
+        // Waits and fades move on.
+        self.now
+            .set(self.now.get() + Duration::from_millis(20 * blocks as u64));
+        self.engine.idle();
+        Ok(())
+    }
+}
+
+/// OSC messages a controller sends: every address LiveProfessor documents
+/// that this program knows, with plausible arguments.
+/// A well-formed message to a real address with hostile arguments: wrong
+/// types, negative and huge numbers, NaN, empty and odd strings. These get
+/// past the decoder to the commands themselves.
+fn hostile_message(rng: &mut Rng, addresses: &[String]) -> OscMessage {
+    let mut address = rng.pick(addresses).clone();
+    if rng.chance(3) {
+        // Controllers write addresses in any case.
+        address = address
+            .chars()
+            .map(|c| {
+                if rng.chance(2) {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                }
+            })
+            .collect();
+    }
+    let mut args = Vec::new();
+    for _ in 0..rng.below(4) {
+        args.push(match rng.below(8) {
+            0 => OscArg::Int(*rng.pick(&[0, 1, 2, 3, -1, -2, 9999, i32::MAX, i32::MIN])),
+            1 => OscArg::Float(*rng.pick(&[
+                0.0,
+                0.5,
+                1.0,
+                -1.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                1e30,
+                -1e30,
+                f32::MIN_POSITIVE,
+            ])),
+            2 => OscArg::Double(*rng.pick(&[0.0, 2.5, -7.0, f64::NAN, f64::INFINITY, 1e300])),
+            3 => OscArg::String(
+                (*rng.pick(&[
+                    "", "1", "2.5", "Verse", "Chorus", "-1", "99", "NaN", "A", " ",
+                ]))
+                .to_string(),
+            ),
+            4 => OscArg::Long(*rng.pick(&[0, -1, i64::MAX, i64::MIN])),
+            5 => OscArg::Bool(rng.chance(2)),
+            6 => OscArg::Nil,
+            _ => OscArg::Blob(vec![0; rng.below(5)]),
+        });
+    }
+    OscMessage::new(address, args)
+}
+
+fn osc_seeds() -> Vec<Vec<u8>> {
+    let m = |address: &str, args: Vec<OscArg>| OscMessage::new(address, args);
+    let messages = vec![
+        m("/GlobalSnapshots/Recall", vec![OscArg::Int(0)]),
+        m(
+            "/GlobalSnapshots/Recall",
+            vec![OscArg::String("Chorus".into())],
+        ),
+        m("/GlobalSnapshots/RecallByIndex", vec![OscArg::Int(1)]),
+        m("/Command/GlobalSnapshots/AddNewGlobalSnapshot", vec![]),
+        m(
+            "/Command/GlobalSnapshots/UpdateCurrentGlobalSnapshot",
+            vec![],
+        ),
+        m("/Command/GlobalSnapshots/RecallNextGlobalSnapshot", vec![]),
+        m(
+            "/Command/GlobalSnapshots/RecallPreviousGlobalSnapshot",
+            vec![],
+        ),
+        m("/CueLists/RecallCue", vec![OscArg::String("2".into())]),
+        m("/CueLists/RecallCue", vec![OscArg::Int(1), OscArg::Int(3)]),
+        m("/Command/CueLists/FireNextCue", vec![]),
+        m("/Command/CueLists/FirePreviousCue", vec![]),
+        m("/Command/CueLists/StepUp", vec![]),
+        m("/Command/CueLists/StepDown", vec![]),
+        m("/Command/CueLists/GoToTop", vec![]),
+        m("/Command/CueLists/StopAllCues", vec![]),
+        m("/Command/Transport&Tempo/TempoTap", vec![]),
+        m("/Command/Transport&Tempo/StartStopTransport", vec![]),
+        m("/Command/Transport&Tempo/ReturnToZero", vec![]),
+        m("/Command/Transport&Tempo/MidiClockSyncOnOff", vec![]),
+        m("/Transport/Tempo", vec![OscArg::Float(98.5)]),
+        m("/Tempo", vec![OscArg::Double(1e9)]),
+        m("/Command/General/MidiPanic", vec![]),
+        m("/Init", vec![]),
+        m("/StatusPoll", vec![]),
+        m("/RefreshGlobalSnapshots", vec![]),
+        m(
+            "/fader/1",
+            vec![
+                OscArg::Float(0.5),
+                OscArg::Blob(vec![1, 2, 3]),
+                OscArg::Bool(true),
+            ],
+        ),
+    ];
+    let mut seeds: Vec<Vec<u8>> = messages.iter().map(OscMessage::encode).collect();
+    // And a bundle holding a few of them.
+    let mut bundle = b"#bundle\0".to_vec();
+    bundle.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    for message in messages.iter().take(4) {
+        let bytes = message.encode();
+        bundle.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        bundle.extend_from_slice(&bytes);
+    }
+    seeds.push(bundle);
+    seeds
+}
+
+// ---------------------------------------------------------------------
+// Targets.
+// ---------------------------------------------------------------------
+
+/// OSC from the network, end to end: decoded, understood, carried out on
+/// the engine, cue triggers and OSC controllers too, with audio running.
+#[test]
+#[ignore = "fuzzing: run with --ignored"]
+fn fuzz_osc() {
+    let mut findings = Findings::new("osc");
+    let seeds = osc_seeds();
+    let addresses: Vec<String> = seeds
+        .iter()
+        .filter_map(|packet| osc::decode(packet).ok())
+        .flatten()
+        .map(|message| message.address)
+        .collect();
+    let mut rng = Rng::new(findings.seed);
+    let mut show = Show::new();
+    let reached = Cell::new(0usize);
+    for iter in 0..iterations() {
+        let packet = if rng.chance(2) {
+            hostile_message(&mut rng, &addresses).encode()
+        } else {
+            let base = rng.pick(&seeds).clone();
+            mutate(&mut rng, &base, &seeds)
+        };
+        let input = hex(&packet);
+        let went_wrong = findings.case(iter, &input, || {
+            let messages = match osc::decode(&packet) {
+                Ok(messages) => messages,
+                Err(_) => return Ok(()),
+            };
+            reached.set(reached.get() + 1);
+            for message in &messages {
+                // What it asks for, as the app and `olh run` do.
+                if let Remote::Engine(command) = remote::parse(message) {
+                    let _ = show.engine.run_remote(&command);
+                }
+                show.engine.fire_osc_triggers(message);
+                show.engine.handle_osc_control(message);
+                // Feedback is worked out every frame.
+                let before = show.engine.show_state();
+                let _ = show.engine.show_state().changes_since(&before);
+                // An encoded message decodes to itself.
+                let again = osc::decode(&message.encode())
+                    .map_err(|e| format!("a decoded message re-encoded does not decode: {e}"))?;
+                if again.len() != 1 || again[0].address != message.address {
+                    return Err("a decoded message re-encoded reads differently".into());
+                }
+            }
+            show.run(2)
+        });
+        if went_wrong {
+            // A panic may have left the engine half-way: start afresh.
+            show = Show::new();
+        }
+    }
+    findings.reached = reached.get();
+    findings.finish();
+}
+
+/// Messages typed into send-OSC cues and OSC triggers.
+#[test]
+#[ignore = "fuzzing: run with --ignored"]
+fn fuzz_osc_text() {
+    let mut findings = Findings::new("osc-text");
+    let seeds: Vec<Vec<u8>> = [
+        r#"/eos/fader/1 0.5"#,
+        r#"/cue/12/go "two words" true 3 -1.5"#,
+        r#"/a "unterminated"#,
+        "/x 1e309 -0 0x10 NaN inf",
+    ]
+    .iter()
+    .map(|s| s.as_bytes().to_vec())
+    .collect();
+    let mut rng = Rng::new(findings.seed);
+    let reached = Cell::new(0usize);
+    for iter in 0..iterations() {
+        let base = rng.pick(&seeds).clone();
+        let bytes = mutate(&mut rng, &base, &seeds);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        findings.case(iter, &text, || {
+            if let Ok(message) = osc::parse_message(&text) {
+                reached.set(reached.get() + 1);
+                let decoded = osc::decode(&message.encode()).map_err(|e| {
+                    format!("typed text parses but its packet does not decode: {e}")
+                })?;
+                if decoded.len() != 1 {
+                    return Err(format!("typed text decodes to {} messages", decoded.len()));
+                }
+                let _ = message.to_string();
+            }
+            Ok(())
+        });
+    }
+    findings.reached = reached.get();
+    findings.finish();
+}
+
+/// MIDI from any port: learned controls, controllers, the beat clock, and
+/// the routes that play plugins on the audio thread.
+#[test]
+#[ignore = "fuzzing: run with --ignored"]
+fn fuzz_midi() {
+    let mut findings = Findings::new("midi");
+    let seeds: Vec<Vec<u8>> = vec![
+        vec![0x90, 60, 100, 0x80, 60, 0],
+        vec![0x90, 60, 100, 62, 100, 64, 100], // running status
+        vec![0xB0, 7, 127],
+        vec![0xB1, 1, 64],
+        vec![0x91, 60, 127, 0x81, 60, 0],
+        vec![0xE0, 0, 64, 0xE0, 0x7F, 0x7F],
+        vec![0xC0, 5, 0xD0, 40, 0xA0, 60, 10],
+        vec![0xB0, 64, 127, 0xB0, 64, 0, 0xB0, 123, 0],
+        vec![0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7],
+        vec![0xF8, 0xF8, 0xFA, 0xF8, 0xFB, 0xFC],
+        vec![0xF2, 16, 0, 0xFB, 0xF8],
+        vec![0x90, 0xF8, 60, 100], // a clock tick inside a message
+    ];
+    let ports = ["Faders", "Keys", "Clock", ""];
+    let mut rng = Rng::new(findings.seed);
+    let mut show = Show::new();
+    // Follow a clock from any port, so clock bytes do something.
+    let mut clock = show.engine.midi_clock().clone();
+    clock.sync = true;
+    show.engine.set_midi_clock(clock);
+    let mut input = show.engine.midi_input();
+    let mut stamp: u64 = 0;
+    for iter in 0..iterations() {
+        let base = rng.pick(&seeds).clone();
+        let bytes = mutate(&mut rng, &base, &seeds);
+        let port = *rng.pick(&ports);
+        // Ticks a beat apart at random tempos, sometimes with gaps.
+        stamp += [1u64, 20_833, 10_000, 600_000][rng.below(4)];
+        let text = format!("port {port:?}: {}", hex(&bytes));
+        let went_wrong = findings.case(iter, &text, || {
+            // As the MIDI input thread hands it on: routes get channel
+            // messages on the audio thread; the control thread gets
+            // everything, the clock with its stamp.
+            midi::split_messages(&bytes, |message| {
+                let _ = MidiMessage::parse(message);
+                input.port(port).send(message);
+                show.engine.handle_midi_from(port, message);
+            });
+            midi::transport_messages(&bytes, |message| {
+                show.engine.handle_midi_realtime(port, message, stamp);
+            });
+            show.run(1)
+        });
+        findings.reached += 1;
+        if went_wrong {
+            show = Show::new();
+            let mut clock = show.engine.midi_clock().clone();
+            clock.sync = true;
+            show.engine.set_midi_clock(clock);
+            input = show.engine.midi_input();
+        }
+    }
+    findings.finish();
+}
+
+/// One random edit of a JSON value somewhere in it.
+fn mutate_json(rng: &mut Rng, value: &mut serde_json::Value, donors: &[serde_json::Value]) {
+    use serde_json::Value;
+    enum Step {
+        Key(String),
+        At(usize),
+    }
+    // Choose a random node by its path, then reach it.
+    let mut path = Vec::new();
+    let mut look: &Value = value;
+    for _ in 0..rng.below(8) {
+        match look {
+            Value::Object(map) if !map.is_empty() => {
+                let key = map.keys().nth(rng.below(map.len())).cloned().unwrap();
+                look = &map[&key];
+                path.push(Step::Key(key));
+            }
+            Value::Array(items) if !items.is_empty() => {
+                let at = rng.below(items.len());
+                look = &items[at];
+                path.push(Step::At(at));
+            }
+            _ => break,
+        }
+    }
+    let mut node = value;
+    for step in path {
+        node = match step {
+            Step::Key(key) => node.get_mut(key.as_str()).unwrap(),
+            Step::At(at) => node.get_mut(at).unwrap(),
+        };
+    }
+    // Mostly edits that keep the value's type, so the file still reads
+    // and the engine gets to see it; now and then anything at all.
+    if !rng.chance(6) {
+        match node {
+            Value::Number(n) => {
+                *node = if n.is_f64() {
+                    serde_json::json!(*rng.pick(&[
+                        0.0,
+                        -0.0,
+                        -1.0,
+                        1.0,
+                        0.5,
+                        1e-30,
+                        1e9,
+                        -1e9,
+                        1e300,
+                        -1e300,
+                        400.0,
+                        20.0,
+                        -144.0,
+                        144.0,
+                        1.7976931348623157e308,
+                    ]))
+                } else {
+                    serde_json::json!(*rng.pick(&[
+                        0i64,
+                        1,
+                        2,
+                        3,
+                        7,
+                        16,
+                        64,
+                        128,
+                        255,
+                        65535,
+                        4294967295,
+                        -1,
+                        i64::MAX,
+                    ]))
+                };
+                return;
+            }
+            Value::String(_) => {
+                *node = serde_json::json!(*rng.pick(&[
+                    "",
+                    "Verse",
+                    "Chorus",
+                    "1",
+                    "0",
+                    "../x",
+                    "\u{0}",
+                    "Vox",
+                    "Keys",
+                    "gain",
+                    "synth",
+                    "aufx:dely:appl",
+                ]));
+                return;
+            }
+            Value::Bool(b) => {
+                *node = Value::Bool(!*b);
+                return;
+            }
+            _ => {}
+        }
+    }
+    match rng.below(10) {
+        0 => {
+            *node = serde_json::json!(*rng.pick(&[
+                0.0,
+                -1.0,
+                1.0,
+                0.5,
+                1e9,
+                -1e9,
+                1e300,
+                -1e300,
+                4294967296.0,
+                1.7976931348623157e308,
+            ]))
+        }
+        1 => *node = serde_json::json!(*rng.pick(&[0i64, -1, 1, 2, 7, 65535, i64::MAX, i64::MIN])),
+        2 => {
+            *node = serde_json::json!(*rng.pick(&[
+                "",
+                "Verse",
+                "1",
+                "../x",
+                "\u{0}",
+                "a".repeat(300).as_str()
+            ]))
+        }
+        3 => *node = Value::Null,
+        4 => *node = serde_json::json!([]),
+        5 => *node = serde_json::json!({}),
+        6 => {
+            if let Value::Object(map) = node {
+                if !map.is_empty() {
+                    let key = map.keys().nth(rng.below(map.len())).cloned().unwrap();
+                    map.remove(&key);
+                }
+            }
+        }
+        7 => {
+            if let Value::Array(items) = node {
+                if !items.is_empty() {
+                    let item = items[rng.below(items.len())].clone();
+                    let at = rng.below(items.len() + 1);
+                    items.insert(at, item);
+                }
+            }
+        }
+        8 => {
+            if let Value::Array(items) = node {
+                if items.len() > 1 {
+                    let a = rng.below(items.len());
+                    let b = rng.below(items.len());
+                    items.swap(a, b);
+                }
+            }
+        }
+        _ => {
+            // A subtree from somewhere else: ids and shapes that exist, in
+            // places they do not belong.
+            let donor = rng.pick(donors);
+            let mut part = donor;
+            for _ in 0..rng.below(6) {
+                part = match part {
+                    Value::Object(map) if !map.is_empty() => {
+                        map.values().nth(rng.below(map.len())).unwrap()
+                    }
+                    Value::Array(items) if !items.is_empty() => &items[rng.below(items.len())],
+                    _ => break,
+                };
+            }
+            *node = part.clone();
+        }
+    }
+}
+
+/// Session files, opened while audio runs, then played: every snapshot
+/// recalled, cues fired, saved and opened again.
+#[test]
+#[ignore = "fuzzing: run with --ignored"]
+fn fuzz_session() {
+    let mut findings = Findings::new("session");
+    let mut show = Show::new();
+    let seed_json: serde_json::Value =
+        serde_json::from_str(&show.engine.to_session().to_json().unwrap()).unwrap();
+    drop(show);
+    let donors = vec![seed_json.clone()];
+    let mut rng = Rng::new(findings.seed);
+    let reached = Cell::new(0usize);
+    // Sessions are slower to try: fewer of them.
+    for iter in 0..iterations().div_ceil(4) {
+        let mut json = seed_json.clone();
+        for _ in 0..1 + rng.below(4) {
+            mutate_json(&mut rng, &mut json, &donors);
+        }
+        let text = serde_json::to_string_pretty(&json).unwrap();
+        findings.case(iter, &text, || {
+            let Ok(session) = Session::from_json(&text) else {
+                return Ok(());
+            };
+            reached.set(reached.get() + 1);
+            let mut show = Show::new();
+            let _problems = show.engine.load_session(session);
+            show.run(3)?;
+            let snapshots: Vec<_> = show.engine.snapshots().iter().map(|s| s.id).collect();
+            for id in snapshots {
+                let _ = show.engine.recall_snapshot(id);
+                show.run(2)?;
+            }
+            for _ in 0..4 {
+                let _ = show.engine.go();
+                show.run(30)?;
+            }
+            show.engine.step_cue(-1);
+            show.engine.go_to_top();
+            let _ = show.engine.recall_next_snapshot();
+            let _ = show.engine.recall_previous_snapshot();
+            show.engine.stop_all_cues();
+            show.run(2)?;
+            // Saved and opened again, it still opens.
+            let saved = show
+                .engine
+                .to_session()
+                .to_json()
+                .map_err(|e| format!("cannot save what was opened: {e}"))?;
+            let reopened = Session::from_json(&saved)
+                .map_err(|e| format!("a saved session does not open: {e}"))?;
+            let mut again = Show::new();
+            again.engine.load_session(reopened);
+            again.run(2)
+        });
+    }
+    findings.reached = reached.get();
+    findings.finish();
+}
+
+/// Plugin settings files and controller files, as loaded from disk.
+#[test]
+#[ignore = "fuzzing: run with --ignored"]
+fn fuzz_settings_and_controller_files() {
+    let mut findings = Findings::new("files");
+    let mut show = Show::new();
+    let slot = show.engine.chain(show.vox).unwrap().slots()[0].id();
+    let settings = show
+        .engine
+        .plugin_settings(slot)
+        .unwrap()
+        .to_json()
+        .unwrap();
+    let controller = show.engine.controllers()[0].to_json().unwrap();
+    drop(show);
+    let seeds: Vec<serde_json::Value> = [&settings, &controller]
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let mut rng = Rng::new(findings.seed);
+    let mut show = Show::new();
+    let reached = Cell::new(0usize);
+    for iter in 0..iterations().div_ceil(4) {
+        let which = rng.below(2);
+        let mut json = seeds[which].clone();
+        for _ in 0..1 + rng.below(3) {
+            mutate_json(&mut rng, &mut json, &seeds);
+        }
+        let text = json.to_string();
+        let went_wrong = findings.case(iter, &text, || {
+            if which == 0 {
+                if let Ok(settings) = PluginSettings::from_json(&text) {
+                    reached.set(reached.get() + 1);
+                    let slots: Vec<_> = show
+                        .engine
+                        .chains()
+                        .iter()
+                        .flat_map(|c| c.slots().iter().map(|s| s.id()))
+                        .collect();
+                    for slot in slots {
+                        let _ = show.engine.apply_plugin_settings(slot, &settings);
+                    }
+                }
+            } else if let Ok(controller) = olh_core::controllers::Controller::from_json(&text) {
+                reached.set(reached.get() + 1);
+                let id = show.engine.import_controller(controller);
+                // Its controls move.
+                for bytes in [[0xB0u8, 7, 100], [0x90, 60, 127], [0xE0, 0, 64]] {
+                    show.engine.handle_midi_from("Faders", &bytes);
+                }
+                let _ = show.engine.remove_controller(id);
+            }
+            show.run(1)
+        });
+        if went_wrong {
+            show = Show::new();
+        }
+    }
+    findings.reached = reached.get();
+    findings.finish();
+}

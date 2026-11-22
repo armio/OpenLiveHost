@@ -257,6 +257,11 @@ impl ControlSource {
             Some(crate::osc::OscArg::Int(v)) if *v > 1 => *v as f32 / 127.0,
             Some(arg) => arg.number().unwrap_or(1.0) as f32,
         };
+        // NaN or infinity (a script that divided by zero) says nothing about
+        // where the control is: ignored, rather than read as full travel.
+        if !value.is_finite() {
+            return None;
+        }
         Some(ControlInput::Absolute(value.clamp(0.0, 1.0)))
     }
 
