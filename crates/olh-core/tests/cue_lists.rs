@@ -661,3 +661,43 @@ fn a_waiting_cue_deleted_or_edited_follows_the_change() {
         "the deleted blackout did not fire"
     );
 }
+
+/// A session with a cue id twice (a cue block copied in the file by
+/// hand): GO goes through each cue once, it does not loop.
+#[test]
+fn a_cue_id_twice_in_a_file_does_not_make_go_loop() {
+    let mut rig = Rig::new();
+    let chain = rig.chain;
+    for db in [-1.0, -2.0, -3.0] {
+        rig.add(None, cue(output_gain(chain, db)));
+    }
+    let mut session = rig.engine.to_session();
+    let copied = session.cue_lists[0].cues[0].clone();
+    session.cue_lists[0].cues.insert(2, copied);
+    let warnings = rig.engine.load_session(session);
+    assert!(
+        warnings.iter().any(|w| w.contains("same id")),
+        "{warnings:?}"
+    );
+    let mut heard = Vec::new();
+    for _ in 0..6 {
+        let _ = rig.engine.go();
+        heard.push(rig.output_gain());
+    }
+    assert_eq!(heard, [-1.0, -2.0, -1.0, -3.0, -3.0, -3.0]);
+}
+
+/// A file with an id at the very top of the range: new things still get
+/// ids of their own.
+#[test]
+fn an_absurd_id_in_a_file_does_not_make_ids_collide() {
+    let mut rig = Rig::new();
+    let mut session = rig.engine.to_session();
+    session.next_id = u64::MAX;
+    rig.engine.load_session(session);
+    let a = rig.engine.add_chain("A", 1);
+    let b = rig.engine.add_chain("B", 1);
+    assert_ne!(a, rig.chain);
+    assert_ne!(b, rig.chain);
+    assert_ne!(a, b);
+}

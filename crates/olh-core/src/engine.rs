@@ -184,6 +184,82 @@ pub struct Slot {
     place: Option<Place>,
 }
 
+impl Engine {
+    /// Give anything loaded with the same id as another of its kind a new
+    /// id: cue lists, cues (a repeated cue id made GO loop), snapshots,
+    /// controllers, their controls and maps. Chains and plugins are seen to
+    /// as they are built.
+    fn renumber_repeats(&mut self, warnings: &mut Vec<String>) {
+        // New ids come from a local counter, written back at the end, so
+        // the walks below can hold the lists they change.
+        let mut next_id = self.next_id;
+        let mut repeats = 0usize;
+        let mut fresh = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+
+        let mut lists = HashSet::new();
+        let mut cues = HashSet::new();
+        for list in &mut self.cue_lists {
+            if !lists.insert(list.id) {
+                list.id = CueListId(fresh());
+                lists.insert(list.id);
+                repeats += 1;
+            }
+            for cue in &mut list.cues {
+                cue.walk_mut(&mut |c| {
+                    if !cues.insert(c.id) {
+                        c.id = CueId(fresh());
+                        cues.insert(c.id);
+                        repeats += 1;
+                    }
+                });
+            }
+        }
+        let mut snapshots = HashSet::new();
+        for snapshot in &mut self.snapshots {
+            if !snapshots.insert(snapshot.id) {
+                snapshot.id = SnapshotId(fresh());
+                snapshots.insert(snapshot.id);
+                repeats += 1;
+            }
+        }
+        let mut controllers = HashSet::new();
+        let mut controls = HashSet::new();
+        for controller in &mut self.controllers {
+            if !controllers.insert(controller.id) {
+                controller.id = crate::session::ControllerId(fresh());
+                controllers.insert(controller.id);
+                repeats += 1;
+            }
+            for control in &mut controller.controls {
+                if !controls.insert(control.id) {
+                    control.id = crate::session::ControlId(fresh());
+                    controls.insert(control.id);
+                    repeats += 1;
+                }
+            }
+        }
+        let mut maps = HashSet::new();
+        for map in &mut self.controller_maps {
+            if !maps.insert(map.id) {
+                map.id = crate::session::ControllerMapId(fresh());
+                maps.insert(map.id);
+                repeats += 1;
+            }
+        }
+        self.next_id = next_id;
+        if repeats > 0 {
+            warnings.push(format!(
+                "{repeats} cue(s), snapshot(s) or controller item(s) had the same id as another \
+                 in the file and were given new ones"
+            ));
+        }
+    }
+}
+
 /// Where a continuous value driving a one-shot action comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum OneShotSource {
@@ -1332,7 +1408,9 @@ impl Engine {
 
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        // Saturating: a file with an absurd id must not make the counter
+        // wrap round to ids already in use (or panic in a debug build).
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
 
@@ -3924,7 +4002,14 @@ impl Engine {
         self.player = cue_runtime::CuePlayer::default();
         self.last_recalled = None;
 
-        self.next_id = session.next_id.max(session.max_id() + 1).max(1);
+        // No show comes near 2^63 ids: a counter that high is damage, and
+        // would leave new chains, cues and snapshots sharing one id.
+        let from_file = if session.next_id > u64::MAX / 2 {
+            0
+        } else {
+            session.next_id
+        };
+        self.next_id = from_file.max(session.max_id().saturating_add(1)).max(1);
         self.name = session.name;
         self.shared
             .tempo_bpm
@@ -4061,6 +4146,7 @@ impl Engine {
             .filter(|id| self.cue_lists.iter().any(|l| l.id == *id))
             .or_else(|| self.cue_lists.first().map(|l| l.id));
         self.mappings = session.midi_mappings;
+        self.renumber_repeats(&mut warnings);
 
         self.commit_needed = true;
         self.end_batch();
