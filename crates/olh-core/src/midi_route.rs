@@ -40,29 +40,56 @@ pub enum MidiSource {
     AllInputs,
     /// One input, by the name of its port.
     Port { name: String },
+    /// What a plugin sends out (an arpeggiator, a sequencer). It arrives
+    /// one block later than it was sent.
+    Plugin { slot: SlotId },
 }
 
 impl MidiSource {
+    /// Its name, where it has one of its own (a plugin's comes from the
+    /// session).
     pub fn label(&self) -> &str {
         match self {
             MidiSource::AllInputs => "All MIDI inputs",
             MidiSource::Port { name } => name,
+            MidiSource::Plugin { .. } => "A plugin",
+        }
+    }
+
+    /// The plugin it takes MIDI from, if it takes MIDI from one.
+    pub fn slot(&self) -> Option<SlotId> {
+        match self {
+            MidiSource::Plugin { slot } => Some(*slot),
+            _ => None,
         }
     }
 }
 
 /// Where a route sends its MIDI.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MidiDest {
     /// A plugin that takes MIDI.
     Plugin { slot: SlotId },
+    /// A MIDI output, by the name of its port: MIDI thru, or gear outside
+    /// the computer.
+    Port { name: String },
 }
 
 impl MidiDest {
-    pub fn slot(&self) -> SlotId {
-        match *self {
-            MidiDest::Plugin { slot } => slot,
+    /// The plugin it plays, if it plays one.
+    pub fn slot(&self) -> Option<SlotId> {
+        match self {
+            MidiDest::Plugin { slot } => Some(*slot),
+            MidiDest::Port { .. } => None,
+        }
+    }
+
+    /// The MIDI output it sends to, if it sends to one.
+    pub fn port(&self) -> Option<&str> {
+        match self {
+            MidiDest::Plugin { .. } => None,
+            MidiDest::Port { name } => Some(name),
         }
     }
 }
@@ -748,11 +775,7 @@ impl RouteState {
         // A note off is not filtered: it stops whatever this route started
         // on that key, where it started it.
         if kind == 0x80 || (kind == 0x90 && d2 == 0) {
-            let held = std::mem::take(&mut self.held[channel as usize][d1 as usize]);
-            if held != 0 {
-                let (out_channel, note) = unpack(held);
-                send([0x80 | out_channel, note, d2]);
-            }
+            self.note_off(channel, d1, d2, send);
             return;
         }
 
@@ -822,6 +845,44 @@ impl RouteState {
             0xC0 => send([0xC0 | out_channel, d1, 0]),
             0xD0 => send([0xD0 | out_channel, d1, 0]),
             0xE0 => send([0xE0 | out_channel, d1, d2]),
+            _ => {}
+        }
+    }
+
+    /// Stop the note this route started on a key, where it started it.
+    fn note_off(&mut self, channel: u8, key: u8, velocity: u8, mut send: impl FnMut([u8; 3])) {
+        let held = std::mem::take(&mut self.held[channel as usize][key as usize]);
+        if held != 0 {
+            let (out_channel, note) = unpack(held);
+            send([0x80 | out_channel, note, velocity]);
+        }
+    }
+
+    /// Run a message through the route while its plugin is MIDI muted:
+    /// nothing new gets through, but the notes it started still stop when
+    /// their keys are let go, and a sustain pedal it left down lifts when
+    /// the pedal is let up.
+    pub fn process_muted(
+        &mut self,
+        transform: &MidiTransform,
+        msg: [u8; 3],
+        mut send: impl FnMut([u8; 3]),
+    ) {
+        let [status, d1, d2] = msg;
+        if !(0x80..0xF0).contains(&status) || d1 > 0x7F || d2 > 0x7F {
+            return;
+        }
+        let channel = status & 0x0F;
+        match status & 0xF0 {
+            0x80 => self.note_off(channel, d1, d2, send),
+            0x90 if d2 == 0 => self.note_off(channel, d1, d2, send),
+            0xB0 if d1 == 64 && d2 < 64 => {
+                let out = transform.channel.unwrap_or(channel) & 0x0F;
+                if self.sustain & (1 << out) != 0 {
+                    self.sustain &= !(1 << out);
+                    send([0xB0 | out, 64, 0]);
+                }
+            }
             _ => {}
         }
     }
@@ -931,6 +992,75 @@ impl MidiInput {
     /// enough.
     pub fn dropped(&self) -> u64 {
         self.hub.dropped.load(Ordering::Relaxed)
+    }
+}
+
+struct OutHub {
+    /// The reading end of the queue from the audio thread, while audio
+    /// runs. Only the thread that sends to the ports takes this lock.
+    rx: Mutex<Option<Consumer<MidiPacket>>>,
+    ports: Mutex<Vec<String>>,
+}
+
+/// Where MIDI routed to the output ports leaves the engine. Cheap to clone
+/// and to send to another thread; get it from
+/// [`Engine::midi_output`](crate::engine::Engine::midi_output) and call
+/// [`drain`](Self::drain) from the thread that sends to the ports.
+#[derive(Clone)]
+pub struct MidiOutput {
+    hub: Arc<OutHub>,
+}
+
+impl MidiOutput {
+    pub(crate) fn new() -> Self {
+        Self {
+            hub: Arc::new(OutHub {
+                rx: Mutex::new(None),
+                ports: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// The number messages for an output port carry.
+    pub(crate) fn port_number(&self, name: &str) -> u16 {
+        let mut ports = self.hub.ports.lock().unwrap_or_else(|e| e.into_inner());
+        match ports.iter().position(|p| p == name) {
+            Some(index) => index as u16,
+            None => {
+                ports.push(name.to_string());
+                (ports.len() - 1).min(u16::MAX as usize) as u16
+            }
+        }
+    }
+
+    /// Start a new queue from the audio thread and return its writing end.
+    pub(crate) fn connect(&self) -> Producer<MidiPacket> {
+        let (tx, rx) = RingBuffer::new(MIDI_QUEUE_CAPACITY);
+        *self.hub.rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+        tx
+    }
+
+    pub(crate) fn disconnect(&self) {
+        *self.hub.rx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Take what the routes sent to the output ports since the last call,
+    /// in order: `f` gets the name of the port and the message.
+    pub fn drain(&self, mut f: impl FnMut(&str, &[u8])) {
+        let mut rx = self.hub.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rx) = rx.as_mut() else {
+            return;
+        };
+        if rx.is_empty() {
+            return;
+        }
+        let ports = self.hub.ports.lock().unwrap_or_else(|e| e.into_inner());
+        while let Ok(packet) = rx.pop() {
+            if let Some(name) = ports.get(packet.port as usize) {
+                let len = crate::midi::message_len(packet.data[0]);
+                f(name, &packet.data[..len]);
+            }
+        }
     }
 }
 
@@ -1206,6 +1336,34 @@ mod tests {
         out.clear();
         state.release_all(|m| out.push(m));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn muted_only_lets_go_of_what_it_started() {
+        let mut state = RouteState::new();
+        let filter = MidiFilter::default();
+        let transform = MidiTransform {
+            channel: Some(4),
+            ..MidiTransform::default()
+        };
+        let mut out = Vec::new();
+        for msg in [[0x90, 60, 90], [0xB0, 64, 127]] {
+            state.process(&filter, &transform, msg, |m| out.push(m));
+        }
+        out.clear();
+        for msg in [
+            [0x90, 62, 90],
+            [0xB0, 1, 30],
+            [0xE0, 0, 70],
+            [0x80, 62, 0],
+            [0x80, 60, 10],
+            [0xB0, 64, 0],
+            [0xB0, 64, 0],
+        ] {
+            state.process_muted(&transform, msg, |m| out.push(m));
+        }
+        assert_eq!(out, [[0x84, 60, 10], [0xB4, 64, 0]]);
+        assert!(!state.holding());
     }
 
     #[test]

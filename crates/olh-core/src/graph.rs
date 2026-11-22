@@ -43,8 +43,32 @@ use crate::delay::DelayLine;
 use crate::load::{CoreKind, CoreProbe, LoadMeter, LoadSample};
 use crate::midi::{message_len, MidiMessage, MidiTrigger};
 use crate::midi_route::{MidiFilter, MidiPacket, MidiTransform, RouteState, MIDI_QUEUE_CAPACITY};
+
+/// Where a route's MIDI goes in one graph.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RouteTarget {
+    /// A plugin: its id, and where it is in this graph.
+    Plugin {
+        id: SlotId,
+        chain: usize,
+        slot: usize,
+    },
+    /// A MIDI output port, by number.
+    Port(u16),
+}
+
+impl RouteTarget {
+    /// The same plugin or port, wherever it sits in either graph.
+    fn same_place(&self, other: &RouteTarget) -> bool {
+        match (self, other) {
+            (RouteTarget::Plugin { id: a, .. }, RouteTarget::Plugin { id: b, .. }) => a == b,
+            (RouteTarget::Port(a), RouteTarget::Port(b)) => a == b,
+            _ => false,
+        }
+    }
+}
 use crate::parallel::{CoresSeen, HelperSetup, Helpers, Job, Schedule};
-use crate::plugin::{Event, EventQueue, PluginProcessor, ProcessContext, Transport};
+use crate::plugin::{Event, EventKind, EventQueue, PluginProcessor, ProcessContext, Transport};
 use crate::session::SlotId;
 use crate::util::{AtomicF32, AtomicF64, NoDenormals};
 
@@ -328,13 +352,29 @@ impl SlotShared {
         self.meter_output(audio);
     }
 
-    /// Pass on what the plugin reported in this block.
+    /// The MIDI the plugin sent out in this block.
+    ///
+    /// # Safety
+    /// Only by the device's thread, once every chain of the block is done.
+    unsafe fn midi_sent(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
+        let rt = &*self.rt.get();
+        rt.events_out.iter().filter_map(|event| match event.kind {
+            EventKind::Midi(data) => Some(data),
+            _ => None,
+        })
+    }
+
+    /// Pass on what the plugin reported in this block (not the MIDI it
+    /// sent, which only the routes take).
     ///
     /// # Safety
     /// Only by the device's thread, once every chain of the block is done.
     unsafe fn send_events(&self, messages: &mut Producer<RtMessage>) {
         let rt = &mut *self.rt.get();
         for event in rt.events_out.iter() {
+            if matches!(event.kind, EventKind::Midi(_)) {
+                continue;
+            }
             // If the control thread is not keeping up these are dropped; they
             // are notifications, not state.
             let _ = messages.push(RtMessage::PluginEvent {
@@ -512,14 +552,21 @@ impl MidiRouteShared {
 /// A MIDI route as one graph sees it.
 pub(crate) struct GraphMidiRoute {
     pub shared: Arc<MidiRouteShared>,
-    /// The input port it takes MIDI from; every port when `None`.
+    /// The input port it takes MIDI from; every port when `None`, unless it
+    /// takes MIDI from a plugin.
     pub port: Option<u16>,
+    /// The plugin it takes MIDI from, where it is in this graph.
+    pub from_plugin: Option<(usize, usize)>,
+    /// An input it does not take MIDI from although it takes from every
+    /// input: the one named like the output it sends to, which would send
+    /// its own MIDI round in a loop.
+    pub skip_port: Option<u16>,
     pub filter: MidiFilter,
     pub transform: MidiTransform,
-    /// The plugin it plays: its id, and where it is in this graph.
-    pub dest: SlotId,
-    pub chain: usize,
-    pub slot: usize,
+    /// Its plugin, or that plugin's chain, is MIDI muted: only what lets
+    /// go of notes it started gets through.
+    pub muted: bool,
+    pub target: RouteTarget,
 }
 
 /// A plugin as one graph sees it.
@@ -673,11 +720,26 @@ impl Graph {
         // in it once.
         let mut routes = std::collections::HashSet::new();
         for route in &self.midi_routes {
-            assert_eq!(
-                self.chains[route.chain].slots[route.slot].shared.id,
-                route.dest
-            );
+            if let RouteTarget::Plugin { id, chain, slot } = route.target {
+                assert_eq!(self.chains[chain].slots[slot].shared.id, id);
+            }
             assert!(routes.insert(Arc::as_ptr(&route.shared) as usize));
+        }
+    }
+
+    /// Hand a message to where a route sends it: a plugin's next block, or
+    /// the queue to the output ports (dropped if that is full).
+    ///
+    /// # Safety
+    /// As [`SlotShared::push_midi`].
+    unsafe fn deliver(&self, target: RouteTarget, out: &mut Producer<MidiPacket>, data: [u8; 3]) {
+        match target {
+            RouteTarget::Plugin { chain, slot, .. } => {
+                self.chains[chain].slots[slot].shared.push_midi(data)
+            }
+            RouteTarget::Port(port) => {
+                let _ = out.push(MidiPacket { port, data });
+            }
         }
     }
 
@@ -686,7 +748,7 @@ impl Graph {
     ///
     /// # Safety
     /// Only by the device's thread, before the chains of a block.
-    unsafe fn route_midi(&self, packets: &[MidiPacket]) {
+    unsafe fn route_midi(&self, packets: &[MidiPacket], out: &mut Producer<MidiPacket>) {
         if self.midi_routes.is_empty() {
             return;
         }
@@ -695,19 +757,57 @@ impl Graph {
                 continue;
             }
             for route in &self.midi_routes {
-                if route.port.is_some_and(|port| port != packet.port) {
+                if route.from_plugin.is_some()
+                    || route.port.is_some_and(|port| port != packet.port)
+                    || route.skip_port == Some(packet.port)
+                {
                     continue;
                 }
-                let slot = &self.chains[route.chain].slots[route.slot].shared;
                 let state = &mut *route.shared.state.get();
                 let mut passed = 0;
-                state.process(&route.filter, &route.transform, packet.data, |out| {
-                    slot.push_midi(out);
+                let send = |data| {
+                    self.deliver(route.target, out, data);
                     passed += 1;
-                });
+                };
+                if route.muted {
+                    state.process_muted(&route.transform, packet.data, send);
+                } else {
+                    state.process(&route.filter, &route.transform, packet.data, send);
+                }
                 if passed > 0 {
                     route.shared.passed.fetch_add(passed, Ordering::Relaxed);
                 }
+            }
+        }
+    }
+
+    /// Run what plugins sent out in this block through the routes that take
+    /// MIDI from them. It reaches the plugins it goes to in their next
+    /// block.
+    ///
+    /// # Safety
+    /// Only by the device's thread, once every chain of the block is done.
+    unsafe fn route_plugin_midi(&self, out: &mut Producer<MidiPacket>) {
+        for route in &self.midi_routes {
+            let Some((chain, slot)) = route.from_plugin else {
+                continue;
+            };
+            let from = &self.chains[chain].slots[slot].shared;
+            let state = &mut *route.shared.state.get();
+            let mut passed = 0;
+            for data in from.midi_sent() {
+                let send = |msg| {
+                    self.deliver(route.target, out, msg);
+                    passed += 1;
+                };
+                if route.muted {
+                    state.process_muted(&route.transform, data, send);
+                } else {
+                    state.process(&route.filter, &route.transform, data, send);
+                }
+            }
+            if passed > 0 {
+                route.shared.passed.fetch_add(passed, Ordering::Relaxed);
             }
         }
     }
@@ -744,22 +844,28 @@ impl Graph {
     ///
     /// # Safety
     /// Only by the device's thread, between blocks.
-    unsafe fn release_routes_left(&self, old: &Graph) {
+    unsafe fn release_routes_left(&self, old: &Graph, out: &mut Producer<MidiPacket>) {
         for route in &old.midi_routes {
-            let kept = self
-                .midi_routes
-                .iter()
-                .any(|r| Arc::ptr_eq(&r.shared, &route.shared) && r.dest == route.dest);
+            let kept = self.midi_routes.iter().any(|r| {
+                Arc::ptr_eq(&r.shared, &route.shared) && r.target.same_place(&route.target)
+            });
             let state = &mut *route.shared.state.get();
             if kept || !state.holding() {
                 continue;
             }
-            let slot = self.slot_by_id(route.dest);
-            state.release_all(|msg| {
-                if let Some(slot) = slot {
-                    slot.push_midi(msg);
+            match route.target {
+                RouteTarget::Plugin { id, .. } => {
+                    let slot = self.slot_by_id(id);
+                    state.release_all(|msg| {
+                        if let Some(slot) = slot {
+                            slot.push_midi(msg);
+                        }
+                    });
                 }
-            });
+                RouteTarget::Port(port) => state.release_all(|data| {
+                    let _ = out.push(MidiPacket { port, data });
+                }),
+            }
         }
     }
 
@@ -768,19 +874,18 @@ impl Graph {
     ///
     /// # Safety
     /// Only by the device's thread, between blocks.
-    unsafe fn stop_notes(&self) {
+    unsafe fn stop_notes(&self, out: &mut Producer<MidiPacket>) {
         for (index, route) in self.midi_routes.iter().enumerate() {
-            let slot = &self.chains[route.chain].slots[route.slot].shared;
-            (*route.shared.state.get()).release_all(|msg| slot.push_midi(msg));
+            (*route.shared.state.get()).release_all(|msg| self.deliver(route.target, out, msg));
             if self.midi_routes[..index]
                 .iter()
-                .any(|other| other.dest == route.dest)
+                .any(|other| other.target.same_place(&route.target))
             {
                 continue;
             }
             for channel in 0..16 {
-                slot.push_midi([0xB0 | channel, 64, 0]);
-                slot.push_midi([0xB0 | channel, 123, 0]);
+                self.deliver(route.target, out, [0xB0 | channel, 64, 0]);
+                self.deliver(route.target, out, [0xB0 | channel, 123, 0]);
             }
         }
     }
@@ -797,7 +902,7 @@ impl Graph {
         &self,
         hw_in: &AudioBuffer,
         hw_out: &mut AudioBuffer,
-        midi: &[MidiPacket],
+        midi: (&[MidiPacket], &mut Producer<MidiPacket>),
         transport: &Transport,
         messages: &mut Producer<RtMessage>,
         helpers: Option<&Helpers>,
@@ -805,7 +910,8 @@ impl Graph {
     ) -> Option<CoreKind> {
         let frames = hw_out.frames();
 
-        self.route_midi(midi);
+        let (midi_in, midi_out) = midi;
+        self.route_midi(midi_in, midi_out);
 
         for (ch, index) in &self.input_histories {
             (*self.histories[*index].rt.get()).push_channel(hw_in.channel(*ch));
@@ -851,6 +957,7 @@ impl Graph {
             }
         }
 
+        self.route_plugin_midi(midi_out);
         for chain in &self.chains {
             for slot in &chain.slots {
                 slot.shared.send_events(messages);
@@ -1104,6 +1211,8 @@ pub struct RtProcessor {
     /// MIDI from the input ports, and what arrived for the current block.
     midi_in: Consumer<MidiPacket>,
     midi: Vec<MidiPacket>,
+    /// MIDI the routes send to the output ports.
+    midi_out: Producer<MidiPacket>,
     hw_in: AudioBuffer,
     hw_out: AudioBuffer,
     shared: Arc<EngineShared>,
@@ -1130,7 +1239,7 @@ impl RtProcessor {
         graph: Box<Graph>,
         commands: Consumer<RtCommand>,
         messages: Producer<RtMessage>,
-        midi_in: Consumer<MidiPacket>,
+        (midi_in, midi_out): (Consumer<MidiPacket>, Producer<MidiPacket>),
         load_samples: Producer<LoadSample>,
         shared: Arc<EngineShared>,
         config: AudioConfig,
@@ -1146,6 +1255,7 @@ impl RtProcessor {
             messages,
             midi_in,
             midi: Vec::with_capacity(MIDI_QUEUE_CAPACITY),
+            midi_out,
             hw_in: AudioBuffer::new(config.inputs, config.max_block),
             hw_out: AudioBuffer::new(config.outputs, config.max_block),
             _alive: AliveGuard(shared.clone()),
@@ -1223,7 +1333,7 @@ impl RtProcessor {
             self.graph.process(
                 &self.hw_in,
                 &mut self.hw_out,
-                &self.midi,
+                (&self.midi, &mut self.midi_out),
                 &self.transport,
                 &mut self.messages,
                 self.helpers.as_ref(),
@@ -1274,11 +1384,11 @@ impl RtProcessor {
                 Ok(RtCommand::SwapGraph(graph)) => {
                     let old = std::mem::replace(&mut self.graph, graph);
                     // SAFETY: between blocks, on the device's thread.
-                    unsafe { self.graph.release_routes_left(&old) };
+                    unsafe { self.graph.release_routes_left(&old, &mut self.midi_out) };
                     self.retire(old);
                 }
                 // SAFETY: between blocks, on the device's thread.
-                Ok(RtCommand::StopNotes) => unsafe { self.graph.stop_notes() },
+                Ok(RtCommand::StopNotes) => unsafe { self.graph.stop_notes(&mut self.midi_out) },
                 Err(_) => break,
             }
         }

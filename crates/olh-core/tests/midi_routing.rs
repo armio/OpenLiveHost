@@ -9,7 +9,7 @@ use olh_core::engine::{Engine, EngineError};
 use olh_core::midi::{ControlTarget, MidiTrigger};
 use olh_core::midi_route::{MidiDest, MidiSource, ValueRange};
 use olh_core::plugin::{
-    ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginFormat,
+    ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginFormat,
     PluginInstance, PluginLoader, PluginProcessor, ProcessContext,
 };
 use olh_core::{AudioConfig, ChainId, RtProcessor, Session, SlotId};
@@ -20,7 +20,8 @@ const BLOCK: usize = 64;
 type Heard = Arc<Mutex<HashMap<String, Vec<[u8; 3]>>>>;
 
 /// A plugin that takes MIDI (`test.synth`) and writes down every message,
-/// or one that does not (`test.fx`).
+/// one that does not (`test.fx`), or one that also sends every note it is
+/// given back out a fifth higher (`test.echo`).
 struct TestPlugin {
     descriptor: PluginDescriptor,
     heard: Heard,
@@ -29,6 +30,7 @@ struct TestPlugin {
 struct Recorder {
     name: String,
     heard: Heard,
+    echo: bool,
 }
 
 impl PluginInstance for TestPlugin {
@@ -43,13 +45,18 @@ impl PluginInstance for TestPlugin {
         Ok(Box::new(Recorder {
             name: self.descriptor.name.clone(),
             heard: self.heard.clone(),
+            echo: self.descriptor.id == "test.echo",
         }))
     }
 
     fn deactivate(&mut self, _processor: Box<dyn PluginProcessor>) {}
 
     fn accepts_midi(&self) -> bool {
-        self.descriptor.id == "test.synth"
+        self.descriptor.id == "test.synth" || self.descriptor.id == "test.echo"
+    }
+
+    fn produces_midi(&self) -> bool {
+        self.descriptor.id == "test.echo"
     }
 
     fn params(&mut self) -> Vec<ParamInfo> {
@@ -85,6 +92,14 @@ impl PluginProcessor for Recorder {
                 _ => None,
             })
             .collect();
+        if self.echo {
+            for [status, note, velocity] in &midi {
+                if matches!(status & 0xF0, 0x80 | 0x90) {
+                    ctx.events_out
+                        .push(Event::midi(0, [*status, note + 7, *velocity]));
+                }
+            }
+        }
         if !midi.is_empty() {
             let mut heard = self.heard.lock().unwrap();
             heard.entry(self.name.clone()).or_default().extend(midi);
@@ -106,7 +121,7 @@ impl PluginLoader for Loader {
         descriptor: &PluginDescriptor,
     ) -> Result<Box<dyn PluginInstance>, PluginError> {
         match descriptor.id.as_str() {
-            "test.synth" | "test.fx" => Ok(Box::new(TestPlugin {
+            "test.synth" | "test.fx" | "test.echo" => Ok(Box::new(TestPlugin {
                 descriptor: descriptor.clone(),
                 heard: self.heard.clone(),
             })),
@@ -610,4 +625,325 @@ fn a_keyboard_plays_the_test_synth_out_of_the_speakers() {
     // Let go, it is gone within a second.
     peak(&mut rt, 750);
     assert!(peak(&mut rt, 4) < 1e-3);
+}
+
+#[test]
+fn midi_mute_starts_nothing_new_and_lets_held_notes_ring() {
+    let mut rig = Rig::new();
+    let piano = rig.add("test.synth", "Piano");
+    let (from, to) = all_inputs_to(piano);
+    rig.engine.add_midi_route(from, to).unwrap();
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+
+    keys.send(&[0x90, 60, 100]);
+    keys.send(&[0xB0, 64, 127]);
+    block(&mut rt);
+    rig.heard("Piano");
+
+    // Muted with a key and the pedal down: nothing is cut off...
+    rig.engine.set_slot_midi_mute(piano, true).unwrap();
+    assert!(rig.engine.midi_muted(piano));
+    block(&mut rt);
+    assert!(rig.heard("Piano").is_empty());
+    // ...nothing new starts, and letting go still lets go.
+    keys.send(&[0x90, 62, 100]);
+    keys.send(&[0xB0, 1, 50]);
+    keys.send(&[0x80, 62, 0]);
+    keys.send(&[0x80, 60, 0]);
+    keys.send(&[0xB0, 64, 0]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x80, 60, 0], [0xB0, 64, 0]]);
+
+    // The chain's MIDI mute does the same for all its plugins.
+    rig.engine.set_slot_midi_mute(piano, false).unwrap();
+    rig.engine.set_chain_midi_mute(rig.chain, true).unwrap();
+    assert!(rig.engine.midi_muted(piano));
+    keys.send(&[0x90, 64, 100]);
+    block(&mut rt);
+    assert!(rig.heard("Piano").is_empty());
+    rig.engine.set_chain_midi_mute(rig.chain, false).unwrap();
+    keys.send(&[0x90, 64, 100]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x90, 64, 100]]);
+
+    // Both are saved, recalled by snapshots and assignable to controls.
+    rig.engine.set_slot_midi_mute(piano, true).unwrap();
+    let muted = rig.engine.capture_snapshot("Muted");
+    rig.engine.set_slot_midi_mute(piano, false).unwrap();
+    rig.engine.recall_snapshot(muted).unwrap();
+    assert!(rig.engine.slot(piano).unwrap().midi_mute());
+    let session = rig.engine.to_session();
+    assert!(session.chains[0].slots[0].midi_mute);
+    let mut other = Rig::new();
+    other.engine.load_session(session);
+    assert!(other.engine.midi_muted(piano));
+
+    rig.engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 80,
+        },
+        ControlTarget::SlotMidiMute { slot: piano },
+    );
+    rig.engine.handle_midi(&[0xB0, 80, 0]);
+    assert!(!rig.engine.slot(piano).unwrap().midi_mute());
+    rig.engine.set_mapping(
+        MidiTrigger::Note {
+            channel: 0,
+            note: 20,
+        },
+        ControlTarget::ChainMidiMute { chain: rig.chain },
+    );
+    rig.engine.handle_midi(&[0x90, 20, 100]);
+    assert!(rig.engine.chain(rig.chain).unwrap().midi_mute());
+}
+
+fn out_port(name: &str) -> MidiDest {
+    MidiDest::Port { name: name.into() }
+}
+
+/// What the routes sent to the output ports, by port.
+fn sent(engine: &Engine) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    engine
+        .midi_output()
+        .drain(|port, msg| out.push((port.to_string(), msg.to_vec())));
+    out
+}
+
+#[test]
+fn routes_send_to_midi_outputs_filtered_and_changed() {
+    let mut rig = Rig::new();
+    // MIDI thru from the keyboard to a hardware synth, an octave up, on
+    // channel 3.
+    let id = rig
+        .engine
+        .add_midi_route(port("Keys"), out_port("Synth"))
+        .unwrap();
+    let mut route = rig.engine.midi_route(id).unwrap().clone();
+    route.transform.transpose = 12;
+    route.transform.channel = Some(2);
+    rig.engine.update_midi_route(route).unwrap();
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+    keys.send(&[0x90, 60, 100]);
+    keys.send(&[0xC0, 5]);
+    block(&mut rt);
+    assert_eq!(
+        sent(&rig.engine),
+        [
+            ("Synth".to_string(), vec![0x92, 72, 100]),
+            ("Synth".to_string(), vec![0xC2, 5]),
+        ]
+    );
+    assert_eq!(rig.engine.midi_route_activity(id), 2);
+
+    // Removed with the key down: the synth is told to stop the note.
+    rig.engine.remove_midi_route(id).unwrap();
+    block(&mut rt);
+    assert_eq!(
+        sent(&rig.engine),
+        [("Synth".to_string(), vec![0x82, 72, 0])]
+    );
+
+    // Stop all notes reaches outputs too.
+    rig.engine
+        .add_midi_route(port("Keys"), out_port("Synth"))
+        .unwrap();
+    block(&mut rt);
+    rig.engine.stop_all_notes();
+    block(&mut rt);
+    let stopped = sent(&rig.engine);
+    assert_eq!(stopped.len(), 32);
+    assert!(stopped.contains(&("Synth".to_string(), vec![0xB5, 123, 0])));
+
+    // Nothing is queued while audio is stopped.
+    drop(rt);
+    rig.engine.stop().unwrap();
+    assert!(sent(&rig.engine).is_empty());
+}
+
+#[test]
+fn midi_never_goes_round_in_a_loop() {
+    let mut rig = Rig::new();
+    // An input routed to the output of the same name is refused...
+    assert!(matches!(
+        rig.engine
+            .add_midi_route(port("IAC Bus 1"), out_port("IAC Bus 1")),
+        Err(EngineError::InvalidRoute(_))
+    ));
+    assert!(rig
+        .engine
+        .add_midi_route(port("Keys"), out_port(""))
+        .is_err());
+    // ...and every input to an output takes nothing from the input of the
+    // same name, which would bring it back.
+    rig.engine
+        .add_midi_route(MidiSource::AllInputs, out_port("IAC Bus 1"))
+        .unwrap();
+    let mut rt = rig.start();
+    let input = rig.engine.midi_input();
+    input.port("IAC Bus 1").send(&[0x90, 60, 100]);
+    input.port("Keys").send(&[0x90, 62, 100]);
+    block(&mut rt);
+    assert_eq!(
+        sent(&rig.engine),
+        [("IAC Bus 1".to_string(), vec![0x90, 62, 100])]
+    );
+}
+
+#[test]
+fn midi_from_a_plugin_plays_other_plugins_and_outputs() {
+    let mut rig = Rig::new();
+    let echo = rig.add("test.echo", "Echo");
+    let piano = rig.add("test.synth", "Piano");
+    let synth = rig.add("test.synth", "Synth");
+    assert!(rig.engine.produces_midi(echo));
+    assert!(!rig.engine.produces_midi(piano));
+    rig.engine
+        .add_midi_route(port("Keys"), MidiDest::Plugin { slot: echo })
+        .unwrap();
+    let from_echo = MidiSource::Plugin { slot: echo };
+    let id = rig
+        .engine
+        .add_midi_route(from_echo.clone(), MidiDest::Plugin { slot: piano })
+        .unwrap();
+    rig.engine
+        .add_midi_route(from_echo.clone(), out_port("Hardware"))
+        .unwrap();
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+
+    keys.send(&[0x90, 60, 100]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Echo"), [[0x90, 60, 100]]);
+    // What the echo sent arrives in the next block.
+    assert!(rig.heard("Piano").is_empty());
+    assert_eq!(
+        sent(&rig.engine),
+        [("Hardware".to_string(), vec![0x90, 67, 100])]
+    );
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x90, 67, 100]]);
+    assert_eq!(rig.engine.midi_route_activity(id), 1);
+
+    // Plugins that send no MIDI cannot be a source.
+    assert!(rig
+        .engine
+        .add_midi_route(
+            MidiSource::Plugin { slot: piano },
+            MidiDest::Plugin { slot: synth }
+        )
+        .is_err());
+    // MIDI never comes back to the plugin that sent it.
+    assert!(rig
+        .engine
+        .add_midi_route(from_echo.clone(), MidiDest::Plugin { slot: echo })
+        .is_err());
+    let echo2 = rig.add("test.echo", "Echo 2");
+    rig.engine
+        .add_midi_route(from_echo, MidiDest::Plugin { slot: echo2 })
+        .unwrap();
+    assert!(rig
+        .engine
+        .add_midi_route(
+            MidiSource::Plugin { slot: echo2 },
+            MidiDest::Plugin { slot: echo }
+        )
+        .is_err());
+
+    // Routes from a plugin go with it.
+    rig.engine.remove_plugin(echo).unwrap();
+    assert!(rig
+        .engine
+        .midi_routes()
+        .iter()
+        .all(|r| r.from.slot() != Some(echo) && r.to.slot() != Some(echo)));
+}
+
+#[test]
+fn snapshots_recall_the_midi_routes() {
+    let mut rig = Rig::new();
+    let piano = rig.add("test.synth", "Piano");
+    let organ = rig.add("test.synth", "Organ");
+    let to_piano = rig
+        .engine
+        .add_midi_route(port("Keys"), MidiDest::Plugin { slot: piano })
+        .unwrap();
+    let to_organ = rig
+        .engine
+        .add_midi_route(port("Keys"), MidiDest::Plugin { slot: organ })
+        .unwrap();
+    // Song 1: the piano. Song 2: the organ, an octave down.
+    rig.engine.set_midi_route_enabled(to_organ, false).unwrap();
+    let song1 = rig.engine.capture_snapshot("Song 1");
+    rig.engine.set_midi_route_enabled(to_piano, false).unwrap();
+    let mut route = rig.engine.midi_route(to_organ).unwrap().clone();
+    route.enabled = true;
+    route.transform.transpose = -12;
+    rig.engine.update_midi_route(route).unwrap();
+    let song2 = rig.engine.capture_snapshot("Song 2");
+
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+    rig.engine.recall_snapshot(song1).unwrap();
+    keys.send(&[0x90, 60, 100]);
+    keys.send(&[0x80, 60, 0]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x90, 60, 100], [0x80, 60, 0]]);
+    assert!(rig.heard("Organ").is_empty());
+
+    rig.engine.recall_snapshot(song2).unwrap();
+    keys.send(&[0x90, 60, 100]);
+    block(&mut rt);
+    assert!(rig.heard("Piano").is_empty());
+    assert_eq!(rig.heard("Organ"), [[0x90, 48, 100]]);
+
+    // A route to a snapshot-safe plugin is left alone.
+    rig.engine.set_slot_snapshot_safe(organ, true).unwrap();
+    rig.engine.recall_snapshot(song1).unwrap();
+    assert!(rig.engine.midi_route(to_organ).unwrap().enabled);
+    assert!(rig.engine.midi_route(to_piano).unwrap().enabled);
+    // Routes made after a snapshot, or removed since, are no trouble.
+    rig.engine.remove_midi_route(to_piano).unwrap();
+    rig.engine.recall_snapshot(song2).unwrap();
+    assert!(rig.engine.midi_route(to_piano).is_none());
+}
+
+#[test]
+fn midi_devices_can_be_named_and_replaced() {
+    let mut rig = Rig::new();
+    let piano = rig.add("test.synth", "Piano");
+    let id = rig
+        .engine
+        .add_midi_route(port("Keystation 49 MK3"), MidiDest::Plugin { slot: piano })
+        .unwrap();
+    rig.engine
+        .add_midi_route(port("Pads"), out_port("Keystation 49 MK3"))
+        .unwrap();
+    rig.engine
+        .set_midi_port_label("Keystation 49 MK3", " Keys ");
+    assert_eq!(rig.engine.midi_port_label("Keystation 49 MK3"), "Keys");
+    assert_eq!(rig.engine.midi_port_label("Pads"), "Pads");
+    let session = rig.engine.to_session();
+    assert_eq!(session.midi_port_labels["Keystation 49 MK3"], "Keys");
+
+    // The keyboard broke; the spare is called something else.
+    assert_eq!(rig.engine.move_midi_port("Keystation 49 MK3", "Spare"), 2);
+    assert_eq!(
+        rig.engine.midi_route(id).unwrap().from,
+        MidiSource::Port {
+            name: "Spare".into()
+        }
+    );
+    assert_eq!(rig.engine.midi_port_label("Spare"), "Keys");
+    // A route that would then loop stays where it was.
+    assert_eq!(rig.engine.move_midi_port("Pads", "Spare"), 0);
+
+    rig.engine.set_midi_port_label("Spare", "");
+    assert_eq!(rig.engine.midi_port_label("Spare"), "Spare");
+    let mut other = Rig::new();
+    other.engine.load_session(session);
+    assert_eq!(other.engine.midi_port_label("Keystation 49 MK3"), "Keys");
 }

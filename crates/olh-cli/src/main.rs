@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
-use olh_audio::midi::MidiInputs;
+use olh_audio::midi::{MidiInputs, MidiOutputs};
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::Session;
 use olh_core::{Engine, PluginDescriptor, PluginFormat, PluginLoader};
@@ -325,9 +325,12 @@ fn print_session(engine: &Engine) {
         }
     }
     for route in engine.midi_routes() {
-        let to = engine
-            .slot(route.to.slot())
-            .map_or("?", |slot| slot.descriptor().name.as_str());
+        let to = match &route.to {
+            olh_core::MidiDest::Plugin { slot } => engine
+                .slot(*slot)
+                .map_or("?", |slot| slot.descriptor().name.as_str()),
+            olh_core::MidiDest::Port { name } => name.as_str(),
+        };
         let mut words = route.filter.describe();
         words.extend(route.transform.describe());
         if !route.enabled {
@@ -338,7 +341,13 @@ fn print_session(engine: &Engine) {
         } else {
             format!(" ({})", words.join(", "))
         };
-        println!("MIDI {} → {to}{words}", route.from.label());
+        let from = match &route.from {
+            olh_core::MidiSource::Plugin { slot } => engine
+                .slot(*slot)
+                .map_or("?", |slot| slot.descriptor().name.as_str()),
+            other => other.label(),
+        };
+        println!("MIDI {from} → {to}{words}");
     }
     println!(
         "{} snapshots, {} cues, {} MIDI controls, {} MIDI routes",
@@ -397,12 +406,13 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
     // MIDI plays the plugins the routes lead to, and drives the controls
     // assigned with MIDI learn.
     let mut midi = MidiInputs::open(None, Some(engine.midi_input()));
-    let ports = midi.port_names();
-    if ports.is_empty() {
-        println!("MIDI: no inputs");
-    } else {
-        println!("MIDI: {}", ports.join(", "));
-    }
+    let mut midi_out = MidiOutputs::open(engine.midi_output());
+    let list = |ports: Vec<String>| match ports.is_empty() {
+        true => "none".to_string(),
+        false => ports.join(", "),
+    };
+    println!("MIDI in: {}", list(midi.port_names()));
+    println!("MIDI out: {}", list(midi_out.port_names()));
     println!("\nRunning. Press Ctrl-C to stop.");
 
     let started = Instant::now();
@@ -418,6 +428,7 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         if last_midi_check.elapsed() >= Duration::from_secs(2) {
             last_midi_check = Instant::now();
             midi.refresh();
+            midi_out.refresh();
         }
         for event in engine.idle() {
             if let olh_core::EngineEvent::Error(message) = event {

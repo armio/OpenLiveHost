@@ -671,6 +671,13 @@ impl EventList {
             events.push(event);
         }
     }
+
+    /// Look at every event in the list, in order (what a plugin added to
+    /// its output events).
+    pub fn for_each(&self, f: impl FnMut(&Event)) {
+        // SAFETY: as above.
+        unsafe { (*self.events.get()).iter().for_each(f) };
+    }
 }
 
 impl Class for EventList {

@@ -36,6 +36,8 @@ objc2-audio-toolbox = "0.3"
 objc2-core-audio-types = "0.3"
 objc2-core-foundation = "0.3"
 objc2-foundation = "0.3"
+# The packet lists an Audio Unit's MIDI output arrives in.
+coremidi-sys = "3"
 
 # Runs on the process's main thread (AppKit and asynchronous Audio Unit
 # instantiation need it), so it cannot use the default test harness.

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use olh_audio::StreamRequest;
 use olh_core::layout::{self, Shape, SlotCaps};
-use olh_core::midi_route::{MidiRoute, MidiSource};
+use olh_core::midi_route::{MidiDest, MidiRoute, MidiSource};
 use olh_core::session::{CueId, Dest, MidiRouteId, RecallMode, SnapshotId, Source};
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
@@ -66,6 +66,10 @@ pub struct SlotView {
     pub is_instrument: bool,
     /// How many MIDI routes play it.
     pub midi_routes: usize,
+    /// Its own MIDI mute, and whether it is MIDI muted at all (its own or
+    /// its chain's).
+    pub midi_mute: bool,
+    pub midi_muted: bool,
 }
 
 impl SlotView {
@@ -97,6 +101,8 @@ pub struct ChainView {
     /// Every plugin bypassed, whatever its own setting.
     pub bypass: bool,
     pub snapshot_safe: bool,
+    /// MIDI routes start no new notes on its plugins.
+    pub midi_mute: bool,
     pub input: HardwarePatch,
     pub output: HardwarePatch,
     pub latency: u32,
@@ -294,6 +300,10 @@ pub struct UiState {
     pub controllers_draft: Option<(MidiRouteId, String)>,
     /// The end of a route's key zone to set from the next key played.
     pub key_learn: Option<(MidiRouteId, midi::KeyEnd)>,
+    /// The MIDI routing window shows the devices rather than the routes.
+    pub midi_devices_view: bool,
+    /// A name being typed for a MIDI device.
+    pub label_draft: Option<(String, String)>,
     /// How many messages each MIDI route had passed, and when that last
     /// changed: its light is on for a moment after.
     pub midi_activity: HashMap<MidiRouteId, (u64, std::time::Instant)>,
@@ -347,6 +357,8 @@ pub enum Action {
     CopyPlugin(SlotId, ChainId, usize),
     SetBypass(SlotId, bool),
     SetSlotSafe(SlotId, bool),
+    SetSlotMidiMute(SlotId, bool),
+    SetChainMidiMute(ChainId, bool),
     RestartPlugin(SlotId),
     /// Feed a plugin's sidechain from here, or from nothing.
     SetSidechain(SlotId, Option<SidechainSource>),
@@ -377,13 +389,17 @@ pub enum Action {
     /// Open the MIDI routing window; with a plugin, on its first route, or
     /// a new one from every input if it has none.
     ShowMidiRouting(Option<SlotId>),
-    AddMidiRoute(MidiSource, SlotId),
+    AddMidiRoute(MidiSource, MidiDest),
     UpdateMidiRoute(MidiRoute),
     RemoveMidiRoute(MidiRouteId),
     MoveMidiRoute(MidiRouteId, usize),
     /// Set an end of a route's key zone from the next key played, or stop.
     LearnKey(Option<(MidiRouteId, midi::KeyEnd)>),
     StopAllNotes,
+    /// Give a MIDI device (by port name) a name of its own.
+    SetMidiPortLabel(String, String),
+    /// Hand the routes of one MIDI device to another.
+    MoveMidiPort(String, String),
 
     ToggleRoute(Source, Dest),
     ApplyAudioSettings(StreamRequest),
@@ -612,6 +628,8 @@ mod tests {
             takes_midi: false,
             is_instrument: false,
             midi_routes: 0,
+            midi_mute: false,
+            midi_muted: false,
         }
     }
 
@@ -627,6 +645,7 @@ mod tests {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            midi_mute: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,
             latency: 0,

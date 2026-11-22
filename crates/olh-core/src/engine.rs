@@ -14,13 +14,13 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::graph::{
     AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphMidiRoute, GraphSlot, History,
-    MidiRouteShared, MixSource, MixSourceKind, RtCommand, RtMessage, RtProcessor, SlotLayout,
-    SlotShared,
+    MidiRouteShared, MixSource, MixSourceKind, RouteTarget, RtCommand, RtMessage, RtProcessor,
+    SlotLayout, SlotShared,
 };
 use crate::layout::{self, Place, Shape, SlotCaps};
 use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
-use crate::midi_route::{MidiDest, MidiInput, MidiRoute, MidiSource};
+use crate::midi_route::{MidiDest, MidiInput, MidiOutput, MidiRoute, MidiSource};
 use crate::parallel::Schedule;
 use crate::plugin::{
     chain_width_words, ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError,
@@ -111,6 +111,7 @@ pub struct Slot {
     descriptor: PluginDescriptor,
     bypass: bool,
     snapshot_safe: bool,
+    midi_mute: bool,
     instance: Option<Box<dyn PluginInstance>>,
     /// State of a plugin that could not be loaded, kept so that saving the
     /// session again does not lose it.
@@ -140,6 +141,7 @@ impl Slot {
             descriptor,
             bypass: false,
             snapshot_safe: false,
+            midi_mute: false,
             instance: None,
             saved_state: None,
             shared: None,
@@ -208,6 +210,12 @@ impl Slot {
 
     pub fn snapshot_safe(&self) -> bool {
         self.snapshot_safe
+    }
+
+    /// Whether MIDI routes start no new notes on it (its own setting; its
+    /// chain can be MIDI muted too).
+    pub fn midi_mute(&self) -> bool {
+        self.midi_mute
     }
 
     /// False if the plugin could not be found or instantiated; the slot is
@@ -385,6 +393,7 @@ pub struct Chain {
     mute: bool,
     bypass: bool,
     snapshot_safe: bool,
+    midi_mute: bool,
     slots: Vec<Slot>,
     shared: Option<Arc<ChainShared>>,
 }
@@ -475,6 +484,11 @@ impl Chain {
 
     pub fn snapshot_safe(&self) -> bool {
         self.snapshot_safe
+    }
+
+    /// Whether MIDI routes start no new notes on any of its plugins.
+    pub fn midi_mute(&self) -> bool {
+        self.midi_mute
     }
 
     pub fn slots(&self) -> &[Slot] {
@@ -695,6 +709,9 @@ pub struct Engine {
     /// route exists.
     midi_route_cells: HashMap<MidiRouteId, Arc<MidiRouteShared>>,
     midi_input: MidiInput,
+    midi_output: MidiOutput,
+    /// Names given to MIDI devices, by port name.
+    midi_port_labels: std::collections::BTreeMap<String, String>,
     recall_mode: RecallMode,
     latency_compensation: bool,
     /// The histories the graph on the audio thread reads compensated routes
@@ -733,6 +750,8 @@ impl Engine {
             midi_routes: Vec::new(),
             midi_route_cells: HashMap::new(),
             midi_input: MidiInput::new(),
+            midi_output: MidiOutput::new(),
+            midi_port_labels: Default::default(),
             recall_mode: RecallMode::default(),
             latency_compensation: true,
             histories: HashMap::new(),
@@ -781,6 +800,7 @@ impl Engine {
         let (load_tx, load_rx) = RingBuffer::new(4096);
         let graph = Box::new(self.build_graph());
         let midi_rx = self.midi_input.connect();
+        let midi_tx = self.midi_output.connect();
         self.link = Some(Link {
             commands: command_tx,
             messages: message_rx,
@@ -799,7 +819,7 @@ impl Engine {
             graph,
             command_rx,
             message_tx,
-            midi_rx,
+            (midi_rx, midi_tx),
             load_tx,
             self.shared.clone(),
             config,
@@ -824,6 +844,7 @@ impl Engine {
         // from here on the control thread holds the only references.
         self.link = None;
         self.midi_input.disconnect();
+        self.midi_output.disconnect();
         self.finish_retired(false);
         self.histories.clear();
         self.route_delays.clear();
@@ -1146,6 +1167,7 @@ impl Engine {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            midi_mute: false,
             slots: Vec::new(),
             shared: None,
         };
@@ -1177,10 +1199,11 @@ impl Engine {
             ControlTarget::ChainInputGain { chain }
             | ControlTarget::ChainOutputGain { chain }
             | ControlTarget::ChainMute { chain }
-            | ControlTarget::ChainBypass { chain } => chain != id,
-            ControlTarget::SlotBypass { slot } | ControlTarget::Param { slot, .. } => {
-                !slot_ids.contains(&slot)
-            }
+            | ControlTarget::ChainBypass { chain }
+            | ControlTarget::ChainMidiMute { chain } => chain != id,
+            ControlTarget::SlotBypass { slot }
+            | ControlTarget::SlotMidiMute { slot }
+            | ControlTarget::Param { slot, .. } => !slot_ids.contains(&slot),
             _ => true,
         });
         self.modified = true;
@@ -1602,7 +1625,9 @@ impl Engine {
         self.mappings.retain(|m| {
             !matches!(
                 m.target,
-                ControlTarget::SlotBypass { slot } | ControlTarget::Param { slot, .. } if slot == id
+                ControlTarget::SlotBypass { slot }
+                    | ControlTarget::SlotMidiMute { slot }
+                    | ControlTarget::Param { slot, .. } if slot == id
             )
         });
         self.modified = true;
@@ -1693,7 +1718,8 @@ impl Engine {
         };
         let state = instance.save_state()?;
         let descriptor = source.descriptor.clone();
-        let (bypass, snapshot_safe) = (source.bypass, source.snapshot_safe);
+        let (bypass, snapshot_safe, midi_mute) =
+            (source.bypass, source.snapshot_safe, source.midi_mute);
 
         let mut instance = self.loader.instantiate(&descriptor)?;
         instance.load_state(&state)?;
@@ -1702,6 +1728,7 @@ impl Engine {
         slot.set_instance(instance);
         slot.bypass = bypass;
         slot.snapshot_safe = snapshot_safe;
+        slot.midi_mute = midi_mute;
         let keys: Vec<Route> = self
             .routes
             .iter()
@@ -1755,6 +1782,38 @@ impl Engine {
         self.chains[ci].slots[si].snapshot_safe = safe;
         self.modified = true;
         Ok(())
+    }
+
+    /// MIDI mute a plugin: its routes start no new notes on it, and the
+    /// notes already sounding sound on until their keys are let go.
+    pub fn set_slot_midi_mute(&mut self, id: SlotId, mute: bool) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let slot = &mut self.chains[ci].slots[si];
+        if slot.midi_mute != mute {
+            slot.midi_mute = mute;
+            self.modified = true;
+            self.commit();
+        }
+        Ok(())
+    }
+
+    /// MIDI mute every plugin of a chain, whatever their own setting.
+    pub fn set_chain_midi_mute(&mut self, id: ChainId, mute: bool) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = &mut self.chains[index];
+        if chain.midi_mute != mute {
+            chain.midi_mute = mute;
+            self.modified = true;
+            self.commit();
+        }
+        Ok(())
+    }
+
+    /// Whether MIDI routes start new notes on a plugin: neither it nor its
+    /// chain is MIDI muted.
+    pub fn midi_muted(&self, id: SlotId) -> bool {
+        self.slot_pos(id)
+            .is_ok_and(|(ci, si)| self.chains[ci].midi_mute || self.chains[ci].slots[si].midi_mute)
     }
 
     /// Deactivate and re-activate a plugin (applies latency or I/O changes).
@@ -2606,21 +2665,49 @@ impl Engine {
         let midi_routes = self
             .midi_routes
             .iter()
-            .filter(|route| route.enabled && self.takes_midi(route.to.slot()))
+            .filter(|route| route.enabled)
             .filter_map(|route| {
-                let dest = route.to.slot();
-                let &(chain, slot) = places.get(&dest)?;
+                let (target, muted, skip_port) = match &route.to {
+                    MidiDest::Plugin { slot: id } => {
+                        if !self.takes_midi(*id) {
+                            return None;
+                        }
+                        let &(chain, slot) = places.get(id)?;
+                        let target = RouteTarget::Plugin {
+                            id: *id,
+                            chain,
+                            slot,
+                        };
+                        (target, self.midi_muted(*id), None)
+                    }
+                    MidiDest::Port { name } => (
+                        RouteTarget::Port(self.midi_output.port_number(name)),
+                        false,
+                        (route.from == MidiSource::AllInputs)
+                            .then(|| self.midi_input.port_number(name)),
+                    ),
+                };
+                let from_plugin = match &route.from {
+                    MidiSource::Plugin { slot } => {
+                        if !self.produces_midi(*slot) {
+                            return None;
+                        }
+                        Some(*places.get(slot)?)
+                    }
+                    _ => None,
+                };
                 Some(GraphMidiRoute {
                     shared: self.midi_route_cells.get(&route.id)?.clone(),
                     port: match &route.from {
-                        MidiSource::AllInputs => None,
                         MidiSource::Port { name } => Some(self.midi_input.port_number(name)),
+                        _ => None,
                     },
+                    from_plugin,
+                    skip_port,
                     filter: route.filter,
                     transform: route.transform,
-                    dest,
-                    chain,
-                    slot,
+                    muted,
+                    target,
                 })
             })
             .collect();
@@ -2683,6 +2770,7 @@ impl Engine {
                 output_gain_db: chain.output_gain_db,
                 mute: chain.mute,
                 bypass: Some(chain.bypass),
+                midi_mute: Some(chain.midi_mute),
                 slots: chain
                     .slots
                     .iter_mut()
@@ -2697,6 +2785,7 @@ impl Engine {
                         Some(SlotSnapshot {
                             slot: slot.id,
                             bypass: slot.bypass,
+                            midi_mute: Some(slot.midi_mute),
                             params,
                             state: instance.save_state().ok().map(Blob),
                         })
@@ -2714,6 +2803,7 @@ impl Engine {
             id,
             name: name.into(),
             chains,
+            midi_routes: Some(self.midi_routes.clone()),
         });
         self.modified = true;
         id
@@ -2722,12 +2812,14 @@ impl Engine {
     /// Overwrite an existing snapshot with the current state.
     pub fn update_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
         let chains = self.capture();
+        let routes = self.midi_routes.clone();
         let snapshot = self
             .snapshots
             .iter_mut()
             .find(|s| s.id == id)
             .ok_or(EngineError::NoSuchSnapshot(id))?;
         snapshot.chains = chains;
+        snapshot.midi_routes = Some(routes);
         self.modified = true;
         Ok(())
     }
@@ -2800,6 +2892,9 @@ impl Engine {
                     if let Some(bypass) = cs.bypass {
                         let _ = self.set_chain_bypass(cs.chain, bypass);
                     }
+                    if let Some(mute) = cs.midi_mute {
+                        let _ = self.set_chain_midi_mute(cs.chain, mute);
+                    }
                 }
             }
             for ss in &cs.slots {
@@ -2811,6 +2906,9 @@ impl Engine {
                     continue;
                 }
                 let _ = self.set_bypass(ss.slot, ss.bypass);
+                if let Some(mute) = ss.midi_mute {
+                    let _ = self.set_slot_midi_mute(ss.slot, mute);
+                }
                 let mode = self.recall_mode;
                 let slot = &mut self.chains[ci].slots[si];
                 let Some(instance) = slot.instance.as_mut() else {
@@ -2845,6 +2943,22 @@ impl Engine {
                 self.events
                     .push(EngineEvent::ParamsChanged { slot: ss.slot });
             }
+        }
+        // MIDI routes that still exist go back to how they were, unless
+        // the plugin they play is kept out of recall. One graph for all.
+        if let Some(routes) = snapshot.midi_routes {
+            self.begin_batch();
+            for route in routes {
+                let safe = route.to.slot().is_some_and(|slot| {
+                    self.slot_pos(slot).is_ok_and(|(ci, si)| {
+                        self.chains[ci].snapshot_safe || self.chains[ci].slots[si].snapshot_safe
+                    })
+                });
+                if !safe && self.midi_route(route.id).is_some() {
+                    let _ = self.update_midi_route(route);
+                }
+            }
+            self.end_batch();
         }
         self.modified = true;
         self.last_recalled = Some(id);
@@ -2981,17 +3095,85 @@ impl Engine {
             .is_some_and(|instance| instance.accepts_midi())
     }
 
+    /// Whether the plugin in a slot sends MIDI out.
+    pub fn produces_midi(&self, slot: SlotId) -> bool {
+        self.slot(slot)
+            .and_then(|s| s.instance.as_ref())
+            .is_some_and(|instance| instance.produces_midi())
+    }
+
+    /// Whether MIDI from plugin `from` would come back to it if it were
+    /// routed to plugin `to`: `to` is `from`, or sends MIDI on to it.
+    fn closes_midi_loop(&self, from: SlotId, to: SlotId, ignore: Option<MidiRouteId>) -> bool {
+        let mut seen = vec![to];
+        let mut next = vec![to];
+        while let Some(at) = next.pop() {
+            if at == from {
+                return true;
+            }
+            for route in &self.midi_routes {
+                if Some(route.id) == ignore || route.from.slot() != Some(at) {
+                    continue;
+                }
+                if let Some(slot) = route.to.slot() {
+                    if !seen.contains(&slot) {
+                        seen.push(slot);
+                        next.push(slot);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// A route can go to any plugin that takes MIDI, and to one that is not
     /// loaded (it is kept for when the plugin is back).
     fn validate_midi_route(&self, route: &MidiRoute) -> Result<(), EngineError> {
-        let id = route.to.slot();
-        let slot = self.slot(id).ok_or(EngineError::NoSuchSlot(id))?;
-        match slot.instance.as_ref() {
-            Some(instance) if !instance.accepts_midi() => {
-                Err(EngineError::NoMidiInput(slot.descriptor.name.clone()))
+        if let MidiSource::Plugin { slot: from } = route.from {
+            let slot = self.slot(from).ok_or(EngineError::NoSuchSlot(from))?;
+            if let Some(instance) = slot.instance.as_ref() {
+                if !instance.produces_midi() {
+                    return Err(EngineError::InvalidRoute(format!(
+                        "{} sends no MIDI",
+                        slot.descriptor.name
+                    )));
+                }
             }
-            _ => Ok(()),
+            if let Some(to) = route.to.slot() {
+                if self.closes_midi_loop(from, to, Some(route.id)) {
+                    return Err(EngineError::InvalidRoute(format!(
+                        "MIDI from {} would come back to it",
+                        slot.descriptor.name
+                    )));
+                }
+            }
         }
+        match &route.to {
+            MidiDest::Plugin { slot: id } => {
+                let slot = self.slot(*id).ok_or(EngineError::NoSuchSlot(*id))?;
+                match slot.instance.as_ref() {
+                    Some(instance) if !instance.accepts_midi() => {
+                        Err(EngineError::NoMidiInput(slot.descriptor.name.clone()))
+                    }
+                    _ => Ok(()),
+                }
+            }
+            MidiDest::Port { name } if name.is_empty() => Err(EngineError::InvalidRoute(
+                "a MIDI route needs an output to send to".into(),
+            )),
+            MidiDest::Port { name } => match &route.from {
+                MidiSource::Port { name: from } if from == name => Err(EngineError::InvalidRoute(
+                    format!("{name} would get its own MIDI back, round and round"),
+                )),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// Where MIDI routed to the output ports leaves the engine, for the
+    /// thread that sends to them.
+    pub fn midi_output(&self) -> MidiOutput {
+        self.midi_output.clone()
     }
 
     /// Route MIDI from `from` to a plugin, letting everything through
@@ -3069,6 +3251,62 @@ impl Engine {
         Ok(())
     }
 
+    /// The name a MIDI device goes by: the one given to it, or its port's.
+    pub fn midi_port_label<'a>(&'a self, port: &'a str) -> &'a str {
+        self.midi_port_labels.get(port).map_or(port, String::as_str)
+    }
+
+    pub fn midi_port_labels(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.midi_port_labels
+    }
+
+    /// Give a MIDI device a name of its own (empty: its port's again).
+    pub fn set_midi_port_label(&mut self, port: &str, label: &str) {
+        let label = label.trim();
+        let changed = if label.is_empty() || label == port {
+            self.midi_port_labels.remove(port).is_some()
+        } else {
+            self.midi_port_labels
+                .insert(port.to_string(), label.to_string())
+                != Some(label.to_string())
+        };
+        if changed {
+            self.modified = true;
+        }
+    }
+
+    /// Move every route that takes MIDI from, or sends it to, the port
+    /// `from` over to the port `to` (a device that is missing, replaced by
+    /// one that is there), with its name. Returns how many routes moved; a
+    /// route that would then send MIDI back to where it came from stays.
+    pub fn move_midi_port(&mut self, from: &str, to: &str) -> usize {
+        if from == to {
+            return 0;
+        }
+        let mut moved = 0;
+        for index in 0..self.midi_routes.len() {
+            let mut route = self.midi_routes[index].clone();
+            if matches!(&route.from, MidiSource::Port { name } if name == from) {
+                route.from = MidiSource::Port { name: to.into() };
+            }
+            if matches!(&route.to, MidiDest::Port { name } if name == from) {
+                route.to = MidiDest::Port { name: to.into() };
+            }
+            if route != self.midi_routes[index] && self.validate_midi_route(&route).is_ok() {
+                self.midi_routes[index] = route;
+                moved += 1;
+            }
+        }
+        if let Some(label) = self.midi_port_labels.remove(from) {
+            self.midi_port_labels.entry(to.to_string()).or_insert(label);
+        }
+        if moved > 0 {
+            self.modified = true;
+            self.commit();
+        }
+        moved
+    }
+
     /// How many messages a route has passed on since it was made: when the
     /// count moves, MIDI is getting through.
     pub fn midi_route_activity(&self, id: MidiRouteId) -> u64 {
@@ -3091,7 +3329,8 @@ impl Engine {
     fn drop_midi_routes_to(&mut self, slots: &[SlotId]) {
         let cells = &mut self.midi_route_cells;
         self.midi_routes.retain(|r| {
-            let keep = !slots.contains(&r.to.slot());
+            let gone = |slot: Option<SlotId>| slot.is_some_and(|slot| slots.contains(&slot));
+            let keep = !gone(r.to.slot()) && !gone(r.from.slot());
             if !keep {
                 cells.remove(&r.id);
             }
@@ -3203,6 +3442,24 @@ impl Engine {
                     self.set_chain_bypass(chain, bypass)?;
                 }
             }
+            ControlTarget::ChainMidiMute { chain } => {
+                let current = self
+                    .chain(chain)
+                    .ok_or(EngineError::NoSuchChain(chain))?
+                    .midi_mute;
+                if let Some(mute) = midi::switch_state(value, current) {
+                    self.set_chain_midi_mute(chain, mute)?;
+                }
+            }
+            ControlTarget::SlotMidiMute { slot } => {
+                let current = self
+                    .slot(slot)
+                    .ok_or(EngineError::NoSuchSlot(slot))?
+                    .midi_mute;
+                if let Some(mute) = midi::switch_state(value, current) {
+                    self.set_slot_midi_mute(slot, mute)?;
+                }
+            }
             ControlTarget::SlotBypass { slot } => {
                 let current = self.slot(slot).ok_or(EngineError::NoSuchSlot(slot))?.bypass;
                 if let Some(bypass) = midi::switch_state(value, current) {
@@ -3273,6 +3530,7 @@ impl Engine {
             mute: chain.mute,
             bypass: chain.bypass,
             snapshot_safe: chain.snapshot_safe,
+            midi_mute: chain.midi_mute,
             slots: chain
                 .slots
                 .iter_mut()
@@ -3292,6 +3550,7 @@ impl Engine {
                         plugin: slot.descriptor.clone(),
                         bypass: slot.bypass,
                         snapshot_safe: slot.snapshot_safe,
+                        midi_mute: slot.midi_mute,
                         state: state.map(Blob),
                     }
                 })
@@ -3313,6 +3572,7 @@ impl Engine {
             cues: self.cues.clone(),
             midi_mappings: self.mappings.clone(),
             midi_routes: self.midi_routes.clone(),
+            midi_port_labels: self.midi_port_labels.clone(),
             next_id: self.next_id,
         }
     }
@@ -3352,6 +3612,7 @@ impl Engine {
             mute: cs.mute,
             bypass: cs.bypass,
             snapshot_safe: cs.snapshot_safe,
+            midi_mute: cs.midi_mute,
             slots: Vec::with_capacity(cs.slots.len()),
             shared: None,
         };
@@ -3362,6 +3623,7 @@ impl Engine {
             let mut slot = Slot::new(ss.id, ss.plugin.clone());
             slot.bypass = ss.bypass;
             slot.snapshot_safe = ss.snapshot_safe;
+            slot.midi_mute = ss.midi_mute;
             match self.loader.instantiate(&ss.plugin) {
                 Ok(mut instance) => {
                     if let Some(state) = &ss.state {
@@ -3488,8 +3750,17 @@ impl Engine {
             .midi_routes
             .iter()
             .filter_map(|r| {
-                let slot = *slots.get(&r.to.slot())?;
+                // Only routes into the chain's plugins: one from a copied
+                // plugin to anything outside would be heard twice.
+                let slot = *slots.get(&r.to.slot()?)?;
+                let from = match &r.from {
+                    MidiSource::Plugin { slot } => MidiSource::Plugin {
+                        slot: slots.get(slot).copied().unwrap_or(*slot),
+                    },
+                    other => other.clone(),
+                };
                 Some(MidiRoute {
+                    from,
                     to: MidiDest::Plugin { slot },
                     ..r.clone()
                 })
@@ -3601,6 +3872,7 @@ impl Engine {
                 Err(err) => warnings.push(format!("a MIDI route was dropped: {err}")),
             }
         }
+        self.midi_port_labels = session.midi_port_labels;
         self.snapshots = session.snapshots;
         self.cues = session.cues;
         self.mappings = session.midi_mappings;

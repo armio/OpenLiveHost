@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
-use olh_audio::midi::MidiInputs;
+use olh_audio::midi::{MidiInputs, MidiOutputs};
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
 use olh_core::midi_route::{note_name, MidiDest, MidiSource, ValueRange};
@@ -62,6 +62,7 @@ pub struct App {
     engine: Engine,
     audio: AudioManager,
     midi: MidiInputs,
+    midi_out: MidiOutputs,
     settings: AppSettings,
     plugins: Vec<PluginDescriptor>,
     editors: EditorWindows,
@@ -108,6 +109,7 @@ impl App {
             Some(Arc::new(move || repaint.request_repaint())),
             Some(engine.midi_input()),
         );
+        let midi_out = MidiOutputs::open(engine.midi_output());
 
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
@@ -116,6 +118,7 @@ impl App {
             engine,
             audio: AudioManager::new(request.clone()),
             midi,
+            midi_out,
             settings,
             plugins: olh_plugins::scan(),
             editors: EditorWindows::default(),
@@ -318,7 +321,7 @@ impl App {
             let to = MidiDest::Plugin { slot };
             for (notes, transpose) in [(ValueRange::new(60, 127), 0), (ValueRange::new(0, 59), -12)]
             {
-                if let Ok(id) = engine.add_midi_route(MidiSource::AllInputs, to) {
+                if let Ok(id) = engine.add_midi_route(MidiSource::AllInputs, to.clone()) {
                     if let Some(mut route) = engine.midi_route(id).cloned() {
                         route.filter.notes = notes;
                         route.transform.transpose = transpose;
@@ -423,12 +426,12 @@ impl App {
             }
             Action::RemoveMidiRoute(id) => {
                 let route = self.engine.midi_route(*id)?;
-                let plugin = self
-                    .engine
-                    .slot(route.to.slot())
-                    .map_or("its plugin", |slot| slot.descriptor().name.as_str());
+                let (from, to) = (
+                    self.midi_route_from(&route.from),
+                    self.midi_route_to(&route.to),
+                );
                 Some(questions::remove_midi_route(&midi_ui::route_title(
-                    route, plugin,
+                    &from, &to,
                 )))
             }
             Action::DeleteSnapshot(id) => {
@@ -596,6 +599,10 @@ impl App {
                     .map_err(|e| e.to_string())
             }
             Action::SetBypass(slot, bypass) => done(self.engine.set_bypass(slot, bypass)),
+            Action::SetSlotMidiMute(slot, mute) => done(self.engine.set_slot_midi_mute(slot, mute)),
+            Action::SetChainMidiMute(chain, mute) => {
+                done(self.engine.set_chain_midi_mute(chain, mute))
+            }
             Action::SetSlotSafe(slot, safe) => done(self.engine.set_slot_snapshot_safe(slot, safe)),
             Action::RestartPlugin(slot) => done(self.engine.restart_plugin(slot)),
             Action::SetSidechain(slot, source) => done(self.engine.set_sidechain(slot, source)),
@@ -679,17 +686,17 @@ impl App {
                     .engine
                     .midi_routes()
                     .iter()
-                    .find(|r| r.to.slot() == slot)
+                    .find(|r| r.to.slot() == Some(slot))
                     .map(|r| r.id);
                 match first {
                     Some(id) => {
                         self.select_midi_route(id);
                         Ok(None)
                     }
-                    None => self.add_midi_route(MidiSource::AllInputs, slot),
+                    None => self.add_midi_route(MidiSource::AllInputs, MidiDest::Plugin { slot }),
                 }
             }
-            Action::AddMidiRoute(from, slot) => self.add_midi_route(from, slot),
+            Action::AddMidiRoute(from, to) => self.add_midi_route(from, to),
             Action::UpdateMidiRoute(route) => done(self.engine.update_midi_route(route)),
             Action::RemoveMidiRoute(id) => done(self.engine.remove_midi_route(id)),
             Action::MoveMidiRoute(id, index) => done(self.engine.move_midi_route(id, index)),
@@ -701,6 +708,15 @@ impl App {
                 self.engine.stop_all_notes();
                 Ok(Some("Stopped all notes".to_string()))
             }
+            Action::SetMidiPortLabel(port, label) => {
+                self.engine.set_midi_port_label(&port, &label);
+                Ok(None)
+            }
+            Action::MoveMidiPort(from, to) => match self.engine.move_midi_port(&from, &to) {
+                0 => Err(format!("No route could move from {from} to {to}")),
+                1 => Ok(Some(format!("Moved 1 route from {from} to {to}"))),
+                n => Ok(Some(format!("Moved {n} routes from {from} to {to}"))),
+            },
 
             Action::ToggleRoute(from, to) => {
                 if self.engine.has_route(from, to) {
@@ -946,6 +962,7 @@ impl App {
     /// Things that only need doing about once a second.
     fn slow_poll(&mut self) {
         self.midi.refresh();
+        self.midi_out.refresh();
         if let Some(reason) = self.audio.failure() {
             // Reopen with the same request: if the device is really gone the
             // engine carries on without one instead of going silent.
@@ -1011,6 +1028,7 @@ impl App {
                 mute: chain.mute(),
                 bypass: chain.bypass(),
                 snapshot_safe: chain.snapshot_safe(),
+                midi_mute: chain.midi_mute(),
                 input: self.engine.chain_input(id),
                 output: self.engine.chain_output(id),
                 latency: chain.latency(),
@@ -1043,8 +1061,10 @@ impl App {
                             .engine
                             .midi_routes()
                             .iter()
-                            .filter(|r| r.to.slot() == slot.id())
+                            .filter(|r| r.to.slot() == Some(slot.id()))
                             .count(),
+                        midi_mute: slot.midi_mute(),
+                        midi_muted: self.engine.midi_muted(slot.id()),
                     })
                     .collect(),
             });
@@ -1057,23 +1077,45 @@ impl App {
         self.state.controllers_draft = None;
     }
 
-    fn add_midi_route(&mut self, from: MidiSource, slot: SlotId) -> Result<Option<String>, String> {
-        let plugin = self
-            .engine
-            .slot(slot)
-            .map(|s| s.descriptor().name.clone())
-            .unwrap_or_default();
-        let source = from.label().to_string();
+    fn add_midi_route(&mut self, from: MidiSource, to: MidiDest) -> Result<Option<String>, String> {
+        let name = self.midi_route_to(&to);
+        let source = from.label().to_lowercase();
+        let message = match to {
+            MidiDest::Plugin { .. } => format!("{name} plays from {source}"),
+            MidiDest::Port { .. } => format!("{name} gets {source}"),
+        };
         let id = self
             .engine
-            .add_midi_route(from, MidiDest::Plugin { slot })
+            .add_midi_route(from, to)
             .map_err(|e| e.to_string())?;
         self.state.show_midi_routing = true;
         self.select_midi_route(id);
-        Ok(Some(format!(
-            "{plugin} plays from {}",
-            source.to_lowercase()
-        )))
+        Ok(Some(message))
+    }
+
+    /// The name of where a route takes MIDI from.
+    fn midi_route_from(&self, from: &MidiSource) -> String {
+        match from {
+            MidiSource::Plugin { slot } => self
+                .engine
+                .slot(*slot)
+                .map(|s| s.descriptor().name.clone())
+                .unwrap_or_else(|| "a plugin that is gone".to_string()),
+            MidiSource::Port { name } => self.engine.midi_port_label(name).to_string(),
+            other => other.label().to_string(),
+        }
+    }
+
+    /// The name of where a route sends MIDI: its plugin's or its output's.
+    fn midi_route_to(&self, to: &MidiDest) -> String {
+        match to {
+            MidiDest::Plugin { slot } => self
+                .engine
+                .slot(*slot)
+                .map(|s| s.descriptor().name.clone())
+                .unwrap_or_else(|| "a plugin that is gone".to_string()),
+            MidiDest::Port { name } => self.engine.midi_port_label(name).to_string(),
+        }
     }
 
     /// Set the end of a key zone being learned from a key just played.
@@ -1113,6 +1155,7 @@ impl App {
     /// for a moment after MIDI got through.
     fn midi_route_views(&mut self, now: Instant) -> Vec<RouteView> {
         const LIT_FOR: Duration = Duration::from_millis(150);
+        let outputs = self.midi_out.port_names();
         let routes: Vec<_> = self.engine.midi_routes().to_vec();
         self.state
             .midi_activity
@@ -1130,25 +1173,56 @@ impl App {
                     *seen = (count, now);
                 }
                 let active = now.duration_since(seen.1) < LIT_FOR;
-                let slot = route.to.slot();
-                let plugin = self
-                    .engine
-                    .slot(slot)
-                    .map(|s| s.descriptor().name.clone())
-                    .unwrap_or_else(|| "a plugin that is gone".to_string());
-                let chain = self
-                    .engine
-                    .chain_of(slot)
-                    .and_then(|c| self.engine.chain(c))
-                    .map(|c| c.name().to_string())
-                    .unwrap_or_default();
+                let to = self.midi_route_to(&route.to);
+                let from = self.midi_route_from(&route.from);
+                let (place, resting, muted) = match &route.to {
+                    MidiDest::Plugin { slot } => (
+                        self.engine
+                            .chain_of(*slot)
+                            .and_then(|c| self.engine.chain(c))
+                            .map(|c| c.name().to_string())
+                            .unwrap_or_default(),
+                        (!self.engine.takes_midi(*slot)).then(|| format!("{to} is not loaded")),
+                        self.engine.midi_muted(*slot),
+                    ),
+                    MidiDest::Port { name } => (
+                        "MIDI output".to_string(),
+                        (!outputs.contains(name)).then(|| format!("{to} is not connected")),
+                        false,
+                    ),
+                };
+                let resting = resting.or_else(|| {
+                    let slot = route.from.slot()?;
+                    (!self.engine.produces_midi(slot)).then(|| format!("{from} is not loaded"))
+                });
                 RouteView {
-                    resting: !self.engine.takes_midi(slot),
                     route,
-                    plugin,
-                    chain,
+                    from,
+                    to,
+                    place,
+                    resting,
+                    muted,
                     active,
                 }
+            })
+            .collect()
+    }
+
+    /// Every plugin that sends MIDI out, chain by chain.
+    fn midi_sources(&self) -> Vec<MidiTarget> {
+        self.engine
+            .chains()
+            .iter()
+            .flat_map(|chain| {
+                chain
+                    .slots()
+                    .iter()
+                    .filter(|slot| self.engine.produces_midi(slot.id()))
+                    .map(move |slot| MidiTarget {
+                        slot: slot.id(),
+                        plugin: slot.descriptor().name.clone(),
+                        chain: chain.name().to_string(),
+                    })
             })
             .collect()
     }
@@ -1454,12 +1528,17 @@ impl eframe::App for App {
         if self.state.show_midi_routing {
             let routes = self.midi_route_views(now);
             let targets = self.midi_targets();
+            let outputs = self.midi_out.port_names();
+            let sources = self.midi_sources();
             midi_ui::midi_routing_window(
                 &ctx,
                 &MidiInfo {
                     routes: &routes,
                     targets: &targets,
                     ports: &midi_ports,
+                    outputs: &outputs,
+                    sources: &sources,
+                    labels: self.engine.midi_port_labels(),
                 },
                 &mut self.state,
                 &mut actions,
