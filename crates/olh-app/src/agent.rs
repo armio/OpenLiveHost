@@ -19,11 +19,26 @@ use crate::editor_window::EditorWindows;
 use crate::settings::AppSettings;
 use crate::ui::{self, midi::KeyEnd, ParamWindow, UiState};
 
+/// How long a picture of the window waits for the interface to settle:
+/// a window just opened fades in.
+pub const SCREENSHOT_SETTLE: std::time::Duration = std::time::Duration::from_millis(350);
+
+/// A picture of the window an agent asked for, to take when it is due.
+#[cfg(unix)]
+pub struct PendingScreenshot {
+    pub at: std::time::Instant,
+    pub path: PathBuf,
+    pub request: control::server::Request,
+}
+
 /// The socket agents send commands to, while agent control is on.
 #[derive(Default)]
 pub struct Agents {
     #[cfg(unix)]
     server: Option<control::server::Server>,
+    /// Pictures of the window waiting to be taken.
+    #[cfg(unix)]
+    pub screenshots: Vec<PendingScreenshot>,
     /// Why the socket could not be opened, if it could not.
     pub problem: Option<String>,
 }

@@ -1466,13 +1466,16 @@ impl App {
                 }
             };
             if let Command::Screenshot { path } = &command {
-                // Answered once the next frame has been drawn.
+                // Taken once windows just opened have finished fading in,
+                // and answered when it has been drawn.
                 let path = crate::agent::screenshot_path(path.as_ref().map(PathBuf::from));
-                self.ctx.request_screenshot(move |image| {
-                    let result = crate::agent::write_png(&image, &path)
-                        .map(|()| serde_json::json!({ "path": path }));
-                    request.answer(result);
-                });
+                self.agents
+                    .screenshots
+                    .push(crate::agent::PendingScreenshot {
+                        at: Instant::now() + crate::agent::SCREENSHOT_SETTLE,
+                        path,
+                        request,
+                    });
                 continue;
             }
             let reads = command.reads();
@@ -1495,6 +1498,27 @@ impl App {
                 }
             }
             request.answer(result);
+        }
+    }
+
+    /// Pictures of the window agents asked for, once the interface has
+    /// settled.
+    fn take_screenshots(&mut self) {
+        #[cfg(unix)]
+        {
+            let now = Instant::now();
+            let (due, waiting) = std::mem::take(&mut self.agents.screenshots)
+                .into_iter()
+                .partition(|s| s.at <= now);
+            self.agents.screenshots = waiting;
+            for shot in due {
+                let crate::agent::PendingScreenshot { path, request, .. } = shot;
+                self.ctx.request_screenshot(move |image| {
+                    let result = crate::agent::write_png(&image, &path)
+                        .map(|()| serde_json::json!({ "path": path }));
+                    request.answer(result);
+                });
+            }
         }
     }
 
@@ -2453,6 +2477,7 @@ impl eframe::App for App {
         }
         self.run_osc(ctx);
         self.serve_agents();
+        self.take_screenshots();
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
         self.mark_dropouts();
