@@ -120,7 +120,14 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 
 ## Running it
 
-You need a Mac and the Rust toolchain ([rustup.rs](https://rustup.rs)).
+**Downloading it.** Each release on the
+[Releases page](https://github.com/armio/OpenLiveHost/releases) has a disk
+image: open it and drag OpenLiveHost to Applications. It is signed and
+notarized, for macOS 11 or later on Apple silicon and Intel Macs.
+[docs/RELEASING.md](docs/RELEASING.md) says how a release is made.
+
+**Building it.** You need a Mac and the Rust toolchain
+([rustup.rs](https://rustup.rs)).
 
 ```bash
 git clone https://github.com/armio/OpenLiveHost.git
@@ -161,9 +168,10 @@ Notes for macOS:
 - **Microphone permission.** macOS only delivers audio input to apps you
   have approved. The first time audio comes in, it asks whether OpenLiveHost
   may use the microphone; say yes, or inputs will be silent (*System
-  Settings → Privacy & Security → Microphone* changes it later). The app is
-  signed for your Mac only, so after building a new version macOS may ask
-  again. Started from a terminal with `cargo run`, the question names your
+  Settings → Privacy & Security → Microphone* changes it later). An app you
+  build is signed for your Mac only, so after building a new version macOS
+  may ask again; `build-app.sh --developer-id` signs it with your Developer
+  ID instead, and the permission stays. Started from a terminal with `cargo run`, the question names your
   terminal app instead.
 - **The log.** *Setup → Show log file* shows it in the Finder:
   `~/Library/Logs/OpenLiveHost/OpenLiveHost.log`, with the run before beside
@@ -360,8 +368,6 @@ Roughly in order:
 - CLAP hosting
 - MIDI routed to instrument plugins (today MIDI only drives controls)
 - Spreading chains across CPU cores
-- A signed and notarized download, so the app runs on other Macs without
-  being built there (needs an Apple Developer ID)
 - Per-route send levels in the interface
 - MIDI output and OSC control
 - Undo, session autosave and backups

@@ -2,28 +2,45 @@
 # Build OpenLiveHost.app, the application as a regular Mac app: it opens
 # from the Finder, the Dock, Launchpad or Spotlight, with no terminal.
 #
-#   packaging/macos/build-app.sh            # build target/release/OpenLiveHost.app
-#   packaging/macos/build-app.sh --install  # ...and put it in Applications
-#   packaging/macos/build-app.sh --debug    # a quicker debug build, in target/debug
+#   packaging/macos/build-app.sh                 # target/release/OpenLiveHost.app
+#   packaging/macos/build-app.sh --install       # ...and put it in Applications
+#   packaging/macos/build-app.sh --debug         # a quicker debug build
+#   packaging/macos/build-app.sh --universal     # for Apple silicon and Intel
+#   packaging/macos/build-app.sh --developer-id  # signed with your Developer ID
+#   packaging/macos/build-app.sh --sign "Developer ID Application: …"
 #
-# The app is signed for this Mac ("ad hoc"), which is all it needs to run
-# here. It has no hardened runtime on purpose: that would stop plugins,
-# signed by their own makers, from loading into it.
+# Without a Developer ID the app is signed for this Mac only ("ad hoc"),
+# which is all it needs to run here. With one it is signed for any Mac,
+# with the hardened runtime that notarization requires, and the exceptions
+# a plugin host needs (OpenLiveHost.entitlements); macOS then also keeps
+# the microphone permission from one build to the next. notarize.sh takes
+# it from there.
 set -euo pipefail
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 profile=release
 install=no
-for arg in "$@"; do
-    case $arg in
+universal=no
+identity=
+while [[ $# -gt 0 ]]; do
+    case $1 in
         --install) install=yes ;;
         --debug) profile=debug ;;
+        --universal) universal=yes ;;
+        --developer-id) identity=auto ;;
+        --sign)
+            [[ $# -ge 2 ]] || { echo "--sign needs the name of a signing identity" >&2; exit 2; }
+            identity=$2
+            shift
+            ;;
+        --sign=*) identity=${1#--sign=} ;;
         -h | --help) usage; exit 0 ;;
-        *) echo "unknown option: $arg" >&2; usage >&2; exit 2 ;;
+        *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
+    shift
 done
 
 if [[ $(uname) != Darwin ]]; then
@@ -34,24 +51,58 @@ fi
 cd "$(dirname "$0")/../.."
 here=packaging/macos
 
-if [[ $profile == release ]]; then
-    cargo build --release -p olh-app
+if [[ $identity == auto ]]; then
+    identity=$(security find-identity -v -p codesigning |
+        sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)
+    if [[ -z $identity ]]; then
+        echo "No Developer ID Application certificate in the keychain (see docs/RELEASING.md)." >&2
+        exit 1
+    fi
+fi
+
+# One word, never an empty array: macOS's bash 3.2 calls that unset.
+cargo_profile=--release
+[[ $profile == debug ]] && cargo_profile=--profile=dev
+
+if [[ $universal == yes ]]; then
+    targets=(aarch64-apple-darwin x86_64-apple-darwin)
+    if command -v rustup > /dev/null; then
+        rustup target add "${targets[@]}" > /dev/null
+    fi
+    binaries=()
+    for target in "${targets[@]}"; do
+        cargo build "$cargo_profile" -p olh-app --target "$target"
+        binaries+=("target/$target/$profile/openlivehost")
+    done
+    out=target/universal-apple-darwin/$profile
+    mkdir -p "$out"
+    lipo -create -output "$out/openlivehost" "${binaries[@]}"
 else
-    cargo build -p olh-app
+    cargo build "$cargo_profile" -p olh-app
+    out=target/$profile
 fi
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-app=target/$profile/OpenLiveHost.app
+app=$out/OpenLiveHost.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "target/$profile/openlivehost" "$app/Contents/MacOS/openlivehost"
+cp "$out/openlivehost" "$app/Contents/MacOS/openlivehost"
 sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
 cp "$here/OpenLiveHost.icns" "$app/Contents/Resources/OpenLiveHost.icns"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 plutil -lint -s "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+
+if [[ -n $identity ]]; then
+    codesign --force --timestamp --options runtime \
+        --entitlements "$here/OpenLiveHost.entitlements" \
+        --sign "$identity" "$app"
+    signed="signed by $identity"
+else
+    codesign --force --sign - "$app"
+    signed="signed for this Mac only"
+fi
 codesign --verify --strict "$app"
-echo "Built $app (version $version)"
+echo "Built $app (version $version, $(lipo -archs "$app/Contents/MacOS/openlivehost"), $signed)"
 
 if [[ $install == yes ]]; then
     destination=/Applications
