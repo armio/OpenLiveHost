@@ -300,6 +300,10 @@ pub struct UiState {
     pub controllers_draft: Option<(MidiRouteId, String)>,
     /// The end of a route's key zone to set from the next key played.
     pub key_learn: Option<(MidiRouteId, midi::KeyEnd)>,
+    /// The MIDI routing window shows the devices rather than the routes.
+    pub midi_devices_view: bool,
+    /// A name being typed for a MIDI device.
+    pub label_draft: Option<(String, String)>,
     /// How many messages each MIDI route had passed, and when that last
     /// changed: its light is on for a moment after.
     pub midi_activity: HashMap<MidiRouteId, (u64, std::time::Instant)>,
@@ -392,6 +396,10 @@ pub enum Action {
     /// Set an end of a route's key zone from the next key played, or stop.
     LearnKey(Option<(MidiRouteId, midi::KeyEnd)>),
     StopAllNotes,
+    /// Give a MIDI device (by port name) a name of its own.
+    SetMidiPortLabel(String, String),
+    /// Hand the routes of one MIDI device to another.
+    MoveMidiPort(String, String),
 
     ToggleRoute(Source, Dest),
     ApplyAudioSettings(StreamRequest),

@@ -710,6 +710,8 @@ pub struct Engine {
     midi_route_cells: HashMap<MidiRouteId, Arc<MidiRouteShared>>,
     midi_input: MidiInput,
     midi_output: MidiOutput,
+    /// Names given to MIDI devices, by port name.
+    midi_port_labels: std::collections::BTreeMap<String, String>,
     recall_mode: RecallMode,
     latency_compensation: bool,
     /// The histories the graph on the audio thread reads compensated routes
@@ -749,6 +751,7 @@ impl Engine {
             midi_route_cells: HashMap::new(),
             midi_input: MidiInput::new(),
             midi_output: MidiOutput::new(),
+            midi_port_labels: Default::default(),
             recall_mode: RecallMode::default(),
             latency_compensation: true,
             histories: HashMap::new(),
@@ -2800,6 +2803,7 @@ impl Engine {
             id,
             name: name.into(),
             chains,
+            midi_routes: Some(self.midi_routes.clone()),
         });
         self.modified = true;
         id
@@ -2808,12 +2812,14 @@ impl Engine {
     /// Overwrite an existing snapshot with the current state.
     pub fn update_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
         let chains = self.capture();
+        let routes = self.midi_routes.clone();
         let snapshot = self
             .snapshots
             .iter_mut()
             .find(|s| s.id == id)
             .ok_or(EngineError::NoSuchSnapshot(id))?;
         snapshot.chains = chains;
+        snapshot.midi_routes = Some(routes);
         self.modified = true;
         Ok(())
     }
@@ -2937,6 +2943,22 @@ impl Engine {
                 self.events
                     .push(EngineEvent::ParamsChanged { slot: ss.slot });
             }
+        }
+        // MIDI routes that still exist go back to how they were, unless
+        // the plugin they play is kept out of recall. One graph for all.
+        if let Some(routes) = snapshot.midi_routes {
+            self.begin_batch();
+            for route in routes {
+                let safe = route.to.slot().is_some_and(|slot| {
+                    self.slot_pos(slot).is_ok_and(|(ci, si)| {
+                        self.chains[ci].snapshot_safe || self.chains[ci].slots[si].snapshot_safe
+                    })
+                });
+                if !safe && self.midi_route(route.id).is_some() {
+                    let _ = self.update_midi_route(route);
+                }
+            }
+            self.end_batch();
         }
         self.modified = true;
         self.last_recalled = Some(id);
@@ -3229,6 +3251,62 @@ impl Engine {
         Ok(())
     }
 
+    /// The name a MIDI device goes by: the one given to it, or its port's.
+    pub fn midi_port_label<'a>(&'a self, port: &'a str) -> &'a str {
+        self.midi_port_labels.get(port).map_or(port, String::as_str)
+    }
+
+    pub fn midi_port_labels(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.midi_port_labels
+    }
+
+    /// Give a MIDI device a name of its own (empty: its port's again).
+    pub fn set_midi_port_label(&mut self, port: &str, label: &str) {
+        let label = label.trim();
+        let changed = if label.is_empty() || label == port {
+            self.midi_port_labels.remove(port).is_some()
+        } else {
+            self.midi_port_labels
+                .insert(port.to_string(), label.to_string())
+                != Some(label.to_string())
+        };
+        if changed {
+            self.modified = true;
+        }
+    }
+
+    /// Move every route that takes MIDI from, or sends it to, the port
+    /// `from` over to the port `to` (a device that is missing, replaced by
+    /// one that is there), with its name. Returns how many routes moved; a
+    /// route that would then send MIDI back to where it came from stays.
+    pub fn move_midi_port(&mut self, from: &str, to: &str) -> usize {
+        if from == to {
+            return 0;
+        }
+        let mut moved = 0;
+        for index in 0..self.midi_routes.len() {
+            let mut route = self.midi_routes[index].clone();
+            if matches!(&route.from, MidiSource::Port { name } if name == from) {
+                route.from = MidiSource::Port { name: to.into() };
+            }
+            if matches!(&route.to, MidiDest::Port { name } if name == from) {
+                route.to = MidiDest::Port { name: to.into() };
+            }
+            if route != self.midi_routes[index] && self.validate_midi_route(&route).is_ok() {
+                self.midi_routes[index] = route;
+                moved += 1;
+            }
+        }
+        if let Some(label) = self.midi_port_labels.remove(from) {
+            self.midi_port_labels.entry(to.to_string()).or_insert(label);
+        }
+        if moved > 0 {
+            self.modified = true;
+            self.commit();
+        }
+        moved
+    }
+
     /// How many messages a route has passed on since it was made: when the
     /// count moves, MIDI is getting through.
     pub fn midi_route_activity(&self, id: MidiRouteId) -> u64 {
@@ -3494,6 +3572,7 @@ impl Engine {
             cues: self.cues.clone(),
             midi_mappings: self.mappings.clone(),
             midi_routes: self.midi_routes.clone(),
+            midi_port_labels: self.midi_port_labels.clone(),
             next_id: self.next_id,
         }
     }
@@ -3793,6 +3872,7 @@ impl Engine {
                 Err(err) => warnings.push(format!("a MIDI route was dropped: {err}")),
             }
         }
+        self.midi_port_labels = session.midi_port_labels;
         self.snapshots = session.snapshots;
         self.cues = session.cues;
         self.mappings = session.midi_mappings;

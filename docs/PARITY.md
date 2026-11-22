@@ -37,7 +37,8 @@ further
 | Cue list | One cue list with GO, which says what it fires next | ✅ |
 | MIDI | MIDI learn for gains, mutes, bypasses, parameters, snapshots, cues, tap tempo | ✅ |
 | | Controllers plugged in while running are picked up | ✅ |
-| | MIDI routes to plugins: split, layer, filter, transpose, scale, rechannel (this PR) | ✅ |
+| | MIDI routes to plugins: split, layer, filter, transpose, scale, rechannel | ✅ |
+| | MIDI outputs and MIDI thru; MIDI from plugins; MIDI mute; named devices | ✅ |
 | | Stop all notes (MIDI panic) | ✅ |
 | Tempo | Tap tempo; tempo passed to plugins | ✅ |
 | Show | Processing time in milliseconds, dropouts counted | ✅ |
@@ -53,7 +54,7 @@ further
 
 ## Still to do, in order
 
-### Phase 1 · MIDI routing (this PR)
+### Phase 1 · MIDI routing
 
 - [x] Routes from one input, or all of them, to any plugin that takes MIDI
 - [x] Filter per route: channels, kinds of message, key zone, velocity zone, controllers
@@ -67,11 +68,11 @@ further
 
 ### Phase 2 · MIDI, the rest
 
-- [ ] MIDI outputs: routes to hardware ports, MIDI thru
-- [ ] MIDI from plugins (arpeggiators, sequencers) to other plugins and to outputs
-- [ ] MIDI mute per plugin and per chain: new notes stop, held ones sound on
-- [ ] Named MIDI ports (user labels), and moving a missing device's routes to another device
-- [ ] MIDI routing in snapshots
+- [x] MIDI outputs: routes to hardware ports, MIDI thru
+- [x] MIDI from plugins (arpeggiators, sequencers) to other plugins and to outputs
+- [x] MIDI mute per plugin and per chain: new notes stop, held ones sound on
+- [x] Named MIDI ports (user labels), and moving a missing device's routes to another device
+- [x] MIDI routing in snapshots
 
 ### Phase 3 · Cue lists
 

@@ -232,6 +232,10 @@ pub struct Snapshot {
     pub name: String,
     #[serde(default)]
     pub chains: Vec<ChainSnapshot>,
+    /// The MIDI routes as they were. Absent in snapshots taken before MIDI
+    /// routes; recalling one of those leaves the routes alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_routes: Option<Vec<MidiRoute>>,
 }
 
 /// An entry in the cue list.
@@ -293,6 +297,10 @@ pub struct Session {
     /// Which MIDI reaches which plugin, filtered and scaled on the way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_routes: Vec<MidiRoute>,
+    /// Names given to MIDI devices, by the name of their port: *Keys* for a
+    /// keyboard whose port is called something long.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub midi_port_labels: std::collections::BTreeMap<String, String>,
     /// Next unused id; ids are never reused within a session.
     #[serde(default)]
     pub next_id: u64,
@@ -312,6 +320,7 @@ impl Default for Session {
             cues: Vec::new(),
             midi_mappings: Vec::new(),
             midi_routes: Vec::new(),
+            midi_port_labels: Default::default(),
             next_id: 1,
         }
     }
@@ -459,6 +468,7 @@ mod tests {
             snapshots: vec![Snapshot {
                 id: SnapshotId(3),
                 name: "Verse".into(),
+                midi_routes: None,
                 chains: vec![ChainSnapshot {
                     chain: ChainId(1),
                     input_gain_db: Some(6.0),

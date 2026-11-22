@@ -58,6 +58,17 @@ pub struct MidiInfo<'a> {
     pub outputs: &'a [String],
     /// Plugins that send MIDI out, which a route can take MIDI from.
     pub sources: &'a [MidiTarget],
+    /// Names given to MIDI devices, by port name.
+    pub labels: &'a std::collections::BTreeMap<String, String>,
+}
+
+/// A MIDI port as the lists show it: its name, and the port's own when it
+/// was given another.
+pub fn port_text(labels: &std::collections::BTreeMap<String, String>, port: &str) -> String {
+    match labels.get(port) {
+        Some(label) => format!("{label} · {port}"),
+        None => port.to_string(),
+    }
 }
 
 /// `Keys → Piano`
@@ -123,24 +134,52 @@ pub fn midi_routing_window(
         .default_size([780.0, 600.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if Pill::new("Stop all notes")
-                        .show(ui)
-                        .on_hover_text(
-                            "Stop every note the routes are playing and lift the sustain \
-                             pedal on every plugin they play",
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::StopAllNotes);
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                if let Some(devices) = kit::segmented(
+                    ui,
+                    state.midi_devices_view,
+                    &[
+                        (false, "Routes", "Which MIDI goes where"),
+                        (
+                            true,
+                            "Devices",
+                            "Name MIDI devices; replace one that is missing",
+                        ),
+                    ],
+                ) {
+                    state.midi_devices_view = devices;
+                }
+                // The notice takes what the switch and Stop all notes leave.
+                const STOP_WIDTH: f32 = 140.0;
+                let notice_width = (ui.available_width() - STOP_WIDTH - theme::GAP).max(120.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(notice_width, theme::TOUCH),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(notice_width);
                         windows::midi_inputs_notice(ui, info.ports);
-                    });
-                });
+                    },
+                );
+                if Pill::new("Stop all notes")
+                    .min_width(STOP_WIDTH)
+                    .show(ui)
+                    .on_hover_text(
+                        "Stop every note the routes are playing and lift the sustain pedal on \
+                         every plugin they play",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::StopAllNotes);
+                }
             });
             ui.add_space(theme::GAP);
 
+            if state.midi_devices_view {
+                ScrollArea::vertical()
+                    .id_salt("midi-devices")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| devices_view(ui, info, state, actions));
+                return;
+            }
             let height = ui.available_height();
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
@@ -214,7 +253,7 @@ fn route_list(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &m
             ui.label(kit::caption("Send all MIDI inputs to an output"));
         }
         for name in info.outputs {
-            if ui.button(name).clicked() {
+            if ui.button(port_text(info.labels, name)).clicked() {
                 let to = MidiDest::Port { name: name.clone() };
                 actions.push(Action::AddMidiRoute(MidiSource::AllInputs, to));
                 ui.close();
@@ -368,9 +407,9 @@ fn editor(
             for name in outputs {
                 let here = route.to.port() == Some(name.as_str());
                 let text = if info.outputs.contains(&name) {
-                    name.clone()
+                    port_text(info.labels, &name)
                 } else {
-                    format!("{name} · not connected")
+                    format!("{} · not connected", port_text(info.labels, &name))
                 };
                 if ui.add(Button::selectable(here, text)).clicked() {
                     route.to = MidiDest::Port { name };
@@ -418,9 +457,9 @@ fn source_picker(ui: &mut Ui, route: &mut MidiRoute, label: &str, info: &MidiInf
         for name in &names {
             let here = matches!(&route.from, MidiSource::Port { name: n } if n == name);
             let text = if ports.contains(name) {
-                name.clone()
+                port_text(info.labels, name)
             } else {
-                format!("{name} · not connected")
+                format!("{} · not connected", port_text(info.labels, name))
             };
             if ui.add(Button::selectable(here, text)).clicked() {
                 route.from = MidiSource::Port { name: name.clone() };
@@ -818,6 +857,132 @@ fn transform_editor(ui: &mut Ui, route: &mut MidiRoute) {
                 }
             }
         });
+    });
+}
+
+/// The MIDI devices: the ones connected and the ones routes use, inputs
+/// and outputs, each with the name it goes by. A device routes use that is
+/// not connected can hand its routes to one that is.
+fn devices_view(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
+    for (title, connected, used) in [
+        (
+            "Inputs",
+            info.ports,
+            info.routes
+                .iter()
+                .filter_map(|r| match &r.route.from {
+                    MidiSource::Port { name } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "Outputs",
+            info.outputs,
+            info.routes
+                .iter()
+                .filter_map(|r| r.route.to.port().map(str::to_string))
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        let mut devices: Vec<String> = connected.to_vec();
+        for name in &used {
+            if !devices.contains(name) {
+                devices.push(name.clone());
+            }
+        }
+        kit::section(ui, title, |ui| {
+            if devices.is_empty() {
+                kit::empty_state(
+                    ui,
+                    match title {
+                        "Inputs" => "No MIDI inputs",
+                        _ => "No MIDI outputs",
+                    },
+                    "A device is listed as soon as it is plugged in.",
+                );
+                return;
+            }
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for name in &devices {
+                let is_connected = connected.contains(name);
+                let routes = used.iter().filter(|u| *u == name).count();
+                device_row(
+                    ui,
+                    name,
+                    is_connected,
+                    routes,
+                    connected,
+                    info,
+                    state,
+                    actions,
+                );
+            }
+        });
+    }
+    ui.label(kit::hint(
+        "A name of your own makes routes easier to read, and stays with the session. \
+         When a device is missing, hand its routes to the one that replaces it.",
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn device_row(
+    ui: &mut Ui,
+    name: &str,
+    is_connected: bool,
+    routes: usize,
+    connected: &[String],
+    info: &MidiInfo<'_>,
+    state: &mut UiState,
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::ROW_HEIGHT);
+        kit::led(ui, if is_connected { Led::On } else { Led::Off });
+        ui.allocate_ui_with_layout(
+            egui::vec2(220.0, theme::TOUCH),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_min_width(220.0);
+                ui.add(Label::new(kit::strong(name)).truncate());
+                let word = match (is_connected, routes) {
+                    (true, 0) => "Connected".to_string(),
+                    (true, 1) => "Connected · 1 route".to_string(),
+                    (true, n) => format!("Connected · {n} routes"),
+                    (false, 1) => "Not connected · 1 route".to_string(),
+                    (false, n) => format!("Not connected · {n} routes"),
+                };
+                ui.label(kit::hint(word));
+            },
+        );
+        let current = info.labels.get(name).cloned().unwrap_or_default();
+        let mut text = match &state.label_draft {
+            Some((device, text)) if device == name => text.clone(),
+            _ => current,
+        };
+        let field = ui.add(kit::text_field(&mut text, "Name it").desired_width(180.0));
+        if field.changed() {
+            actions.push(Action::SetMidiPortLabel(name.to_string(), text.clone()));
+            state.label_draft = Some((name.to_string(), text));
+        } else if !field.has_focus() && state.label_draft.as_ref().is_some_and(|(d, _)| d == name) {
+            state.label_draft = None;
+        }
+        if !is_connected && routes > 0 {
+            let others: Vec<&String> = connected.iter().filter(|c| *c != name).collect();
+            let pick = Pill::new("Move its routes to…")
+                .enabled(!others.is_empty())
+                .show(ui)
+                .on_disabled_hover_text("Connect the device that replaces it first");
+            kit::menu(&pick, |ui| {
+                for other in others {
+                    if ui.button(port_text(info.labels, other)).clicked() {
+                        actions.push(Action::MoveMidiPort(name.to_string(), other.clone()));
+                        ui.close();
+                    }
+                }
+            });
+        }
     });
 }
 

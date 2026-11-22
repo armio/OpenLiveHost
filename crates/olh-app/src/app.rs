@@ -708,6 +708,15 @@ impl App {
                 self.engine.stop_all_notes();
                 Ok(Some("Stopped all notes".to_string()))
             }
+            Action::SetMidiPortLabel(port, label) => {
+                self.engine.set_midi_port_label(&port, &label);
+                Ok(None)
+            }
+            Action::MoveMidiPort(from, to) => match self.engine.move_midi_port(&from, &to) {
+                0 => Err(format!("No route could move from {from} to {to}")),
+                1 => Ok(Some(format!("Moved 1 route from {from} to {to}"))),
+                n => Ok(Some(format!("Moved {n} routes from {from} to {to}"))),
+            },
 
             Action::ToggleRoute(from, to) => {
                 if self.engine.has_route(from, to) {
@@ -1092,6 +1101,7 @@ impl App {
                 .slot(*slot)
                 .map(|s| s.descriptor().name.clone())
                 .unwrap_or_else(|| "a plugin that is gone".to_string()),
+            MidiSource::Port { name } => self.engine.midi_port_label(name).to_string(),
             other => other.label().to_string(),
         }
     }
@@ -1104,7 +1114,7 @@ impl App {
                 .slot(*slot)
                 .map(|s| s.descriptor().name.clone())
                 .unwrap_or_else(|| "a plugin that is gone".to_string()),
-            MidiDest::Port { name } => name.clone(),
+            MidiDest::Port { name } => self.engine.midi_port_label(name).to_string(),
         }
     }
 
@@ -1177,7 +1187,7 @@ impl App {
                     ),
                     MidiDest::Port { name } => (
                         "MIDI output".to_string(),
-                        (!outputs.contains(name)).then(|| format!("{name} is not connected")),
+                        (!outputs.contains(name)).then(|| format!("{to} is not connected")),
                         false,
                     ),
                 };
@@ -1528,6 +1538,7 @@ impl eframe::App for App {
                     ports: &midi_ports,
                     outputs: &outputs,
                     sources: &sources,
+                    labels: self.engine.midi_port_labels(),
                 },
                 &mut self.state,
                 &mut actions,

@@ -76,16 +76,25 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   snapshot-safe.
 - **Cue list** — a running order of snapshots with a big GO button.
 - **MIDI routing** — play instruments and MIDI-controlled effects from any
-  keyboard or controller. Each route goes from one MIDI input, or all of
-  them, to a plugin, and decides what gets through (channels, kinds of
-  message, a key zone for a split, a velocity zone for a layer, which
-  controllers) and what is changed on the way (transposed, velocities and
-  controller values scaled into a range or turned upside down, controllers
-  renumbered, everything moved to another channel). MIDI goes straight to
-  the audio thread, never through the interface; changing a route while a
-  key is down never leaves a note hanging; *Stop all notes* is one press
-  (or a MIDI control) away. An instrument added to a chain plays from every
-  input until its route is changed.
+  keyboard or controller. Each route goes from one MIDI input, all of them,
+  or a plugin that sends MIDI (an arpeggiator, a sequencer), to a plugin or
+  a MIDI output (MIDI thru, gear outside the computer), and decides what
+  gets through (channels, kinds of message, a key zone for a split, a
+  velocity zone for a layer, which controllers) and what is changed on the
+  way (transposed, velocities and controller values scaled into a range or
+  turned upside down, controllers renumbered, everything moved to another
+  channel). MIDI goes straight to the audio thread, never through the
+  interface; changing a route while a key is down never leaves a note
+  hanging; *Stop all notes* is one press (or a MIDI control) away.
+  Snapshots store the routes, so each song can play its own instruments.
+  An instrument added to a chain plays from every input until its route is
+  changed.
+- **MIDI mute** — a plugin or a whole chain starts no new notes, while the
+  notes already sounding ring on until their keys are let go. Saved,
+  recalled by snapshots and assignable to a control.
+- **MIDI devices by name** — give a device a name of your own (*Keys* for
+  a long port name); when one is missing, hand its routes to the device
+  that replaces it.
 - **MIDI control** — MIDI learn for gains, mutes, bypasses, plugin
   parameters, snapshot recall, cues, tap tempo and stop all notes. MIDI
   assigned to a control plays no plugin. Controllers plugged in mid-session
@@ -253,8 +262,10 @@ Notes for macOS:
     from every MIDI input straight away. *Setup → MIDI routing* (or the
     instrument's `⋯` menu) lists the routes. Add more from one keyboard to
     split it (a key zone each, *Learn* sets an end from the next key
-    played) or to layer plugins, and choose what each lets through and
-    changes. A route's light flickers while MIDI gets through it.
+    played) or to layer plugins, send MIDI on to an output, or take it from
+    a plugin that sends MIDI, and choose what each lets through and
+    changes. A route's light flickers while MIDI gets through it. *Devices*
+    in the same window names devices and replaces a missing one.
 
 For buses and sends, open *Setup → Routing matrix*. A plugin's sidechain is a
 destination there too, for anything the menu does not offer.
@@ -389,8 +400,9 @@ Roughly in order:
 - CLAP hosting
 - Spreading chains across CPU cores
 - Per-route send levels in the interface
-- MIDI output, MIDI from plugins, OSC control: see
-  [docs/PARITY.md](docs/PARITY.md) for everything still to come, in order
+- Cue lists with groups, waits and fades, OSC control, hardware
+  controller maps: see [docs/PARITY.md](docs/PARITY.md) for everything
+  still to come, in order
 - Undo, session autosave and backups
 - Windows and Linux audio backends (the engine already builds there)
 

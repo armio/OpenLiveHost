@@ -222,11 +222,32 @@ sounding (note offs, and the sustain pedal lifted) through the new graph.
 *Stop all notes* does the same for every route and also sends *all notes
 off* and pedal up on every channel to each plugin a route plays.
 
+**Outputs and plugins.** A route can also send to a MIDI output port. The
+audio thread never calls the MIDI system: it queues what goes out (a
+second lock-free queue, `MidiOutput`) and a thread of `MidiOutputs` sends
+it to the ports about every millisecond. A route can take its MIDI from a
+plugin that sends MIDI (`PluginInstance::produces_midi`): what the plugin
+puts in its block's events goes through the routes after every chain is
+done, and reaches the plugins it plays in their next block. Routes that
+would bring a plugin's MIDI back to it are refused, and so are routes from
+an input to the output of the same name; a route from every input to an
+output skips the input named like it, so an IAC bus cannot feed itself.
+
+**MIDI mute.** A plugin or a chain can be MIDI muted. Its routes are then
+compiled as muted: they let through only what releases a note they started
+(note offs, and the sustain pedal let up), so held notes ring on and
+nothing new starts. Snapshots store MIDI mute, and the routes themselves,
+recalling each route that still exists unless the plugin it plays is kept
+out of recall.
+
 VST3 has events only for notes and polyphonic aftertouch. Controllers,
 channel aftertouch, pitch bend and program changes go through
 `IMidiMapping`: when the plugin is activated, it is asked which parameter
 each of them sets on each channel, and the processor turns them into
-changes of those parameters.
+changes of those parameters. What a VST3 plugin sends comes from its
+output event bus; an Audio Unit's from its MIDI output callback, which the
+unit calls while it renders and which collects into a buffer the
+processor owns, so nothing is allocated on the audio thread.
 
 ## The plugin abstraction
 

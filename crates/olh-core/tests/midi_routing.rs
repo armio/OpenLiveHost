@@ -861,3 +861,89 @@ fn midi_from_a_plugin_plays_other_plugins_and_outputs() {
         .iter()
         .all(|r| r.from.slot() != Some(echo) && r.to.slot() != Some(echo)));
 }
+
+#[test]
+fn snapshots_recall_the_midi_routes() {
+    let mut rig = Rig::new();
+    let piano = rig.add("test.synth", "Piano");
+    let organ = rig.add("test.synth", "Organ");
+    let to_piano = rig
+        .engine
+        .add_midi_route(port("Keys"), MidiDest::Plugin { slot: piano })
+        .unwrap();
+    let to_organ = rig
+        .engine
+        .add_midi_route(port("Keys"), MidiDest::Plugin { slot: organ })
+        .unwrap();
+    // Song 1: the piano. Song 2: the organ, an octave down.
+    rig.engine.set_midi_route_enabled(to_organ, false).unwrap();
+    let song1 = rig.engine.capture_snapshot("Song 1");
+    rig.engine.set_midi_route_enabled(to_piano, false).unwrap();
+    let mut route = rig.engine.midi_route(to_organ).unwrap().clone();
+    route.enabled = true;
+    route.transform.transpose = -12;
+    rig.engine.update_midi_route(route).unwrap();
+    let song2 = rig.engine.capture_snapshot("Song 2");
+
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+    rig.engine.recall_snapshot(song1).unwrap();
+    keys.send(&[0x90, 60, 100]);
+    keys.send(&[0x80, 60, 0]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x90, 60, 100], [0x80, 60, 0]]);
+    assert!(rig.heard("Organ").is_empty());
+
+    rig.engine.recall_snapshot(song2).unwrap();
+    keys.send(&[0x90, 60, 100]);
+    block(&mut rt);
+    assert!(rig.heard("Piano").is_empty());
+    assert_eq!(rig.heard("Organ"), [[0x90, 48, 100]]);
+
+    // A route to a snapshot-safe plugin is left alone.
+    rig.engine.set_slot_snapshot_safe(organ, true).unwrap();
+    rig.engine.recall_snapshot(song1).unwrap();
+    assert!(rig.engine.midi_route(to_organ).unwrap().enabled);
+    assert!(rig.engine.midi_route(to_piano).unwrap().enabled);
+    // Routes made after a snapshot, or removed since, are no trouble.
+    rig.engine.remove_midi_route(to_piano).unwrap();
+    rig.engine.recall_snapshot(song2).unwrap();
+    assert!(rig.engine.midi_route(to_piano).is_none());
+}
+
+#[test]
+fn midi_devices_can_be_named_and_replaced() {
+    let mut rig = Rig::new();
+    let piano = rig.add("test.synth", "Piano");
+    let id = rig
+        .engine
+        .add_midi_route(port("Keystation 49 MK3"), MidiDest::Plugin { slot: piano })
+        .unwrap();
+    rig.engine
+        .add_midi_route(port("Pads"), out_port("Keystation 49 MK3"))
+        .unwrap();
+    rig.engine
+        .set_midi_port_label("Keystation 49 MK3", " Keys ");
+    assert_eq!(rig.engine.midi_port_label("Keystation 49 MK3"), "Keys");
+    assert_eq!(rig.engine.midi_port_label("Pads"), "Pads");
+    let session = rig.engine.to_session();
+    assert_eq!(session.midi_port_labels["Keystation 49 MK3"], "Keys");
+
+    // The keyboard broke; the spare is called something else.
+    assert_eq!(rig.engine.move_midi_port("Keystation 49 MK3", "Spare"), 2);
+    assert_eq!(
+        rig.engine.midi_route(id).unwrap().from,
+        MidiSource::Port {
+            name: "Spare".into()
+        }
+    );
+    assert_eq!(rig.engine.midi_port_label("Spare"), "Keys");
+    // A route that would then loop stays where it was.
+    assert_eq!(rig.engine.move_midi_port("Pads", "Spare"), 0);
+
+    rig.engine.set_midi_port_label("Spare", "");
+    assert_eq!(rig.engine.midi_port_label("Spare"), "Spare");
+    let mut other = Rig::new();
+    other.engine.load_session(session);
+    assert_eq!(other.engine.midi_port_label("Keystation 49 MK3"), "Keys");
+}
