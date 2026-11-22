@@ -6,18 +6,19 @@ use eframe::egui::{
     self, Align, Align2, Button, CornerRadius, FontId, Label, Layout, Margin, Rect, RichText,
     ScrollArea, Sense, Stroke, Ui,
 };
+use olh_core::layout::{Shape, SlotCaps};
 use olh_core::{
     ControlTarget, HardwarePatch, PluginDescriptor, PluginFormat, SidechainPatch, SidechainSource,
-    SlotId, Widths,
 };
 
 use super::drag;
 use super::kit::{self, Icon, Kind, Led, Pill};
 use super::widgets::{self, GainModule, Power, GAIN_MODULE_HEIGHT};
 use super::{
-    channel_range_label, latency_is_high, latency_text, samples_text, sidechain_label, theme,
-    width_label, Action, ChainView, HardwareView, MeterBars, PluginBars, SlotView, UiState,
-    HIGH_LATENCY_MS,
+    channel_range_label, insert_refusal, latency_is_high, latency_text, new_plugin_caps,
+    samples_text, shape_label, shape_refusal, sidechain_label, stereo_point_refusal, theme,
+    width_label, Action, ChainView, HardwareView, MeterBars, PluginBars, Refusal, SlotView,
+    UiState, HIGH_LATENCY_MS, MONO_IN_HINT, NEW_PLUGIN,
 };
 
 /// Width of a strip's contents.
@@ -129,9 +130,14 @@ pub fn chains_panel(
         state.drop_target = None;
         return;
     }
-    let refusal = plugin_refusal(&carried, state.drop_target, chains);
     let copying = copying(ui, &carried);
-    drag::ghost(ui.ctx(), &carried, copying, refusal.as_deref());
+    let refusal = drop_refusal(&carried, state.drop_target, chains, copying);
+    drag::ghost(
+        ui.ctx(),
+        &carried,
+        copying,
+        refusal.as_ref().map(|r| r.reason.as_str()),
+    );
     if ui.input(|i| i.pointer.any_released()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
         if let Some(target) = state.drop_target.take() {
@@ -208,26 +214,53 @@ fn copying(ui: &Ui, carried: &drag::Carried) -> bool {
     matches!(carried, drag::Carried::Plugin { .. }) && ui.input(|i| i.modifiers.alt)
 }
 
-/// Why a carried plugin cannot be let go where it is over: *Stereo only ·
-/// Main has 8 channels*. Letting go there anyway is refused by the engine,
-/// which says so in the status bar.
-fn plugin_refusal(
+/// Why a carried plugin cannot be let go where it is over (*Saturn is
+/// stereo only, and the chain has 8 channels*). Letting go there anyway is
+/// refused by the engine, which says so in the status bar.
+fn drop_refusal(
     carried: &drag::Carried,
     target: Option<drag::DropTarget>,
     chains: &[ChainView],
-) -> Option<String> {
-    let (drag::Carried::Plugin { widths, .. }, Some(drag::DropTarget::Plugin { chain, .. })) =
-        (carried, target)
-    else {
+    copying: bool,
+) -> Option<Refusal> {
+    let Some(drag::DropTarget::Plugin { chain, gap }) = target else {
         return None;
     };
     let chain = chains.iter().find(|c| c.id == chain)?;
-    let reason = super::width_refusal(*widths, chain.channels)?;
-    Some(format!(
-        "{reason} · {} {}",
-        chain.name,
-        olh_core::plugin::chain_width_words(chain.channels)
-    ))
+    plugin_refusal(carried, chain, gap, copying)
+}
+
+/// Why a carried plugin cannot go into `gap` of `chain`.
+fn plugin_refusal(
+    carried: &drag::Carried,
+    chain: &ChainView,
+    gap: usize,
+    copying: bool,
+) -> Option<Refusal> {
+    let drag::Carried::Plugin {
+        slot,
+        name,
+        widths,
+        widens,
+    } = carried
+    else {
+        return None;
+    };
+    let from = chain.slots.iter().position(|s| s.id == *slot);
+    // A copy is a new plugin; a plugin moved within its chain is counted
+    // once it has been taken out.
+    let (id, index) = match (copying, from) {
+        (true, _) => (NEW_PLUGIN, gap),
+        (false, None) => (*slot, gap),
+        (false, Some(_)) => (*slot, drag::landing(from, gap)?),
+    };
+    let caps = SlotCaps {
+        id,
+        name: name.clone(),
+        widths: *widths,
+        widens: *widens,
+    };
+    insert_refusal(chain, &caps, Some(index))
 }
 
 /// The move that letting go of `carried` at `target` makes, if any.
@@ -281,14 +314,14 @@ fn empty(ui: &mut Ui, actions: &mut Vec<Action>) {
                     .show(ui)
                     .clicked()
                 {
-                    actions.push(Action::AddChain { channels: 2 });
+                    actions.push(Action::AddChain(Shape::even(2)));
                 }
                 if Pill::new("Add mono chain")
                     .min_width(160.0)
                     .show(ui)
                     .clicked()
                 {
-                    actions.push(Action::AddChain { channels: 1 });
+                    actions.push(Action::AddChain(Shape::even(1)));
                 }
             },
         );
@@ -353,12 +386,19 @@ fn strip(
                                     .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = SLOT_GAP;
                                         let meters = state.meters.get(&chain.id);
+                                        let stereo_at = chain.stereo_index();
                                         for (slot_index, slot) in chain.slots.iter().enumerate() {
+                                            if stereo_at == Some(slot_index) {
+                                                stereo_rule(ui, false);
+                                            }
                                             let bars = meters.and_then(|m| m.plugins.get(&slot.id));
                                             rows.push(slot_row(
                                                 ui, &strip, slot, slot_index, bars, hardware,
                                                 carried, actions,
                                             ));
+                                        }
+                                        if stereo_at == Some(chain.slots.len()) {
+                                            stereo_rule(ui, true);
                                         }
                                         add_plugin(ui, chain, plugins, state, actions);
                                         if matches!(carried, Some(drag::Carried::Plugin { .. })) {
@@ -394,24 +434,8 @@ fn strip(
         Some(drag::Carried::Chain { id, .. }) if *id == chain.id => {
             drag::paint_lifted(ui, response.rect, f32::from(theme::RADIUS_CARD));
         }
-        Some(drag::Carried::Plugin { slot, .. }) => {
-            let refused = super::width_refusal(
-                match carried {
-                    Some(drag::Carried::Plugin { widths, .. }) => *widths,
-                    _ => None,
-                },
-                chain.channels,
-            )
-            .is_some();
-            carry_over_plugins(
-                ui,
-                chain,
-                *slot,
-                (response.rect, list_rect),
-                &rows,
-                refused,
-                state,
-            );
+        Some(carried @ drag::Carried::Plugin { .. }) => {
+            carry_over_plugins(ui, chain, carried, (response.rect, list_rect), &rows, state);
         }
         _ => {}
     }
@@ -424,12 +448,15 @@ fn strip(
 fn carry_over_plugins(
     ui: &Ui,
     chain: &ChainView,
-    slot: SlotId,
+    carried: &drag::Carried,
     (strip_rect, list_rect): (Rect, Rect),
     rows: &[Rect],
-    refused: bool,
     state: &mut UiState,
 ) {
+    let drag::Carried::Plugin { slot, .. } = carried else {
+        return;
+    };
+    let slot = *slot;
     let Some(pointer) = ui.ctx().pointer_latest_pos() else {
         return;
     };
@@ -458,6 +485,7 @@ fn carry_over_plugins(
         chain: chain.id,
         gap,
     });
+    let refused = plugin_refusal(carried, chain, gap, copying).is_some();
     // The bar lies in the gap between two plugins, kept inside the list.
     let y = match (gap.checked_sub(1).and_then(|i| rows.get(i)), rows.get(gap)) {
         (Some(above), Some(below)) => (above.bottom() + below.top()) / 2.0,
@@ -473,6 +501,25 @@ fn carry_over_plugins(
         egui::pos2(list_rect.right() - inset, y),
         refused,
     );
+}
+
+/// Where a mono-in chain turns stereo: before a plugin, or after the last.
+fn stereo_rule(ui: &mut Ui, at_output: bool) {
+    let (text, hint) = if at_output {
+        (
+            "Stereo at the output",
+            "Every plugin runs mono; the signal is copied to both sides after the last one. \
+             Choose Stereo from here in a plugin's menu to turn stereo there instead.",
+        )
+    } else {
+        (
+            "Stereo from here",
+            "The plugins above run mono, this one and those below stereo. A plugin here that \
+             takes mono in and gives stereo out widens the signal itself; otherwise it is \
+             copied to both sides first.",
+        )
+    };
+    kit::labeled_rule(ui, text).on_hover_text(hint);
 }
 
 /// Scroll a list while something is held near its top or bottom.
@@ -592,7 +639,12 @@ fn facts(ui: &mut Ui, chain: &ChainView, state: &UiState) {
                 ));
             return;
         }
-        ui.label(kit::caption(width_label(chain.channels)));
+        ui.label(kit::caption(shape_label(chain.shape())))
+            .on_hover_text(if chain.shape().widens() {
+                MONO_IN_HINT
+            } else {
+                ""
+            });
         if chain.bypass {
             ui.label(kit::caption("·"));
             kit::led(ui, Led::Caution);
@@ -740,23 +792,47 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
     }
     ui.menu_button("Width", |ui| {
         kit::menu_spacing(ui);
-        for channels in [1, 2, 4, 6, 8] {
-            // A width one of its plugins cannot run at is not offered.
-            let refusal = (chain.channels != channels)
-                .then(|| super::width_change_refusal(chain, channels))
-                .flatten();
+        for shape in [
+            Shape::even(1),
+            Shape::even(2),
+            Shape::mono_in(2),
+            Shape::even(4),
+            Shape::even(6),
+            Shape::even(8),
+        ] {
+            // A shape one of its plugins cannot run in is not offered.
+            let current = chain.shape() == shape;
+            let refusal = (!current).then(|| shape_refusal(chain, shape)).flatten();
+            let label = if shape.widens() {
+                "MONO IN, STEREO OUT".to_string()
+            } else {
+                width_label(shape.output)
+            };
             let choice = ui
-                .add_enabled(
-                    refusal.is_none(),
-                    egui::Button::selectable(chain.channels == channels, width_label(channels)),
-                )
+                .add_enabled(refusal.is_none(), egui::Button::selectable(current, label))
                 .on_disabled_hover_text(refusal.unwrap_or_default());
+            let choice = if shape.widens() {
+                choice.on_hover_text(MONO_IN_HINT)
+            } else {
+                choice
+            };
             if choice.clicked() {
-                actions.push(Action::SetChainChannels(chain.id, channels));
+                actions.push(Action::SetChainShape(chain.id, shape));
                 ui.close();
             }
         }
     });
+    if chain.shape().widens() && chain.stereo_from.is_some() {
+        let refusal = stereo_point_refusal(chain, None);
+        let at_output = ui
+            .add_enabled(refusal.is_none(), Button::new("Stereo at the output"))
+            .on_hover_text("Every plugin runs mono; the signal turns stereo after the last one")
+            .on_disabled_hover_text(refusal.unwrap_or_default());
+        if at_output.clicked() {
+            actions.push(Action::SetStereoFrom(chain.id, None));
+            ui.close();
+        }
+    }
     ui.separator();
     if ui
         .add_enabled(strip.index > 0, Button::new("Move left"))
@@ -852,11 +928,11 @@ pub fn input_label(chain: &ChainView, chains: &[ChainView]) -> String {
     };
     match (chain.input, feeds) {
         (HardwarePatch::None, Some(feeds)) => feeds,
-        (HardwarePatch::None, None) => patch_label(HardwarePatch::None, chain.channels),
-        (hardware, None) => patch_label(hardware, chain.channels),
+        (HardwarePatch::None, None) => patch_label(HardwarePatch::None, chain.input_channels),
+        (hardware, None) => patch_label(hardware, chain.input_channels),
         (hardware, Some(_)) => format!(
             "{} + {}",
-            patch_label(hardware, chain.channels),
+            patch_label(hardware, chain.input_channels),
             match names.len() {
                 1 => names[0].to_string(),
                 n => format!("{n} chains"),
@@ -908,7 +984,7 @@ fn end_module(
     let chain = strip.chain;
     let meters = state.meters.get(&chain.id);
     let silent = MeterBars::default();
-    let (label, what, gain_db, patch, bars, hardware_channels) = match end {
+    let (label, what, gain_db, patch, bars, hardware_channels, channels) = match end {
         End::Input => (
             "IN",
             "input gain",
@@ -916,6 +992,7 @@ fn end_module(
             chain.input,
             meters.map_or(&silent, |m| &m.input),
             hardware.inputs,
+            chain.input_channels,
         ),
         End::Output => (
             "OUT",
@@ -924,6 +1001,7 @@ fn end_module(
             chain.output,
             meters.map_or(&silent, |m| &m.output),
             hardware.outputs,
+            chain.channels,
         ),
     };
     let name = format!("{} {what}", chain.name);
@@ -932,10 +1010,7 @@ fn end_module(
             input_label(chain, strip.chains),
             patch != HardwarePatch::None || !chain.fed_by.is_empty(),
         ),
-        End::Output => (
-            patch_label(patch, chain.channels),
-            patch != HardwarePatch::None,
-        ),
+        End::Output => (patch_label(patch, channels), patch != HardwarePatch::None),
     };
     ui.push_id((label, chain.id), |ui| {
         let response = widgets::gain_module(
@@ -946,7 +1021,7 @@ fn end_module(
                 gain_db,
                 patch: &text,
                 patched,
-                channels: chain.channels,
+                channels,
                 levels: &bars.level,
                 holds: &bars.hold,
             },
@@ -964,7 +1039,7 @@ fn end_module(
             }));
         }
         kit::menu(&response.patch, |ui| {
-            if let Some(first) = patch_menu(ui, end, patch, hardware_channels, chain.channels) {
+            if let Some(first) = patch_menu(ui, end, patch, hardware_channels, channels) {
                 actions.push(match end {
                     End::Input => Action::SetChainInput(chain.id, first),
                     End::Output => Action::SetChainOutput(chain.id, first),
@@ -1208,6 +1283,7 @@ fn slot_row(
                                 slot: slot.id,
                                 name: slot.name.clone(),
                                 widths: slot.widths,
+                                widens: slot.widens,
                             },
                         );
                     });
@@ -1467,6 +1543,28 @@ fn slot_menu(
         .changed()
     {
         actions.push(Action::SetBypass(slot.id, bypassed));
+    }
+    if chain.shape().widens() {
+        let here = chain.stereo_from == Some(slot.id);
+        let refusal = (!here)
+            .then(|| stereo_point_refusal(chain, Some(slot.id)))
+            .flatten();
+        let choice = ui
+            .add_enabled(
+                refusal.is_none(),
+                Button::selectable(here, "Stereo from here"),
+            )
+            .on_hover_text(
+                "Turn the chain stereo at this plugin: those above run mono, this one and \
+                 those below stereo",
+            )
+            .on_disabled_hover_text(refusal.unwrap_or_default());
+        if choice.clicked() {
+            if !here {
+                actions.push(Action::SetStereoFrom(chain.id, Some(slot.id)));
+            }
+            ui.close();
+        }
     }
     if slot.sidechain_inputs > 0 {
         ui.menu_button("Sidechain", |ui| {
@@ -1751,26 +1849,24 @@ fn add_plugin(
                         ui.add_space(4.0);
                         ui.label(kit::caption(vendor));
                         for plugin in list {
-                            // A plugin that cannot run at this chain's width
-                            // is shown, greyed, with what it takes instead.
-                            let refusal = super::width_refusal(plugin.widths, chain.channels);
+                            // A plugin that cannot go at the end of this
+                            // chain is shown, greyed, with what it takes.
+                            let refusal = insert_refusal(chain, &new_plugin_caps(plugin), None);
                             let row = ui
                                 .add_enabled(
                                     refusal.is_none(),
                                     Button::new(&plugin.name)
                                         .frame_when_inactive(false)
                                         .right_text(kit::hint(
-                                            refusal.as_deref().unwrap_or(plugin.format.label()),
+                                            refusal
+                                                .as_ref()
+                                                .map_or(plugin.format.label(), |r| &r.label),
                                         ))
                                         .min_size(egui::vec2(ui.available_width(), theme::TOUCH)),
                                 )
-                                .on_disabled_hover_text(format!(
-                                    "{} {}: {} {}",
-                                    plugin.name,
-                                    plugin.widths.map(Widths::sentence).unwrap_or_default(),
-                                    chain.name,
-                                    olh_core::plugin::chain_width_words(chain.channels)
-                                ));
+                                .on_disabled_hover_text(
+                                    refusal.map(|r| r.reason).unwrap_or_default(),
+                                );
                             if row.clicked() {
                                 actions.push(Action::AddPlugin(chain.id, plugin.clone()));
                                 ui.close();
@@ -1797,6 +1893,7 @@ mod tests {
             path: Default::default(),
             is_instrument: false,
             widths: None,
+            widens: None,
         }
     }
 
@@ -1841,6 +1938,7 @@ mod tests {
             channels: 2,
             chain_bypass: false,
             widths: None,
+            widens: None,
         };
         // Playing: the power symbol is lit, nothing is written under the
         // name, and its latency counts.
@@ -1928,6 +2026,8 @@ mod tests {
             id: ChainId(id),
             name: name.to_string(),
             channels: 2,
+            input_channels: 2,
+            stereo_from: None,
             input_gain_db: 0.0,
             output_gain_db: 0.0,
             mute: false,
@@ -1964,7 +2064,33 @@ mod tests {
             channels: 2,
             chain_bypass: false,
             widths: None,
+            widens: None,
         }
+    }
+
+    #[test]
+    fn a_plugin_carried_onto_a_mono_in_chain_is_checked_where_it_would_land() {
+        use olh_core::Widths;
+        let mut vox = chain(1, "Vox", &[]);
+        vox.input_channels = 1;
+        vox.slots = vec![slot(10, "Gate"), slot(11, "Verb")];
+        vox.slots[0].widths = Some(Widths::of([1]));
+        vox.slots[1].widths = Some(Widths::of([2]));
+        vox.stereo_from = Some(SlotId(11));
+        let carried = drag::Carried::Plugin {
+            slot: SlotId(10),
+            name: "Gate".into(),
+            widths: Some(Widths::of([1])),
+            widens: Some(false),
+        };
+        // Moved past the reverb (gap 2, landing at 1) the gate would be
+        // stereo; a copy of it there too.
+        assert!(plugin_refusal(&carried, &vox, 2, false).is_some());
+        assert!(plugin_refusal(&carried, &vox, 2, true).is_some());
+        // A copy before it is fine.
+        assert!(plugin_refusal(&carried, &vox, 0, true).is_none());
+        // Moved beside itself it stays put: nothing to refuse.
+        assert!(plugin_refusal(&carried, &vox, 1, false).is_none());
     }
 
     #[test]
@@ -1981,6 +2107,7 @@ mod tests {
             slot: SlotId(id),
             name: String::new(),
             widths: None,
+            widens: None,
         };
 
         // Main to the front; Vox to the end (counted once it is out).

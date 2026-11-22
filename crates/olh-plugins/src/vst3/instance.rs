@@ -75,6 +75,8 @@ pub struct Vst3Instance {
     active: bool,
     /// The chain widths it can run at, once worked out.
     widths: Option<Widths>,
+    /// Whether it takes one channel in and gives two out, once worked out.
+    widens: Option<bool>,
     editor: Option<Editor>,
     // Kept alive for as long as the plugin may call back into them.
     _handler: ComWrapper<ComponentHandler>,
@@ -172,6 +174,7 @@ impl Vst3Instance {
                 feedback: None,
                 active: false,
                 widths: None,
+                widens: None,
                 editor: None,
                 _handler: handler,
                 _host: host,
@@ -222,6 +225,18 @@ impl Vst3Instance {
     /// output, the other buses as they are, and check the plugin really
     /// took it. Only while it is not active.
     unsafe fn take_width(&self, channels: usize, sidechain: Option<(i32, usize)>) -> bool {
+        self.take_layout(channels, channels, sidechain)
+    }
+
+    /// Like [`take_width`](Self::take_width) with `inputs` channels on the
+    /// main input: one, for the plugin that widens a mono-in chain.
+    unsafe fn take_layout(
+        &self,
+        inputs: usize,
+        channels: usize,
+        sidechain: Option<(i32, usize)>,
+    ) -> bool {
+        let wanted_inputs = inputs;
         let input_buses = self.component.getBusCount(AUDIO, INPUT).max(0);
         let output_buses = self.component.getBusCount(AUDIO, OUTPUT).max(0);
         if output_buses == 0 {
@@ -231,7 +246,7 @@ impl Vst3Instance {
         let mut outputs = self.current_arrangements(OUTPUT, output_buses);
         let wanted = arrangement_for(channels);
         if let Some(main) = inputs.first_mut() {
-            *main = wanted;
+            *main = arrangement_for(wanted_inputs);
         }
         if let Some((index, key)) = sidechain {
             if let Some(slot) = inputs.get_mut(index as usize) {
@@ -252,7 +267,7 @@ impl Vst3Instance {
         // Some plugins say yes and keep a layout of their own.
         accepted
             && self.bus_channels(OUTPUT, 0) == channels
-            && (input_buses == 0 || self.bus_channels(INPUT, 0) == channels)
+            && (input_buses == 0 || self.bus_channels(INPUT, 0) == wanted_inputs)
     }
 
     /// The plugin's sidechain: its first auxiliary audio input, and the
@@ -320,15 +335,24 @@ impl PluginInstance for Vst3Instance {
             };
             // The chain's width on the main buses, or not at all: nothing is
             // summed, spread or passed around the plugin.
+            // In is one channel for the plugin that widens a mono-in chain.
             let key = sidechain.map(|index| (index, config.sidechain_channels));
-            if !self.take_width(config.channels, key) {
-                return Err(PluginError::Unsupported(format!(
-                    "it can't run with {} channels {}",
-                    config.channels,
-                    if input_buses > 0 { "in and out" } else { "out" }
-                )));
+            let wanted_inputs = config.input_channels.clamp(1, config.channels);
+            if !self.take_layout(wanted_inputs, config.channels, key) {
+                return Err(PluginError::Unsupported(
+                    match (input_buses > 0, wanted_inputs < config.channels) {
+                        (false, _) => format!("it can't run with {} channels out", config.channels),
+                        (true, false) => {
+                            format!("it can't run with {} channels in and out", config.channels)
+                        }
+                        (true, true) => format!(
+                            "it can't run with {} channel in and {} out",
+                            wanted_inputs, config.channels
+                        ),
+                    },
+                ));
             }
-            let main_inputs = if input_buses > 0 { config.channels } else { 0 };
+            let main_inputs = if input_buses > 0 { wanted_inputs } else { 0 };
             let main_outputs = config.channels;
 
             // The main buses are always on. The sidechain is on only while
@@ -414,6 +438,20 @@ impl PluginInstance for Vst3Instance {
         let widths = Widths::probe(|n| unsafe { self.take_width(n, None) });
         self.widths = Some(widths);
         Some(widths)
+    }
+
+    fn widens(&mut self) -> Option<bool> {
+        if self.widens.is_some() {
+            return self.widens;
+        }
+        if self.active {
+            return None;
+        }
+        // SAFETY: as for `channel_widths`.
+        let widens =
+            unsafe { self.component.getBusCount(AUDIO, INPUT) > 0 && self.take_layout(1, 2, None) };
+        self.widens = Some(widens);
+        Some(widens)
     }
 
     fn sidechain_channels(&mut self, _channels: usize) -> usize {

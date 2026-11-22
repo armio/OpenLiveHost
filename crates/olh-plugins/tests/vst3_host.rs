@@ -225,6 +225,7 @@ fn config(channels: usize) -> ActivateConfig {
         sample_rate: 48_000.0,
         max_block: BLOCK,
         channels,
+        input_channels: channels,
         sidechain_channels: 0,
     }
 }
@@ -494,6 +495,7 @@ fn a_plugin_runs_at_the_chain_width_or_not_at_all() {
             sample_rate: 96_000.0,
             max_block: 512,
             channels: 2,
+            input_channels: 2,
             sidechain_channels: 0,
         })
         .unwrap();
@@ -562,6 +564,7 @@ fn a_sidechain_reaches_the_plugin_only_while_it_is_switched_on() {
     // On, stereo: the plugin takes a stereo sidechain when asked.
     let keyed = ActivateConfig {
         sidechain_channels: 2,
+        input_channels: 2,
         ..config(2)
     };
     let mut processor = instance.activate(&keyed).unwrap();

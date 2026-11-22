@@ -13,11 +13,15 @@ use std::path::{Path, PathBuf};
 use olh_core::plugin::{PluginDescriptor, PluginFormat, Widths};
 use serde::{Deserialize, Serialize};
 
-/// The widths of every plugin asked so far.
+/// The widths of every plugin asked so far, and whether it takes one channel
+/// in and gives two out.
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub(crate) struct Cache {
     #[serde(default)]
     plugins: BTreeMap<String, Widths>,
+    /// Kept apart, so that files written before it still read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    widens: BTreeMap<String, bool>,
 }
 
 impl Cache {
@@ -55,6 +59,14 @@ impl Cache {
     pub fn insert(&mut self, plugin: &PluginDescriptor, widths: Widths) {
         self.plugins.insert(key(plugin), widths);
     }
+
+    pub fn get_widens(&self, plugin: &PluginDescriptor) -> Option<bool> {
+        self.widens.get(&key(plugin)).copied()
+    }
+
+    pub fn insert_widens(&mut self, plugin: &PluginDescriptor, widens: bool) {
+        self.widens.insert(key(plugin), widens);
+    }
 }
 
 /// The key of a plugin: an update is a different plugin as far as its
@@ -84,12 +96,17 @@ pub fn apply(plugins: &mut [PluginDescriptor]) {
 /// Like [`apply`], with a specific file.
 pub fn apply_from(file: &Path, plugins: &mut [PluginDescriptor]) {
     let cache = Cache::load(file);
-    for plugin in plugins.iter_mut().filter(|p| p.widths.is_none()) {
-        plugin.widths = cache.get(plugin);
+    for plugin in plugins.iter_mut() {
+        if plugin.widths.is_none() {
+            plugin.widths = cache.get(plugin);
+        }
+        if plugin.widens.is_none() {
+            plugin.widens = cache.get_widens(plugin);
+        }
     }
 }
 
-/// Keep the widths a loaded plugin gave, if it gave any and they are new.
+/// Keep what a loaded plugin said about its widths, if it said anything new.
 pub fn remember(plugin: &PluginDescriptor) {
     if let Some(file) = default_file() {
         remember_in(&file, plugin);
@@ -98,15 +115,23 @@ pub fn remember(plugin: &PluginDescriptor) {
 
 /// Like [`remember`], with a specific file.
 pub fn remember_in(file: &Path, plugin: &PluginDescriptor) {
-    let Some(widths) = plugin.widths else {
-        return;
-    };
     if plugin.format == PluginFormat::Builtin {
         return;
     }
     let mut cache = Cache::load(file);
-    if cache.get(plugin) != Some(widths) {
+    let mut changed = false;
+    if let Some(widths) = plugin.widths.filter(|w| cache.get(plugin) != Some(*w)) {
         cache.insert(plugin, widths);
+        changed = true;
+    }
+    if let Some(widens) = plugin
+        .widens
+        .filter(|w| cache.get_widens(plugin) != Some(*w))
+    {
+        cache.insert_widens(plugin, widens);
+        changed = true;
+    }
+    if changed {
         cache.save(file);
     }
 }
@@ -126,6 +151,7 @@ mod tests {
             path: PathBuf::new(),
             is_instrument: false,
             widths: None,
+            widens: None,
         }
     }
 
@@ -147,13 +173,16 @@ mod tests {
         let file = scratch("learn");
         let mut known = plugin("c", "3");
         known.widths = Some(Widths::of([1, 2]));
+        known.widens = Some(true);
         remember_in(&file, &known);
         // A launch fills them in without loading anything; an update is
         // not the same plugin.
         let mut listed = vec![plugin("c", "3"), plugin("c", "4")];
         apply_from(&file, &mut listed);
         assert_eq!(listed[0].widths, Some(Widths::of([1, 2])));
+        assert_eq!(listed[0].widens, Some(true));
         assert_eq!(listed[1].widths, None);
+        assert_eq!(listed[1].widens, None);
     }
 
     #[test]

@@ -24,6 +24,7 @@ fn apple(kind: &str, subtype: &str) -> PluginDescriptor {
         path: Default::default(),
         is_instrument: kind == "aumu",
         widths: None,
+        widens: None,
     }
 }
 
@@ -32,6 +33,7 @@ fn config(channels: usize) -> ActivateConfig {
         sample_rate: SAMPLE_RATE,
         max_block: BLOCK,
         channels,
+        input_channels: channels,
         sidechain_channels: 0,
     }
 }
@@ -302,6 +304,7 @@ fn units_can_be_reactivated_with_another_layout() {
                 sample_rate: rate,
                 max_block: BLOCK,
                 channels,
+                input_channels: channels,
                 sidechain_channels: 0,
             })
             .unwrap_or_else(|e| panic!("activate {channels} ch @ {rate}: {e}"));
@@ -381,6 +384,7 @@ fn a_second_input_bus_is_fed_as_the_sidechain() {
     for key_channels in [width, 1] {
         let keyed = ActivateConfig {
             sidechain_channels: key_channels,
+            input_channels: key_channels,
             ..config(2)
         };
         let mut processor = instance
@@ -421,6 +425,7 @@ fn asking_an_effect_for_a_sidechain_it_may_not_have_is_harmless() {
         // Asking for one anyway still renders.
         let keyed = ActivateConfig {
             sidechain_channels: 2,
+            input_channels: 2,
             ..config(2)
         };
         let mut processor = instance.activate(&keyed).expect("activate");

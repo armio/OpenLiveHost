@@ -70,6 +70,9 @@ pub struct PluginDescriptor {
     /// or when the plugin was last loaded. `None` until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widths: Option<Widths>,
+    /// Whether it can take one channel in and give two out, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widens: Option<bool>,
 }
 
 fn path_is_empty(path: &Path) -> bool {
@@ -307,10 +310,14 @@ pub struct ActivateConfig {
     pub sample_rate: f64,
     /// Largest block `process` will ever be called with.
     pub max_block: usize,
-    /// Channel count of the chain the plugin sits in. The plugin's main
-    /// input and output must both be this wide (its output, if it has no
-    /// input); an adapter that cannot set that up refuses to activate.
+    /// Channel count of the chain where the plugin sits: its main output
+    /// must be this wide; an adapter that cannot set that up refuses to
+    /// activate.
     pub channels: usize,
+    /// Channels of its main input: as many as `channels`, or one for a
+    /// plugin that widens a mono-in chain to stereo (see
+    /// [`crate::layout`]). A plugin with no input ignores it.
+    pub input_channels: usize,
     /// Channels of sidechain (key) signal the host will supply with every
     /// block, or 0 if nothing is connected to the plugin's sidechain. Never
     /// more than [`PluginInstance::sidechain_channels`] reported.
@@ -544,6 +551,13 @@ pub trait PluginInstance {
         None
     }
 
+    /// Whether it can take one channel in and give two out: the plugin that
+    /// widens a mono-in chain to stereo, then activated with one input
+    /// channel. `None` if that cannot be known before trying.
+    fn widens(&mut self) -> Option<bool> {
+        None
+    }
+
     fn params(&mut self) -> Vec<ParamInfo>;
 
     /// Current normalized value of a parameter.
@@ -618,22 +632,24 @@ pub struct PortBuffers {
 
 impl PortBuffers {
     /// Buffers for a plugin with `plugin_inputs` and `plugin_outputs` on its
-    /// main buses: each the chain's width, or no inputs at all. (A sidechain
-    /// key has inputs only.)
+    /// main buses: each the chain's width, no inputs at all, or one input
+    /// for the plugin that widens a mono-in chain. (A sidechain key has
+    /// inputs only.)
     pub fn new(plugin_inputs: usize, plugin_outputs: usize, max_block: usize) -> Self {
-        debug_assert!(plugin_inputs == 0 || plugin_outputs == 0 || plugin_inputs == plugin_outputs);
+        debug_assert!(plugin_inputs <= 1 || plugin_outputs == 0 || plugin_inputs == plugin_outputs);
         Self {
             inputs: AudioBuffer::new(plugin_inputs, max_block),
             outputs: AudioBuffer::new(plugin_outputs, max_block),
         }
     }
 
-    /// Copy the chain's channels to the plugin's inputs.
+    /// Copy the chain's channels to the plugin's inputs. A widening plugin's
+    /// one input gets the first channel, which holds the mono signal.
     pub fn load(&mut self, chain: &AudioBuffer) {
         let frames = chain.frames();
         self.inputs.set_frames(frames);
         self.outputs.set_frames(frames);
-        debug_assert!(self.inputs.channels() == 0 || self.inputs.channels() == chain.channels());
+        debug_assert!(self.inputs.channels() <= 1 || self.inputs.channels() == chain.channels());
         for ch in 0..self.inputs.channels().min(chain.channels()) {
             self.inputs
                 .channel_mut(ch)

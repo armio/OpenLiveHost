@@ -16,6 +16,7 @@ use crate::graph::{
     AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphSlot, History, MixSource,
     MixSourceKind, RtCommand, RtMessage, RtProcessor, SlotLayout, SlotShared,
 };
+use crate::layout::{self, Place, Shape, SlotCaps};
 use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
 use crate::parallel::Schedule;
@@ -119,6 +120,10 @@ pub struct Slot {
     /// The chain widths the plugin can run at, as it said when it was
     /// loaded; `None` if it could not say.
     widths: Option<Widths>,
+    /// Whether it can take one channel in and give two out, as it said.
+    widens: Option<bool>,
+    /// Where it is running in its chain (channels in and out), while it is.
+    place: Option<Place>,
 }
 
 impl Slot {
@@ -138,6 +143,8 @@ impl Slot {
             latency: 0,
             sidechain_inputs: 0,
             widths: None,
+            widens: None,
+            place: None,
         }
     }
 
@@ -147,7 +154,26 @@ impl Slot {
         if self.widths.is_some() {
             self.descriptor.widths = self.widths;
         }
+        self.widens = instance.widens();
+        if self.widens.is_some() {
+            self.descriptor.widens = self.widens;
+        }
         self.instance = Some(instance);
+    }
+
+    /// Whether it can take one channel in and give two out, if it said.
+    pub fn widens(&self) -> Option<bool> {
+        self.widens
+    }
+
+    /// What a layout plan needs to know about it.
+    pub fn caps(&self) -> SlotCaps {
+        SlotCaps {
+            id: self.id,
+            name: self.descriptor.name.clone(),
+            widths: self.widths,
+            widens: self.widens,
+        }
     }
 
     /// The chain widths the plugin can run at, if it said.
@@ -159,17 +185,6 @@ impl Slot {
     /// did not say (trying is then the only way to find out).
     pub fn fits(&self, channels: usize) -> bool {
         self.widths.is_none_or(|w| w.contains(channels))
-    }
-
-    /// Why the plugin is not running on a chain `channels` wide, if that is
-    /// the reason.
-    fn width_problem(&self, channels: usize) -> Option<String> {
-        let widths = self.widths.filter(|w| !w.contains(channels))?;
-        Some(format!(
-            "Not running: it {}, and this chain {}",
-            widths.sentence(),
-            chain_width_words(channels)
-        ))
     }
 
     pub fn id(&self) -> SlotId {
@@ -277,15 +292,12 @@ impl Slot {
         }
     }
 
-    /// Activate the plugin. `keyed` says whether anything is connected to
-    /// its sidechain: only then is it activated with one.
-    fn activate(&mut self, channels: usize, config: &AudioConfig, keyed: bool) {
+    /// Activate the plugin at its place in the chain (see
+    /// [`Chain::plan`]). `keyed` says whether anything is connected to its
+    /// sidechain: only then is it activated with one.
+    fn activate(&mut self, place: Place, config: &AudioConfig, keyed: bool) {
+        let channels = place.output;
         self.probe_sidechain(channels);
-        // A plugin only runs at the width of its chain.
-        if let Some(problem) = self.width_problem(channels) {
-            self.error = Some(problem);
-            return;
-        }
         let sidechain = if keyed { self.sidechain_inputs } else { 0 };
         let Some(instance) = self.instance.as_mut() else {
             return;
@@ -294,6 +306,7 @@ impl Slot {
             sample_rate: config.sample_rate,
             max_block: config.max_block,
             channels,
+            input_channels: place.input,
             sidechain_channels: sidechain,
         });
         match result {
@@ -314,6 +327,7 @@ impl Slot {
                 self.param_tx = Some(tx);
                 self.pending.clear();
                 self.error = None;
+                self.place = Some(place);
             }
             Err(err) => {
                 log::error!("activating {} failed: {err}", self.descriptor.name);
@@ -324,6 +338,7 @@ impl Slot {
 
     /// Deactivate immediately. Only valid when no graph references the slot.
     fn deactivate_now(&mut self) {
+        self.place = None;
         self.param_tx = None;
         self.pending.clear();
         let Some(mut shared) = self.shared.take() else {
@@ -349,7 +364,15 @@ impl Slot {
 pub struct Chain {
     id: ChainId,
     name: String,
+    /// Channels of its output, and of its plugins (from the stereo point on,
+    /// for a mono-in chain).
     channels: usize,
+    /// Channels of its input: as many, or one for a mono in, stereo out
+    /// chain (see [`crate::layout`]).
+    input_channels: usize,
+    /// Where a mono-in chain becomes as wide as its output: at this plugin,
+    /// or at its output (`None`).
+    stereo_from: Option<SlotId>,
     input_gain_db: f32,
     output_gain_db: f32,
     mute: bool,
@@ -370,6 +393,57 @@ impl Chain {
 
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Channels of its input: as many as its width, or one when it is mono
+    /// in, stereo out.
+    pub fn input_channels(&self) -> usize {
+        self.input_channels
+    }
+
+    pub fn shape(&self) -> Shape {
+        Shape {
+            input: self.input_channels,
+            output: self.channels,
+        }
+    }
+
+    /// Where a mono-in chain becomes as wide as its output: at this plugin,
+    /// or at its output (`None`). Always `None` for any other chain.
+    pub fn stereo_from(&self) -> Option<SlotId> {
+        self.stereo_from.filter(|_| self.shape().widens())
+    }
+
+    fn caps(&self) -> Vec<SlotCaps> {
+        self.slots.iter().map(Slot::caps).collect()
+    }
+
+    /// Where each plugin runs (channels in and out), in order, or why it
+    /// cannot run there.
+    pub fn plan(&self) -> Vec<Result<Place, String>> {
+        layout::plan(&self.caps(), self.shape(), self.stereo_from())
+    }
+
+    /// Activate the plugin at `index` at its place in the plan, or note why
+    /// it cannot run there.
+    fn activate_slot(&mut self, index: usize, config: &AudioConfig, keyed: bool) {
+        let place = self.plan().swap_remove(index);
+        let slot = &mut self.slots[index];
+        match place {
+            Ok(place) => slot.activate(place, config, keyed),
+            Err(problem) => {
+                slot.probe_sidechain(self.channels);
+                slot.error = Some(format!("Not running: it {problem}"));
+            }
+        }
+    }
+
+    /// The channels a plugin at `index` has: its output's.
+    fn width_at(&self, index: usize) -> usize {
+        match self.plan().get(index) {
+            Some(Ok(place)) => place.output,
+            _ => self.channels,
+        }
     }
 
     /// Gain applied before the first plugin, in dB.
@@ -414,6 +488,7 @@ impl Chain {
     fn make_shared(&mut self, config: &AudioConfig) {
         self.shared = Some(ChainShared::new(
             self.channels,
+            self.input_channels,
             config.max_block,
             chain_gain(self.input_gain_db),
             chain_gain(self.output_gain_db),
@@ -678,9 +753,9 @@ impl Engine {
         let keyed = self.keyed_slots();
         for chain in &mut self.chains {
             chain.make_shared(&config);
-            let channels = chain.channels;
-            for slot in &mut chain.slots {
-                slot.activate(channels, &config, keyed.contains(&slot.id));
+            for index in 0..chain.slots.len() {
+                let keyed = keyed.contains(&chain.slots[index].id);
+                chain.activate_slot(index, &config, keyed);
             }
         }
         let (command_tx, command_rx) = RingBuffer::new(16);
@@ -1046,6 +1121,8 @@ impl Engine {
             id,
             name: name.into(),
             channels: channels.clamp(1, MAX_CHAIN_CHANNELS),
+            input_channels: channels.clamp(1, MAX_CHAIN_CHANNELS),
+            stereo_from: None,
             input_gain_db: 0.0,
             output_gain_db: 0.0,
             mute: false,
@@ -1182,13 +1259,42 @@ impl Engine {
     /// Change the width of a chain. Its plugins are restarted with the new
     /// channel count and routes to channels that no longer exist are removed.
     pub fn set_chain_channels(&mut self, id: ChainId, channels: usize) -> Result<(), EngineError> {
+        self.set_chain_shape(id, Shape::even(channels))
+    }
+
+    /// Make a chain as wide in as out (`Shape::even`), or one channel in and
+    /// wider out (`Shape::mono_in`). Refused if a plugin on it could not run
+    /// at its place in the new shape, naming the plugin. A chain made mono
+    /// in from as wide in as out becomes wide at its first plugin, so every
+    /// plugin keeps its width.
+    pub fn set_chain_shape(&mut self, id: ChainId, shape: Shape) -> Result<(), EngineError> {
         let index = self.chain_index(id)?;
-        let channels = channels.clamp(1, MAX_CHAIN_CHANNELS);
-        if self.chains[index].channels == channels {
+        let channels = shape.output.clamp(1, MAX_CHAIN_CHANNELS);
+        let input = if shape.input < channels { 1 } else { channels };
+        let shape = Shape {
+            input,
+            output: channels,
+        };
+        let chain = &self.chains[index];
+        if chain.shape() == shape {
             return Ok(());
         }
-        // Every plugin on it has to be able to run at the new width.
-        if let Some(problem) = Self::width_change_problem(&self.chains[index], channels) {
+        let stereo_from = if !shape.widens() {
+            None
+        } else if chain.shape().widens() {
+            chain.stereo_from
+        } else {
+            chain.slots.first().map(|s| s.id)
+        };
+        // Every plugin on it has to be able to run at its place.
+        let problem = if shape.widens() {
+            let caps = chain.caps();
+            layout::first_problem(&caps, &layout::plan(&caps, shape, stereo_from))
+                .map(|p| format!("{} can't be mono in, stereo out: {p}.", chain.name))
+        } else {
+            Self::width_change_problem(chain, channels)
+        };
+        if let Some(problem) = problem {
             return Err(EngineError::Width(problem));
         }
         let config = self.config;
@@ -1197,16 +1303,20 @@ impl Engine {
             Self::take_out_of_graph(slot, &mut self.retired);
         }
         chain.channels = channels;
-        // A plugin's sidechain may be narrower on the new width.
+        chain.input_channels = input;
+        chain.stereo_from = stereo_from;
+        // A plugin's sidechain may be narrower at its new width.
         let mut sidechains: Vec<(SlotId, u32)> = Vec::new();
-        for slot in &mut chain.slots {
-            slot.probe_sidechain(channels);
+        for slot_index in 0..chain.slots.len() {
+            let width = chain.width_at(slot_index);
+            let slot = &mut chain.slots[slot_index];
+            slot.probe_sidechain(width);
             sidechains.push((slot.id, slot.sidechain_inputs as u32));
         }
-        let limit = channels as u32;
+        let (outputs, inputs) = (channels as u32, input as u32);
         self.routes.retain(|r| {
-            !matches!(r.from, Source::Chain { chain, channel } if chain == id && channel >= limit)
-                && !matches!(r.to, Dest::Chain { chain, channel } if chain == id && channel >= limit)
+            !matches!(r.from, Source::Chain { chain, channel } if chain == id && channel >= outputs)
+                && !matches!(r.to, Dest::Chain { chain, channel } if chain == id && channel >= inputs)
                 && !matches!(
                     r.to,
                     Dest::Sidechain { slot, channel }
@@ -1217,9 +1327,11 @@ impl Engine {
         let chain = &mut self.chains[index];
         if let Some(config) = config {
             chain.make_shared(&config);
-            for slot in &mut chain.slots {
+            for slot_index in 0..chain.slots.len() {
+                let slot = &chain.slots[slot_index];
                 if !slot.restarting && slot.shared.is_none() {
-                    slot.activate(channels, &config, keyed.contains(&slot.id));
+                    let keyed = keyed.contains(&slot.id);
+                    chain.activate_slot(slot_index, &config, keyed);
                 }
             }
         }
@@ -1227,6 +1339,70 @@ impl Engine {
         self.modified = true;
         self.commit();
         Ok(())
+    }
+
+    /// Move the stereo point of a mono-in chain: to a plugin of it, or to
+    /// its output (`None`). Refused if a plugin could not run at its new
+    /// place.
+    pub fn set_stereo_from(
+        &mut self,
+        id: ChainId,
+        stereo_from: Option<SlotId>,
+    ) -> Result<(), EngineError> {
+        let index = self.chain_index(id)?;
+        let chain = &self.chains[index];
+        if !chain.shape().widens() {
+            return Err(EngineError::Width(format!(
+                "{} is as wide in as out: it has no stereo point",
+                chain.name
+            )));
+        }
+        if let Some(slot) = stereo_from {
+            if !chain.slots.iter().any(|s| s.id == slot) {
+                return Err(EngineError::NoSuchSlot(slot));
+            }
+        }
+        if chain.stereo_from == stereo_from {
+            return Ok(());
+        }
+        let caps = chain.caps();
+        let plan = layout::plan(&caps, chain.shape(), stereo_from);
+        if let Some(problem) = layout::first_problem(&caps, &plan) {
+            return Err(EngineError::Width(format!("{problem}.")));
+        }
+        self.reshape_chain(index, |chain| chain.stereo_from = stereo_from);
+        Ok(())
+    }
+
+    /// Change a chain in a way that may move its plugins' places: take them
+    /// out of the audio path, apply `change`, and run each again at its new
+    /// place.
+    fn reshape_chain(&mut self, index: usize, change: impl FnOnce(&mut Chain)) {
+        let config = self.config;
+        let before = self.chains[index].plan();
+        change(&mut self.chains[index]);
+        let chain = &mut self.chains[index];
+        let after = chain.plan();
+        // Only the plugins whose place changed are restarted.
+        for (position, slot) in chain.slots.iter_mut().enumerate() {
+            if before.get(position) != after.get(position) {
+                Self::take_out_of_graph(slot, &mut self.retired);
+            }
+        }
+        let keyed = self.keyed_slots();
+        if let Some(config) = config {
+            let chain = &mut self.chains[index];
+            for slot_index in 0..chain.slots.len() {
+                let slot = &chain.slots[slot_index];
+                if !slot.restarting && slot.shared.is_none() {
+                    let keyed = keyed.contains(&slot.id);
+                    chain.activate_slot(slot_index, &config, keyed);
+                }
+            }
+        }
+        self.sync_sidechains();
+        self.modified = true;
+        self.commit();
     }
 
     /// Why `chain` cannot become `channels` wide, if a plugin on it cannot
@@ -1318,34 +1494,89 @@ impl Engine {
         let id = SlotId(self.alloc_id());
         let mut slot = Slot::new(id, instance.descriptor().clone());
         slot.set_instance(instance);
-        let channels = self.chains[ci].channels;
-        // A plugin only goes on a chain it can run at the width of.
-        if let Some(widths) = slot.widths.filter(|w| !w.contains(channels)) {
-            return Err(EngineError::Width(format!(
-                "{} {}: it can't go on {}, which {}.",
-                slot.descriptor.name,
-                widths.sentence(),
-                self.chains[ci].name,
-                chain_width_words(channels)
-            )));
-        }
-        slot.probe_sidechain(channels);
-        if let Some(config) = self.config {
-            // Nothing can be connected to a new plugin's sidechain yet.
-            slot.activate(channels, &config, false);
-        }
-        let slots = &mut self.chains[ci].slots;
-        let index = index.unwrap_or(slots.len()).min(slots.len());
-        slots.insert(index, slot);
+        let target = &self.chains[ci];
+        let index = index.unwrap_or(target.slots.len()).min(target.slots.len());
+        // A plugin only goes where it can run at the width of its place.
+        let point = Self::plan_insert(target, &slot.caps(), index).map_err(EngineError::Width)?;
+        let chain = &mut self.chains[ci];
+        chain.slots.insert(index, slot);
+        chain.stereo_from = point;
+        // How wide its sidechain is depends on its width there.
+        let width = chain.width_at(index);
+        chain.slots[index].probe_sidechain(width);
+        self.settle_chain(ci);
         self.modified = true;
         self.commit();
         Ok(id)
     }
 
+    /// Where the stereo point of `chain` is once `caps` is put at `index`,
+    /// or why it can't go there (see [`layout::check_insert`]).
+    fn plan_insert(chain: &Chain, caps: &SlotCaps, index: usize) -> Result<Option<SlotId>, String> {
+        let shape = chain.shape();
+        layout::check_insert(&chain.caps(), shape, chain.stereo_from(), caps, index).map_err(
+            // The plain words of an even chain; a mono-in chain says where.
+            |misfit| match (shape.widens(), misfit.id == caps.id, caps.widths) {
+                (false, true, Some(widths)) => format!(
+                    "{} {}: it can't go on {}, which {}.",
+                    caps.name,
+                    widths.sentence(),
+                    chain.name,
+                    chain_width_words(shape.output)
+                ),
+                _ => format!(
+                    "{} can't go there on {}: {} {}.",
+                    caps.name, chain.name, misfit.name, misfit.problem
+                ),
+            },
+        )
+    }
+
+    /// Bring a chain's plugins in line with its plan: a plugin running at a
+    /// place it no longer has is restarted at its new one (or stopped, with
+    /// the reason, if it cannot run there), and one not running is started.
+    fn settle_chain(&mut self, ci: usize) {
+        let Some(config) = self.config else {
+            // Not running: only the reasons are kept up to date.
+            let plan = self.chains[ci].plan();
+            for (slot, place) in self.chains[ci].slots.iter_mut().zip(plan) {
+                if slot.instance.is_some() {
+                    slot.error = place
+                        .err()
+                        .map(|problem| format!("Not running: it {problem}"));
+                }
+            }
+            return;
+        };
+        let keyed = self.keyed_slots();
+        let plan = self.chains[ci].plan();
+        for (index, place) in plan.into_iter().enumerate() {
+            let chain = &mut self.chains[ci];
+            let slot = &mut chain.slots[index];
+            if slot.restarting {
+                // Started again once the audio thread lets go, at its place
+                // then.
+                continue;
+            }
+            match (slot.shared.is_some(), place) {
+                (true, Ok(place)) if slot.place == Some(place) => {}
+                (true, _) => Self::take_out_of_graph(slot, &mut self.retired),
+                (false, _) => {
+                    let keyed = keyed.contains(&slot.id);
+                    chain.activate_slot(index, &config, keyed);
+                }
+            }
+        }
+    }
+
     pub fn remove_plugin(&mut self, id: SlotId) -> Result<(), EngineError> {
         let (ci, si) = self.slot_pos(id)?;
-        let slot = self.chains[ci].slots.remove(si);
+        let chain = &mut self.chains[ci];
+        // The stereo point passes to the plugin after it.
+        chain.stereo_from = layout::point_after_remove(&chain.caps(), chain.stereo_from, id);
+        let slot = chain.slots.remove(si);
         self.retire_slot(slot);
+        self.settle_chain(ci);
         self.routes
             .retain(|r| !matches!(r.to, Dest::Sidechain { slot, .. } if slot == id));
         self.mappings.retain(|m| {
@@ -1368,18 +1599,6 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let (ci, si) = self.slot_pos(id)?;
         let to_ci = self.chain_index(to_chain)?;
-        // It only goes on a chain it can run at the width of.
-        let channels = self.chains[to_ci].channels;
-        let slot = &self.chains[ci].slots[si];
-        if let Some(widths) = slot.widths.filter(|w| !w.contains(channels)) {
-            return Err(EngineError::Width(format!(
-                "{} {}: it can't go on {}, which {}.",
-                slot.descriptor.name,
-                widths.sentence(),
-                self.chains[to_ci].name,
-                chain_width_words(channels)
-            )));
-        }
         if ci != to_ci {
             // Its sidechain must not end up fed, directly or through other
             // chains, by the chain it is moving into.
@@ -1397,27 +1616,34 @@ impl Engine {
                 ));
             }
         }
-        let keyed = self.is_keyed(id);
-        let mut slot = self.chains[ci].slots.remove(si);
-        let channels = self.chains[to_ci].channels;
-        if self.chains[ci].channels != channels {
-            // Different width: the plugin has to be re-activated, and its
-            // sidechain may be narrower there.
-            Self::take_out_of_graph(&mut slot, &mut self.retired);
-            slot.probe_sidechain(channels);
-            let width = slot.sidechain_inputs as u32;
-            self.routes.retain(|r| {
-                !matches!(r.to, Dest::Sidechain { slot, channel } if slot == id && channel >= width)
-            });
-            if let (Some(config), false, true) =
-                (self.config, slot.restarting, slot.shared.is_none())
-            {
-                slot.activate(channels, &config, keyed);
-            }
+        // It only goes where it can run at the width of its place. Within
+        // its own chain, a plugin that is the stereo point stays it.
+        let moving = self.chains[ci].slots[si].caps();
+        let point = Self::plan_insert(&self.chains[to_ci], &moving, to_index)
+            .map_err(EngineError::Width)?;
+
+        let source = &mut self.chains[ci];
+        if ci != to_ci {
+            source.stereo_from = layout::point_after_remove(&source.caps(), source.stereo_from, id);
         }
-        let slots = &mut self.chains[to_ci].slots;
-        let to_index = to_index.min(slots.len());
-        slots.insert(to_index, slot);
+        let slot = source.slots.remove(si);
+        let target = &mut self.chains[to_ci];
+        let to_index = to_index.min(target.slots.len());
+        target.slots.insert(to_index, slot);
+        target.stereo_from = point;
+        self.settle_chain(to_ci);
+        if ci != to_ci {
+            self.settle_chain(ci);
+        }
+        // Its sidechain may be narrower at its new width.
+        let (ti, index) = self.slot_pos(id)?;
+        let width = self.chains[ti].width_at(index);
+        let slot = &mut self.chains[ti].slots[index];
+        slot.probe_sidechain(width);
+        let keys = slot.sidechain_inputs as u32;
+        self.routes.retain(
+            |r| !matches!(r.to, Dest::Sidechain { slot, channel } if slot == id && channel >= keys),
+        );
         self.sync_sidechains();
         self.modified = true;
         self.commit();
@@ -1436,17 +1662,12 @@ impl Engine {
     ) -> Result<SlotId, EngineError> {
         let (ci, si) = self.slot_pos(id)?;
         let to_ci = self.chain_index(to_chain)?;
-        let channels = self.chains[to_ci].channels;
-        let to_name = self.chains[to_ci].name.clone();
+        // Like a move: only where it can run at the width of its place.
+        let target = &self.chains[to_ci];
+        let mut caps = self.chains[ci].slots[si].caps();
+        caps.id = SlotId(u64::MAX);
+        let point = Self::plan_insert(target, &caps, to_index).map_err(EngineError::Width)?;
         let source = &mut self.chains[ci].slots[si];
-        if let Some(widths) = source.widths.filter(|w| !w.contains(channels)) {
-            return Err(EngineError::Width(format!(
-                "{} {}: it can't go on {to_name}, which {}.",
-                source.descriptor.name,
-                widths.sentence(),
-                chain_width_words(channels)
-            )));
-        }
         let Some(instance) = source.instance.as_mut() else {
             return Err(EngineError::PluginMissing);
         };
@@ -1461,7 +1682,6 @@ impl Engine {
         slot.set_instance(instance);
         slot.bypass = bypass;
         slot.snapshot_safe = snapshot_safe;
-        slot.probe_sidechain(channels);
         let keys: Vec<Route> = self
             .routes
             .iter()
@@ -1478,19 +1698,21 @@ impl Engine {
             .collect();
 
         self.begin_batch();
-        let slots = &mut self.chains[to_ci].slots;
-        let index = to_index.min(slots.len());
-        slots.insert(index, slot);
+        let target = &mut self.chains[to_ci];
+        let index = to_index.min(target.slots.len());
+        target.slots.insert(index, slot);
+        // The plan was made for a stand-in id; the stereo point it moved
+        // to is the copy.
+        target.stereo_from = point.map(|p| if p == SlotId(u64::MAX) { copy } else { p });
+        let width = target.width_at(index);
+        target.slots[index].probe_sidechain(width);
         // Its key comes along unless it would now feed back on itself.
         for route in keys {
             if self.validate_route(&route).is_ok() {
                 self.routes.push(route);
             }
         }
-        let keyed = self.is_keyed(copy);
-        if let Some(config) = self.config {
-            self.chains[to_ci].slots[index].activate(channels, &config, keyed);
-        }
+        self.settle_chain(to_ci);
         self.modified = true;
         self.commit_needed = true;
         self.end_batch();
@@ -1519,14 +1741,14 @@ impl Engine {
     /// The chain keeps passing audio around it in the meantime.
     pub fn restart_plugin(&mut self, id: SlotId) -> Result<(), EngineError> {
         let (ci, si) = self.slot_pos(id)?;
-        let channels = self.chains[ci].channels;
         let config = self.config;
         let keyed = self.is_keyed(id);
-        let slot = &mut self.chains[ci].slots[si];
+        let chain = &mut self.chains[ci];
+        let slot = &mut chain.slots[si];
         Self::take_out_of_graph(slot, &mut self.retired);
         if let (Some(config), false, true) = (config, slot.restarting, slot.shared.is_none()) {
             // It was not active (earlier activation failed): just try again.
-            slot.activate(channels, &config, keyed);
+            chain.activate_slot(si, &config, keyed);
         }
         self.commit();
         Ok(())
@@ -1535,6 +1757,7 @@ impl Engine {
     /// Detach an active slot from the audio path; it is re-activated by
     /// `finish_retired` once the audio thread has released it.
     fn take_out_of_graph(slot: &mut Slot, retired: &mut Vec<Retired>) {
+        slot.place = None;
         if let Some(shared) = slot.shared.take() {
             slot.param_tx = None;
             slot.pending.clear();
@@ -1593,15 +1816,16 @@ impl Engine {
                     let Ok((ci, si)) = self.slot_pos(entry.slot) else {
                         continue;
                     };
-                    let channels = self.chains[ci].channels;
                     let keyed = self.is_keyed(entry.slot);
-                    let slot = &mut self.chains[ci].slots[si];
+                    let chain = &mut self.chains[ci];
+                    let slot = &mut chain.slots[si];
                     if let (Some(processor), Some(instance)) = (processor, slot.instance.as_mut()) {
                         instance.deactivate(processor);
                     }
                     slot.restarting = false;
                     if let (true, Some(config)) = (reactivate, self.config) {
-                        slot.activate(channels, &config, keyed);
+                        // At its place now, which may have changed meanwhile.
+                        chain.activate_slot(si, &config, keyed);
                         self.events
                             .push(EngineEvent::PluginRestarted { slot: entry.slot });
                         changed = true;
@@ -1689,11 +1913,14 @@ impl Engine {
     }
 
     fn validate_route(&self, route: &Route) -> Result<(), EngineError> {
-        let check = |chain: ChainId, channel: u32| -> Result<(), EngineError> {
+        // A chain's output is its width; its input may be narrower (mono
+        // in, stereo out).
+        let check = |chain: ChainId, channel: u32, input: bool| -> Result<(), EngineError> {
             let c = self.chain(chain).ok_or_else(|| {
                 EngineError::InvalidRoute(format!("chain {chain} does not exist"))
             })?;
-            if channel as usize >= c.channels {
+            let channels = if input { c.input_channels } else { c.channels };
+            if channel as usize >= channels {
                 return Err(EngineError::InvalidRoute(format!(
                     "{} has no channel {}",
                     c.name,
@@ -1703,11 +1930,11 @@ impl Engine {
             Ok(())
         };
         if let Source::Chain { chain, channel } = route.from {
-            check(chain, channel)?;
+            check(chain, channel, false)?;
         }
         match route.to {
             Dest::Hardware { .. } => {}
-            Dest::Chain { chain, channel } => check(chain, channel)?,
+            Dest::Chain { chain, channel } => check(chain, channel, true)?,
             Dest::Sidechain { slot, channel } => {
                 let target = self.slot(slot).ok_or_else(|| {
                     EngineError::InvalidRoute(format!("plugin {slot} does not exist"))
@@ -1786,8 +2013,8 @@ impl Engine {
         let keyed = self.keyed_slots();
         let config = self.config;
         for chain in &mut self.chains {
-            let channels = chain.channels;
-            for slot in &mut chain.slots {
+            for index in 0..chain.slots.len() {
+                let slot = &mut chain.slots[index];
                 let wanted = keyed.contains(&slot.id) && slot.sidechain_inputs > 0;
                 if slot.restarting || wanted == (slot.sidechain_width() > 0) {
                     continue;
@@ -1797,7 +2024,7 @@ impl Engine {
                     // buses once the audio thread has let go of it.
                     (true, _) => Self::take_out_of_graph(slot, &mut self.retired),
                     (false, Some(config)) if slot.error.is_some() => {
-                        slot.activate(channels, &config, wanted);
+                        chain.activate_slot(index, &config, wanted);
                     }
                     _ => {}
                 }
@@ -1985,7 +2212,7 @@ impl Engine {
     /// disconnects it from hardware inputs.
     pub fn set_chain_input(&mut self, id: ChainId, first: Option<u32>) -> Result<(), EngineError> {
         let index = self.chain_index(id)?;
-        let channels = self.chains[index].channels as u32;
+        let channels = self.chains[index].input_channels as u32;
         self.routes.retain(|r| {
             !(matches!(r.from, Source::Hardware { .. })
                 && matches!(r.to, Dest::Chain { chain, .. } if chain == id))
@@ -2066,7 +2293,7 @@ impl Engine {
         };
         self.routes.retain(|r| !feeds(r));
         if on {
-            let width = self.chains[into_index].channels;
+            let width = self.chains[into_index].input_channels;
             let routes = self.chain_routes(from, width, |channel| Dest::Chain {
                 chain: into,
                 channel: channel as u32,
@@ -2112,7 +2339,7 @@ impl Engine {
                 _ => None,
             })
             .collect();
-        classify_patch(pairs, chain.channels as u32)
+        classify_patch(pairs, chain.input_channels as u32)
     }
 
     /// How a chain's outputs are patched to hardware.
@@ -2275,12 +2502,12 @@ impl Engine {
             let Some(shared) = chain.shared.clone() else {
                 continue;
             };
-            let mut inputs = vec![Vec::new(); chain.channels];
+            let mut inputs = vec![Vec::new(); chain.input_channels];
             for route in &self.routes {
                 let Dest::Chain { chain: to, channel } = route.to else {
                     continue;
                 };
-                if to != chain.id || channel as usize >= chain.channels {
+                if to != chain.id || channel as usize >= chain.input_channels {
                     continue;
                 }
                 if let Some(kind) = resolve(route.from, &position, &chains) {
@@ -2309,10 +2536,21 @@ impl Engine {
                     Some(GraphSlot { shared, sidechain })
                 })
                 .collect();
+            // The plugins running before a mono-in chain's stereo point.
+            let point = match chain.stereo_from() {
+                Some(id) => chain.slots.iter().position(|s| s.id == id),
+                None => None,
+            }
+            .unwrap_or(chain.slots.len());
+            let mono_slots = chain.slots[..point]
+                .iter()
+                .filter(|s| s.shared.is_some())
+                .count();
             position.insert(chain.id, chains.len());
             chains.push(GraphChain {
                 shared,
                 slots,
+                mono_slots,
                 inputs,
                 history: history_index.get(&SourceKey::Chain(chain.id)).copied(),
             });
@@ -2822,6 +3060,11 @@ impl Engine {
             id: chain.id,
             name: chain.name.clone(),
             channels: chain.channels as u32,
+            input_channels: chain
+                .shape()
+                .widens()
+                .then_some(chain.input_channels as u32),
+            stereo_from: chain.stereo_from(),
             input_gain_db: chain.input_gain_db,
             output_gain_db: chain.output_gain_db,
             mute: chain.mute,
@@ -2880,10 +3123,18 @@ impl Engine {
         keyed: &HashSet<SlotId>,
         warnings: &mut Vec<String>,
     ) -> Chain {
+        let channels = (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS);
+        // As wide in as out, or mono in.
+        let input_channels = match cs.input_channels {
+            Some(1) if channels > 1 => 1,
+            _ => channels,
+        };
         let mut chain = Chain {
             id: cs.id,
             name: cs.name,
-            channels: (cs.channels as usize).clamp(1, MAX_CHAIN_CHANNELS),
+            channels,
+            input_channels,
+            stereo_from: cs.stereo_from,
             input_gain_db: if cs.input_gain_db.is_finite() {
                 clamp_gain_db(cs.input_gain_db)
             } else {
@@ -2918,25 +3169,6 @@ impl Engine {
                         }
                     }
                     slot.set_instance(instance);
-                    slot.probe_sidechain(chain.channels);
-                    // On a chain it cannot run at the width of, it stays in
-                    // the session, not running, and says why.
-                    if let Some(widths) = slot.widths.filter(|w| !w.contains(chain.channels)) {
-                        warnings.push(format!(
-                            "{} on {} is not running: it {}, and {} {}",
-                            ss.plugin.name,
-                            chain.name,
-                            widths.sentence(),
-                            chain.name,
-                            chain_width_words(chain.channels)
-                        ));
-                        slot.error = slot.width_problem(chain.channels);
-                    } else if let Some(config) = self.config {
-                        slot.activate(chain.channels, &config, keyed.contains(&slot.id));
-                        if let Some(err) = &slot.error {
-                            warnings.push(format!("{}: {err}", ss.plugin.name));
-                        }
-                    }
                 }
                 Err(err) => {
                     warnings.push(format!("{}: {err}", ss.plugin.name));
@@ -2945,6 +3177,40 @@ impl Engine {
                 }
             }
             chain.slots.push(slot);
+        }
+        // A stereo point that names a plugin no longer there is the output.
+        if !chain.slots.iter().any(|s| Some(s.id) == chain.stereo_from) {
+            chain.stereo_from = None;
+        }
+        // Each plugin runs at its place, or stays in the session, not
+        // running, saying why.
+        let plan = chain.plan();
+        for (index, place) in plan.into_iter().enumerate() {
+            if chain.slots[index].instance.is_none() {
+                continue;
+            }
+            let width = place.as_ref().map_or(chain.channels, |p| p.output);
+            chain.slots[index].probe_sidechain(width);
+            match place {
+                Err(problem) => {
+                    let slot = &mut chain.slots[index];
+                    warnings.push(format!(
+                        "{} on {} is not running: it {problem}",
+                        slot.descriptor.name, chain.name
+                    ));
+                    slot.error = Some(format!("Not running: it {problem}"));
+                }
+                Ok(_) => {
+                    if let Some(config) = self.config {
+                        let id = chain.slots[index].id;
+                        chain.activate_slot(index, &config, keyed.contains(&id));
+                        let slot = &chain.slots[index];
+                        if let Some(err) = &slot.error {
+                            warnings.push(format!("{}: {err}", slot.descriptor.name));
+                        }
+                    }
+                }
+            }
         }
         chain
     }
@@ -2969,6 +3235,8 @@ impl Engine {
             slots.insert(slot.id, new);
             slot.id = new;
         }
+        // Its stereo point is on the copy of the same plugin.
+        state.stereo_from = state.stereo_from.and_then(|id| slots.get(&id).copied());
 
         // Every route that touches the chain, or one of its plugins'
         // sidechains, again for the copy; but not the original keying

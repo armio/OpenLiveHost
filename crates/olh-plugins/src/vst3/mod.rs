@@ -114,6 +114,7 @@ fn describe(module: &Module) -> Vec<PluginDescriptor> {
             category: class.sub_categories,
             path: module.path().to_path_buf(),
             widths: None,
+            widens: None,
         })
         .collect()
 }

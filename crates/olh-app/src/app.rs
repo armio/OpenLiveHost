@@ -224,24 +224,26 @@ impl App {
         }
     }
 
-    /// Keep the widths plugins gave when they were loaded, for the plugin
-    /// list now and at the next launch.
+    /// Keep what plugins said about their widths when they were loaded, for
+    /// the plugin list now and at the next launch.
     fn learn_widths(&mut self) {
         let learned: Vec<PluginDescriptor> = self
             .engine
             .chains()
             .iter()
             .flat_map(|chain| chain.slots())
-            .filter(|slot| slot.widths().is_some())
+            .filter(|slot| slot.widths().is_some() || slot.widens().is_some())
             .map(|slot| slot.descriptor().clone())
             .collect();
         for descriptor in learned {
-            let listed = self
-                .plugins
-                .iter_mut()
-                .find(|p| p.same_plugin(&descriptor) && p.widths.is_none());
+            let listed = self.plugins.iter_mut().find(|p| {
+                p.same_plugin(&descriptor)
+                    && ((p.widths.is_none() && descriptor.widths.is_some())
+                        || (p.widens.is_none() && descriptor.widens.is_some()))
+            });
             if let Some(listed) = listed {
-                listed.widths = descriptor.widths;
+                listed.widths = listed.widths.or(descriptor.widths);
+                listed.widens = listed.widens.or(descriptor.widens);
                 olh_plugins::widths::remember(&descriptor);
             }
         }
@@ -441,12 +443,18 @@ impl App {
             }
             Action::SaveSessionAs => self.save_as(),
 
-            Action::AddChain { channels } => {
+            Action::AddChain(shape) => {
                 let name = format!("Chain {}", self.engine.chains().len() + 1);
                 // Patched to nothing: an open microphone and a new sound on
                 // the PA are both conscious choices.
-                let id = self.engine.add_chain(name, channels);
+                let id = self.engine.add_chain(name, shape.output);
                 self.state.selected_chain = Some(id);
+                if shape.widens() {
+                    // An empty chain takes any shape.
+                    self.engine
+                        .set_chain_shape(id, shape)
+                        .map_err(|e| e.to_string())?;
+                }
                 Ok(None)
             }
             Action::RemoveChain(id) => {
@@ -481,9 +489,8 @@ impl App {
                 }
             }
             Action::RenameChain(id, name) => done(self.engine.rename_chain(id, name)),
-            Action::SetChainChannels(id, channels) => {
-                done(self.engine.set_chain_channels(id, channels))
-            }
+            Action::SetChainShape(id, shape) => done(self.engine.set_chain_shape(id, shape)),
+            Action::SetStereoFrom(id, slot) => done(self.engine.set_stereo_from(id, slot)),
             Action::MoveChain(id, delta) => {
                 let index = self.engine.chains().iter().position(|c| c.id() == id);
                 match index {
@@ -899,6 +906,8 @@ impl App {
                 id,
                 name: chain.name().to_string(),
                 channels: chain.channels(),
+                input_channels: chain.input_channels(),
+                stereo_from: chain.stereo_from(),
                 input_gain_db: chain.input_gain_db(),
                 output_gain_db: chain.output_gain_db(),
                 key_sources: self
@@ -940,6 +949,7 @@ impl App {
                         channels: chain.channels(),
                         chain_bypass: chain.bypass(),
                         widths: slot.widths(),
+                        widens: slot.widens(),
                     })
                     .collect(),
             });

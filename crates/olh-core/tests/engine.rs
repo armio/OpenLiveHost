@@ -10,6 +10,7 @@ use olh_core::builtin::{self, ducker, gain, BuiltinLoader};
 use olh_core::engine::{
     Engine, EngineError, EngineEvent, HardwarePatch, SidechainPatch, SidechainSource,
 };
+use olh_core::layout::Shape;
 use olh_core::midi::{ControlTarget, MidiTrigger};
 use olh_core::plugin::{
     ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent, PluginFormat,
@@ -60,6 +61,8 @@ struct Probe {
     traces: Mutex<Vec<(std::thread::ThreadId, Instant, Instant)>>,
     /// The widths the next probe says it can run at; `None`: it does not say.
     widths: Mutex<Option<Widths>>,
+    /// Every activation of a shape plugin: its name, channels in and out.
+    shapes: Mutex<Vec<(String, usize, usize)>>,
 }
 
 struct ProbeInstance {
@@ -229,6 +232,7 @@ fn probe_descriptor() -> PluginDescriptor {
         path: Default::default(),
         is_instrument: false,
         widths: None,
+        widens: None,
     }
 }
 
@@ -321,6 +325,135 @@ fn lag_descriptor(samples: usize) -> PluginDescriptor {
     }
 }
 
+/// A plugin of a given shape, from its id: `test.shape.<widths>.<widens>.<gain>`,
+/// e.g. `test.shape.1-2.no.2` runs mono or stereo and doubles the level;
+/// `test.shape.2.yes.1` is stereo only and widens mono itself, putting the
+/// signal on the left and half of it on the right.
+struct ShapeInstance {
+    descriptor: PluginDescriptor,
+    widths: Widths,
+    widens: bool,
+    gain: f32,
+    probe: Arc<Probe>,
+}
+
+struct ShapeProcessor {
+    gain: f32,
+    widening: bool,
+}
+
+impl ShapeInstance {
+    fn new(descriptor: &PluginDescriptor, spec: &str, probe: Arc<Probe>) -> Option<Self> {
+        let mut parts = spec.split('.');
+        let widths = match parts.next()? {
+            "1" => Widths::of([1]),
+            "2" => Widths::of([2]),
+            "1-2" => Widths::of([1, 2]),
+            _ => return None,
+        };
+        let widens = parts.next()? == "yes";
+        let gain = parts.next()?.parse().ok()?;
+        Some(Self {
+            descriptor: descriptor.clone(),
+            widths,
+            widens,
+            gain,
+            probe,
+        })
+    }
+}
+
+impl PluginInstance for ShapeInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        &self.descriptor
+    }
+
+    fn activate(
+        &mut self,
+        config: &ActivateConfig,
+    ) -> Result<Box<dyn PluginProcessor>, PluginError> {
+        let widening = config.input_channels < config.channels;
+        // Like every adapter: only a shape it said it takes.
+        if widening {
+            assert!(self.widens && config.input_channels == 1);
+        } else {
+            assert!(self.widths.contains(config.channels));
+        }
+        self.probe.shapes.lock().unwrap().push((
+            self.descriptor.name.clone(),
+            config.input_channels,
+            config.channels,
+        ));
+        Ok(Box::new(ShapeProcessor {
+            gain: self.gain,
+            widening,
+        }))
+    }
+
+    fn channel_widths(&mut self) -> Option<Widths> {
+        Some(self.widths)
+    }
+
+    fn widens(&mut self) -> Option<bool> {
+        Some(self.widens)
+    }
+
+    fn deactivate(&mut self, _processor: Box<dyn PluginProcessor>) {}
+
+    fn params(&mut self) -> Vec<ParamInfo> {
+        Vec::new()
+    }
+
+    fn param_value(&mut self, _id: u32) -> Option<f64> {
+        None
+    }
+
+    fn param_text(&mut self, _id: u32, _value: f64) -> String {
+        String::new()
+    }
+
+    fn param_changed_by_host(&mut self, _id: u32, _value: f64) {}
+
+    fn save_state(&mut self) -> Result<Vec<u8>, PluginError> {
+        Ok(Vec::new())
+    }
+
+    fn load_state(&mut self, _data: &[u8]) -> Result<(), PluginError> {
+        Ok(())
+    }
+}
+
+impl PluginProcessor for ShapeProcessor {
+    fn process(&mut self, ctx: &mut ProcessContext<'_>) {
+        if self.widening {
+            // One channel in: what is on the others is not its input.
+            let input: Vec<f32> = ctx.audio.channel(0).to_vec();
+            for (ch, out) in ctx.audio.iter_mut().enumerate() {
+                let level = if ch == 0 { self.gain } else { self.gain * 0.5 };
+                for (o, i) in out.iter_mut().zip(&input) {
+                    *o = i * level;
+                }
+            }
+        } else {
+            for channel in ctx.audio.iter_mut() {
+                channel.iter_mut().for_each(|s| *s *= self.gain);
+            }
+        }
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+fn shape_plugin(name: &str, spec: &str) -> PluginDescriptor {
+    PluginDescriptor {
+        id: format!("test.shape.{spec}"),
+        name: name.into(),
+        ..probe_descriptor()
+    }
+}
+
 /// Built-ins plus the probe.
 struct TestLoader {
     probe: Arc<Probe>,
@@ -338,6 +471,11 @@ impl PluginLoader for TestLoader {
                 probe: self.probe.clone(),
                 value: 0.0,
             }));
+        }
+        if let Some(spec) = descriptor.id.strip_prefix("test.shape.") {
+            let instance = ShapeInstance::new(descriptor, spec, self.probe.clone())
+                .ok_or_else(|| PluginError::NotFound(descriptor.id.clone()))?;
+            return Ok(Box::new(instance));
         }
         if let Some(samples) = descriptor.id.strip_prefix("test.lag.") {
             return Ok(Box::new(LagInstance {
@@ -2950,7 +3088,7 @@ fn a_session_with_a_plugin_on_the_wrong_width_opens_with_it_not_running() {
     assert_eq!(
         warnings,
         vec![
-            "Probe on Surround is not running: it is stereo only, and Surround has 8 channels"
+            "Probe on Surround is not running: it is stereo only, and the chain has 8 channels"
                 .to_string()
         ]
     );
@@ -2958,7 +3096,7 @@ fn a_session_with_a_plugin_on_the_wrong_width_opens_with_it_not_running() {
     assert!(slot.is_loaded());
     assert_eq!(
         slot.error(),
-        Some("Not running: it is stereo only, and this chain has 8 channels")
+        Some("Not running: it is stereo only, and the chain has 8 channels")
     );
     // Starting audio does not run it either, and saving keeps it.
     let _rt = engine.start(config(2, 2)).unwrap();
@@ -3132,4 +3270,246 @@ fn a_chain_cannot_feed_what_feeds_it() {
     assert_eq!(engine.chain_feeds(b), vec![a]);
     // Stopping a feed that is not there is harmless.
     engine.set_chain_feed(a, b, false).unwrap();
+}
+
+// --- mono in, stereo out ------------------------------------------------------
+
+/// A mono in, stereo out chain fed from hardware input 2, playing to 1-2.
+fn mono_in_chain(engine: &mut Engine, name: &str) -> ChainId {
+    let chain = engine.add_chain(name, 2);
+    engine.set_chain_shape(chain, Shape::mono_in(2)).unwrap();
+    engine.set_chain_input(chain, Some(1)).unwrap();
+    engine.set_chain_output(chain, Some(0)).unwrap();
+    chain
+}
+
+fn ran(probe: &Probe, name: &str, input: usize, output: usize) -> bool {
+    probe
+        .shapes
+        .lock()
+        .unwrap()
+        .contains(&(name.to_string(), input, output))
+}
+
+#[test]
+fn a_mono_in_chain_runs_mono_up_to_its_stereo_point_then_stereo() {
+    let (mut engine, probe) = engine_with_probe();
+    let vox = mono_in_chain(&mut engine, "Vox");
+    // One hardware input: the second.
+    assert_eq!(engine.chain_input(vox), HardwarePatch::Consecutive(1));
+    assert_eq!(engine.chain(vox).unwrap().input_channels(), 1);
+    let mut rt = engine.start(config(2, 2)).unwrap();
+
+    // Turning stereo at the output: every plugin mono, then the signal on
+    // both sides. What is on the first input is not its input.
+    engine
+        .add_plugin(vox, None, &shape_plugin("Gate", "1.no.2"))
+        .unwrap();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), None);
+    settle(&mut engine, &mut rt);
+    let out = run_inputs(&mut rt, &[0.9, 0.25], 2);
+    assert_level(&out[0], 0.5);
+    assert_level(&out[1], 0.5);
+    assert!(ran(&probe, "Gate", 1, 1));
+
+    // A plugin that widens, put at the end of a chain mono all the way, is
+    // where it turns stereo, and widens the signal itself.
+    let verb = engine
+        .add_plugin(vox, None, &shape_plugin("Verb", "2.yes.1"))
+        .unwrap();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), Some(verb));
+    settle(&mut engine, &mut rt);
+    let out = run_inputs(&mut rt, &[0.9, 0.25], 2);
+    assert_level(&out[0], 0.5);
+    assert_level(&out[1], 0.25);
+    assert!(ran(&probe, "Verb", 1, 2));
+
+    // After it, stereo.
+    engine
+        .add_plugin(vox, None, &shape_plugin("Imager", "2.no.2"))
+        .unwrap();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), Some(verb));
+    settle(&mut engine, &mut rt);
+    let out = run_inputs(&mut rt, &[0.9, 0.25], 2);
+    assert_level(&out[0], 1.0);
+    assert_level(&out[1], 0.5);
+    assert!(ran(&probe, "Imager", 2, 2));
+
+    drop(rt);
+    engine.stop().unwrap();
+}
+
+#[test]
+fn a_stereo_plugin_in_the_mono_part_turns_the_chain_stereo_there() {
+    let (mut engine, probe) = engine_with_probe();
+    let vox = mono_in_chain(&mut engine, "Vox");
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    engine
+        .add_plugin(vox, None, &shape_plugin("EQ", "1-2.no.2"))
+        .unwrap();
+    settle(&mut engine, &mut rt);
+    assert!(ran(&probe, "EQ", 1, 1));
+
+    // Stereo only, without widening: put first, it is where the chain turns
+    // stereo, and the host copies the signal to both sides before it. The
+    // EQ after it is restarted stereo.
+    let chorus = engine
+        .add_plugin(vox, Some(0), &shape_plugin("Chorus", "2.no.1"))
+        .unwrap();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), Some(chorus));
+    settle(&mut engine, &mut rt);
+    assert!(ran(&probe, "Chorus", 2, 2));
+    assert!(ran(&probe, "EQ", 2, 2));
+    let out = run_inputs(&mut rt, &[0.9, 0.25], 2);
+    assert_level(&out[0], 0.5);
+    assert_level(&out[1], 0.5);
+
+    // Turning stereo at the output instead is refused: the chorus would be
+    // mono. Leaving it to the chorus's place, the EQ can be put first.
+    assert!(matches!(
+        engine.set_stereo_from(vox, None),
+        Err(EngineError::Width(_))
+    ));
+    drop(rt);
+    engine.stop().unwrap();
+}
+
+#[test]
+fn plugins_that_cannot_run_where_they_would_go_are_refused() {
+    let (mut engine, _probe) = engine_with_probe();
+    let vox = mono_in_chain(&mut engine, "Vox");
+    let gate = engine
+        .add_plugin(vox, None, &shape_plugin("Gate", "1.no.2"))
+        .unwrap();
+    let verb = engine
+        .add_plugin(vox, None, &shape_plugin("Verb", "2.yes.1"))
+        .unwrap();
+
+    // Mono only, after the stereo point.
+    let err = engine
+        .add_plugin(vox, None, &shape_plugin("De-esser", "1.no.1"))
+        .unwrap_err();
+    assert!(matches!(err, EngineError::Width(_)));
+    assert!(err.to_string().contains("mono only"), "{err}");
+    // Stereo only, first: it would turn the chain stereo before the gate.
+    let err = engine
+        .add_plugin(vox, Some(0), &shape_plugin("Chorus", "2.no.1"))
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Chorus can't go there on Vox: Gate is mono only, and from the stereo point on the \
+         chain is stereo."
+    );
+    // The gate moved after the reverb would be stereo.
+    assert!(engine.move_plugin(gate, vox, 1).is_err());
+    // Turning stereo at the gate, or making the chain stereo, would too.
+    assert!(engine.set_stereo_from(vox, Some(gate)).is_err());
+    assert!(engine.set_chain_shape(vox, Shape::even(2)).is_err());
+    // Nothing changed.
+    let chain = engine.chain(vox).unwrap();
+    assert_eq!(chain.slots().len(), 2);
+    assert_eq!(chain.stereo_from(), Some(verb));
+    assert_eq!(chain.shape(), Shape::mono_in(2));
+}
+
+#[test]
+fn removing_the_plugin_a_chain_turns_stereo_at_passes_that_on() {
+    let (mut engine, _probe) = engine_with_probe();
+    let vox = mono_in_chain(&mut engine, "Vox");
+    engine
+        .add_plugin(vox, None, &shape_plugin("EQ", "1-2.no.2"))
+        .unwrap();
+    let verb = engine
+        .add_plugin(vox, None, &shape_plugin("Verb", "2.yes.1"))
+        .unwrap();
+    let imager = engine
+        .add_plugin(vox, None, &shape_plugin("Imager", "1-2.no.1"))
+        .unwrap();
+    engine.remove_plugin(verb).unwrap();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), Some(imager));
+    engine.remove_plugin(imager).unwrap();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), None);
+}
+
+#[test]
+fn a_mono_in_chain_is_saved_duplicated_and_reshaped() {
+    let (mut engine, probe) = engine_with_probe();
+    let vox = mono_in_chain(&mut engine, "Vox");
+    engine
+        .add_plugin(vox, None, &shape_plugin("EQ", "1-2.no.2"))
+        .unwrap();
+    engine
+        .add_plugin(vox, None, &shape_plugin("Verb", "2.yes.1"))
+        .unwrap();
+    let point_name = |engine: &Engine, chain: ChainId| {
+        let chain = engine.chain(chain).unwrap();
+        let point = chain.stereo_from()?;
+        chain
+            .slots()
+            .iter()
+            .find(|s| s.id() == point)
+            .map(|s| s.descriptor().name.clone())
+    };
+
+    // Saved and opened again: the same shape, turning stereo at the reverb.
+    let session = engine.to_session();
+    let mut opened = Engine::new(Box::new(TestLoader {
+        probe: probe.clone(),
+        builtin: BuiltinLoader,
+    }));
+    let warnings = opened.load_session(session);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let chain = opened.chains()[0].id();
+    assert_eq!(opened.chain(chain).unwrap().shape(), Shape::mono_in(2));
+    assert_eq!(point_name(&opened, chain).as_deref(), Some("Verb"));
+    assert_eq!(opened.chain_input(chain), HardwarePatch::Consecutive(1));
+
+    // A duplicate turns stereo at its own copy of the reverb.
+    let (copy, warnings) = engine.duplicate_chain(vox).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(engine.chain(copy).unwrap().shape(), Shape::mono_in(2));
+    assert_eq!(point_name(&engine, copy).as_deref(), Some("Verb"));
+    assert_ne!(
+        engine.chain(copy).unwrap().stereo_from(),
+        engine.chain(vox).unwrap().stereo_from()
+    );
+
+    // Made stereo all the way, then mono in again: it turns stereo at its
+    // first plugin, so every plugin that ran stereo still does.
+    engine.set_chain_shape(vox, Shape::even(2)).unwrap();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), None);
+    assert_eq!(engine.chain(vox).unwrap().input_channels(), 2);
+    engine.set_chain_shape(vox, Shape::mono_in(2)).unwrap();
+    let first = engine.chain(vox).unwrap().slots()[0].id();
+    assert_eq!(engine.chain(vox).unwrap().stereo_from(), Some(first));
+}
+
+#[test]
+fn a_mono_in_chain_takes_one_channel_from_hardware_and_from_other_chains() {
+    let mut engine = engine();
+    let vox = engine.add_chain("Vox", 2);
+    engine.set_chain_shape(vox, Shape::mono_in(2)).unwrap();
+    engine.set_chain_output(vox, Some(0)).unwrap();
+    // Its second input channel does not exist.
+    assert!(engine
+        .add_route(Route::new(
+            Source::Hardware { channel: 0 },
+            Dest::Chain {
+                chain: vox,
+                channel: 1
+            }
+        ))
+        .is_err());
+
+    // Fed from a stereo chain, it hears both sides summed, each 6 dB down.
+    let keys = engine.add_chain("Keys", 2);
+    engine.set_chain_input(keys, Some(0)).unwrap();
+    engine.set_chain_feed(vox, keys, true).unwrap();
+    let mut rt = engine.start(config(2, 2)).unwrap();
+    let out = run_inputs(&mut rt, &[0.4, 0.2], 2);
+    let summed = 0.6 * db_to_gain(-6.0);
+    assert_level(&out[0], summed);
+    assert_level(&out[1], summed);
+    drop(rt);
+    engine.stop().unwrap();
 }

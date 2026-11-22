@@ -3,10 +3,11 @@
 
 use eframe::egui::{self, Align, DragValue, Label, Layout, Margin, RichText, Ui};
 use olh_audio::{Latency, StreamInfo, NULL_DEVICE_ID};
+use olh_core::layout::Shape;
 use olh_core::{ControlTarget, EngineStats};
 
 use super::kit::{self, Led, Pill};
-use super::{processing, theme, widgets, Action, UiState};
+use super::{processing, theme, widgets, Action, UiState, MONO_IN_HINT};
 
 pub struct TopBarInfo<'a> {
     pub session_name: &'a str,
@@ -158,15 +159,22 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
         });
         ui.menu_button(label("Chain"), |ui| {
             kit::menu_spacing(ui);
-            for (label, channels) in [
-                ("Add mono chain", 1),
-                ("Add stereo chain", 2),
-                ("Add 4-channel chain", 4),
-                ("Add 6-channel chain", 6),
-                ("Add 8-channel chain", 8),
+            for (label, shape) in [
+                ("Add mono chain", Shape::even(1)),
+                ("Add stereo chain", Shape::even(2)),
+                ("Add mono in, stereo out chain", Shape::mono_in(2)),
+                ("Add 4-channel chain", Shape::even(4)),
+                ("Add 6-channel chain", Shape::even(6)),
+                ("Add 8-channel chain", Shape::even(8)),
             ] {
-                if ui.button(label).clicked() {
-                    actions.push(Action::AddChain { channels });
+                let button = ui.button(label);
+                let button = if shape.widens() {
+                    button.on_hover_text(MONO_IN_HINT)
+                } else {
+                    button
+                };
+                if button.clicked() {
+                    actions.push(Action::AddChain(shape));
                     ui.close();
                 }
             }

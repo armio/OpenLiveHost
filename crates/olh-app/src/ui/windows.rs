@@ -693,6 +693,10 @@ pub fn routing_window(
                     channel: ch as u32,
                 },
             });
+        }
+        // A mono in, stereo out chain takes one channel in.
+        for ch in 0..chain.input_channels {
+            let suffix = channel_suffix(ch, chain.input_channels);
             destinations.push(Port {
                 label: format!("{}{suffix}", chain.name),
                 endpoint: Dest::Chain {

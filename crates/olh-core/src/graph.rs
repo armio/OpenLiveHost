@@ -322,7 +322,11 @@ impl SlotShared {
 
 /// Real-time state of one chain, shared by every graph that contains it.
 pub(crate) struct ChainShared {
+    /// Channels of its output, and of its plugins from the stereo point on.
     pub channels: usize,
+    /// Channels of its input: as many, or one for a mono-in chain, whose
+    /// plugins before the stereo point work on a one-channel buffer.
+    pub input_channels: usize,
     /// Linear gain applied before the first plugin. Written by the control
     /// thread.
     pub input_gain: AtomicF32,
@@ -345,6 +349,8 @@ unsafe impl Sync for ChainShared {}
 
 struct ChainRt {
     buffer: AudioBuffer,
+    /// A mono-in chain's signal up to its stereo point; empty otherwise.
+    mono: AudioBuffer,
     /// Gains reached at the end of the previous block; each block ramps
     /// from these to the current targets.
     input_gain: f32,
@@ -352,25 +358,31 @@ struct ChainRt {
 }
 
 impl ChainShared {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         channels: usize,
+        input_channels: usize,
         max_block: usize,
         input_gain: f32,
         output_gain: f32,
         mute: bool,
         bypass: bool,
     ) -> Arc<Self> {
+        let input_channels = input_channels.clamp(1, channels.max(1));
+        let narrow = input_channels < channels;
         Arc::new(Self {
             channels,
+            input_channels,
             input_gain: AtomicF32::new(input_gain),
             output_gain: AtomicF32::new(output_gain),
             mute: AtomicBool::new(mute),
             bypass: AtomicBool::new(bypass),
-            input_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
+            input_peaks: (0..input_channels).map(|_| AtomicF32::new(0.0)).collect(),
             output_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
             faults: AtomicU32::new(0),
             rt: UnsafeCell::new(ChainRt {
                 buffer: AudioBuffer::new(channels, max_block),
+                mono: AudioBuffer::new(if narrow { input_channels } else { 0 }, max_block),
                 input_gain,
                 output_gain: if mute { 0.0 } else { output_gain },
             }),
@@ -458,6 +470,10 @@ pub(crate) struct GraphSlot {
 pub(crate) struct GraphChain {
     pub shared: Arc<ChainShared>,
     pub slots: Vec<GraphSlot>,
+    /// For a mono-in chain: how many of `slots` come before its stereo
+    /// point and run on its mono buffer. The signal is copied to every side
+    /// before the next one (or after the last).
+    pub mono_slots: usize,
     /// Sources summed into each chain input channel.
     pub inputs: Vec<Vec<MixSource>>,
     /// Where its output is kept for compensated routes, if anywhere: an
@@ -552,11 +568,27 @@ impl Graph {
         }
         assert_eq!(self.schedule.len(), self.chains.len());
         for (index, chain) in self.chains.iter().enumerate() {
-            assert_eq!(chain.inputs.len(), chain.shared.channels);
+            let shared = &chain.shared;
+            assert_eq!(chain.inputs.len(), shared.input_channels);
             // SAFETY: the graph has not been handed to the audio thread yet
             // and chain buffers are only resized at construction.
-            let capacity = unsafe { (*chain.shared.rt.get()).buffer.capacity() };
-            assert!(capacity >= max_block);
+            let rt = unsafe { &*shared.rt.get() };
+            assert!(rt.buffer.capacity() >= max_block);
+            let narrow = shared.input_channels < shared.channels;
+            if narrow {
+                assert_eq!(rt.mono.channels(), shared.input_channels);
+                assert!(rt.mono.capacity() >= max_block);
+            }
+            // Each plugin works on the buffer of its part of the chain.
+            assert!(chain.mono_slots <= chain.slots.len());
+            for (position, slot) in chain.slots.iter().enumerate() {
+                let width = if narrow && position < chain.mono_slots {
+                    shared.input_channels
+                } else {
+                    shared.channels
+                };
+                assert_eq!(slot.shared.input_peaks.len(), width);
+            }
             chain.inputs.iter().flatten().for_each(|s| check(s, index));
             for slot in &chain.slots {
                 assert!(slot.sidechain.len() <= slot.shared.sidechain);
@@ -672,14 +704,20 @@ impl Graph {
         let shared = &*chain.shared;
         let rt = &mut *shared.rt.get();
         rt.buffer.set_frames(frames);
+        // A mono-in chain is one channel wide up to its stereo point.
+        let narrow = shared.input_channels < shared.channels;
+        if narrow {
+            rt.mono.set_frames(frames);
+        }
 
         // The input gain comes before the meter: the meter shows what the
         // first plugin is given.
         let input_from = rt.input_gain;
         let input_to = shared.input_gain.get();
         rt.input_gain = input_to;
+        let input = if narrow { &mut rt.mono } else { &mut rt.buffer };
         for (ch, sources) in chain.inputs.iter().enumerate() {
-            let dst = rt.buffer.channel_mut(ch);
+            let dst = input.channel_mut(ch);
             dst.fill(0.0);
             for source in sources {
                 self.mix(dst, source, hw_in);
@@ -696,9 +734,22 @@ impl Graph {
             hw_in,
             transport,
         };
-        for slot in &chain.slots {
+        let mut widened = !narrow;
+        for (position, slot) in chain.slots.iter().enumerate() {
+            if !widened && position >= chain.mono_slots {
+                widen(&rt.mono, &mut rt.buffer);
+                widened = true;
+            }
+            let buffer = if widened {
+                &mut rt.buffer
+            } else {
+                &mut rt.mono
+            };
             slot.shared
-                .process(&mut rt.buffer, &slot.sidechain, chain_bypass, &block);
+                .process(buffer, &slot.sidechain, chain_bypass, &block);
+        }
+        if !widened {
+            widen(&rt.mono, &mut rt.buffer);
         }
 
         let target = if shared.mute.load(Ordering::Relaxed) {
@@ -772,6 +823,13 @@ impl Graph {
                 add_scaled(dst, other.buffer.channel(channel), source.gain);
             }
         }
+    }
+}
+
+/// The stereo point of a mono-in chain: the mono signal on every side.
+fn widen(mono: &AudioBuffer, wide: &mut AudioBuffer) {
+    for ch in 0..wide.channels() {
+        wide.channel_mut(ch).copy_from_slice(mono.channel(0));
     }
 }
 

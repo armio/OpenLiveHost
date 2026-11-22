@@ -7,6 +7,7 @@
 //!   snapshots, cues, MIDI mappings, sessions
 //! * [`graph`] — the audio-thread [`RtProcessor`] the engine feeds
 //! * [`parallel`] — chains processed on several cores at once
+//! * [`layout`] — how wide the signal is at each plugin of a chain
 //! * [`load`] — the recorded timeline of DSP load
 //! * [`session`] — the serializable show file model
 //! * [`builtin`] — utility plugins (trim, alignment delay, test tone)
@@ -19,6 +20,7 @@ pub mod builtin;
 pub mod delay;
 pub mod engine;
 pub mod graph;
+pub mod layout;
 pub mod load;
 pub mod midi;
 pub mod parallel;

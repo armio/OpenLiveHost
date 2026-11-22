@@ -52,8 +52,8 @@ use super::{
     OSStatus,
 };
 use crate::au_id::{
-    choose_channels, layout_for, parse_id, widths_from_supported, TYPE_INSTRUMENT,
-    TYPE_MUSIC_EFFECT,
+    choose_layout, layout_for, parse_id, widens_from_supported, widths_from_supported,
+    TYPE_INSTRUMENT, TYPE_MUSIC_EFFECT,
 };
 
 const UNIT_INDEXED: u32 = 1;
@@ -102,6 +102,8 @@ pub struct AuInstance {
     sample_rate: f64,
     /// The chain widths it can run at, once worked out.
     widths: Option<Widths>,
+    /// Whether it takes one channel in and gives two out, once worked out.
+    widens: Option<bool>,
     editor: Option<AuEditor>,
 }
 
@@ -186,6 +188,7 @@ fn instantiate_with(
         initialized: false,
         sample_rate: 48_000.0,
         widths: None,
+        widens: None,
         editor: None,
     };
     // SAFETY: the unit was just created and is exclusively ours.
@@ -851,18 +854,28 @@ impl PluginInstance for AuInstance {
             }
             self.sample_rate = config.sample_rate;
 
-            // The chain's width in and out (out only, for an instrument), or
-            // not at all: nothing is summed, spread or passed around it.
+            // The width asked for in and out (out only, for an instrument),
+            // or not at all: nothing is summed, spread or passed around it.
+            // In is one channel for the plugin that widens a mono-in chain.
             let supported = self.supported_channels();
-            let layout = choose_channels(&supported, config.channels, self.has_input).filter(
-                |(inputs, outputs)| self.set_formats(config.sample_rate, *inputs, *outputs),
-            );
+            let wanted_inputs = config.input_channels.clamp(1, config.channels);
+            let layout = choose_layout(&supported, wanted_inputs, config.channels, self.has_input)
+                .filter(|(inputs, outputs)| {
+                    self.set_formats(config.sample_rate, *inputs, *outputs)
+                });
             let Some((inputs, outputs)) = layout else {
-                return Err(PluginError::Unsupported(format!(
-                    "it can't run with {} channels {}",
-                    config.channels,
-                    if self.has_input { "in and out" } else { "out" }
-                )));
+                return Err(PluginError::Unsupported(
+                    match (self.has_input, wanted_inputs < config.channels) {
+                        (false, _) => format!("it can't run with {} channels out", config.channels),
+                        (true, false) => {
+                            format!("it can't run with {} channels in and out", config.channels)
+                        }
+                        (true, true) => format!(
+                            "it can't run with {} channel in and {} out",
+                            wanted_inputs, config.channels
+                        ),
+                    },
+                ));
             };
 
             let max_frames = config.max_block as u32;
@@ -954,6 +967,25 @@ impl PluginInstance for AuInstance {
         });
         self.widths = Some(widths);
         Some(widths)
+    }
+
+    fn widens(&mut self) -> Option<bool> {
+        if self.widens.is_some() {
+            return self.widens;
+        }
+        // Formats can only be tried on a unit that is not running.
+        if self.initialized {
+            return None;
+        }
+        let supported = self.supported_channels();
+        let rate = self.sample_rate;
+        let widens = widens_from_supported(&supported, self.has_input).unwrap_or_else(|| {
+            // Not published: try it on the unit itself.
+            // SAFETY: the unit is valid and not initialized.
+            unsafe { self.set_formats(rate, 1, 2) }
+        });
+        self.widens = Some(widens);
+        Some(widens)
     }
 
     fn deactivate(&mut self, processor: Box<dyn PluginProcessor>) {
