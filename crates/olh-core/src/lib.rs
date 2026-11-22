@@ -38,6 +38,7 @@ pub use engine::{
 pub use graph::{AudioConfig, RtProcessor};
 pub use load::{CoreKind, CoreProbe, LoadHistory, LoadMarker, LoadPoint, LoadSummary, MarkerKind};
 pub use midi::{ControlTarget, MidiMapping, MidiMessage, MidiTrigger};
+pub use midi_route::note_name;
 pub use midi_route::{
     Channels, Controllers, Kinds, MessageKind, MidiDest, MidiFilter, MidiInput, MidiPortInput,
     MidiRoute, MidiSource, MidiTransform, ValueRange,

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
+use olh_audio::midi::MidiInputs;
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::Session;
 use olh_core::{Engine, PluginDescriptor, PluginFormat, PluginLoader};
@@ -323,11 +324,28 @@ fn print_session(engine: &Engine) {
             println!("    {:<28} {:<8} {}", d.name, d.format.label(), state);
         }
     }
+    for route in engine.midi_routes() {
+        let to = engine
+            .slot(route.to.slot())
+            .map_or("?", |slot| slot.descriptor().name.as_str());
+        let mut words = route.filter.describe();
+        words.extend(route.transform.describe());
+        if !route.enabled {
+            words.insert(0, "off".to_string());
+        }
+        let words = if words.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", words.join(", "))
+        };
+        println!("MIDI {} → {to}{words}", route.from.label());
+    }
     println!(
-        "{} snapshots, {} cues, {} MIDI controls",
+        "{} snapshots, {} cues, {} MIDI controls, {} MIDI routes",
         engine.snapshots().len(),
         engine.cues().len(),
-        engine.mappings().len()
+        engine.mappings().len(),
+        engine.midi_routes().len()
     );
 }
 
@@ -375,14 +393,32 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         eprintln!("warning: {warning}");
     }
     print_session(&engine);
+
+    // MIDI plays the plugins the routes lead to, and drives the controls
+    // assigned with MIDI learn.
+    let mut midi = MidiInputs::open(None, Some(engine.midi_input()));
+    let ports = midi.port_names();
+    if ports.is_empty() {
+        println!("MIDI: no inputs");
+    } else {
+        println!("MIDI: {}", ports.join(", "));
+    }
     println!("\nRunning. Press Ctrl-C to stop.");
 
     let started = Instant::now();
     let mut last_report = Instant::now();
+    let mut last_midi_check = Instant::now();
     loop {
         // Plugin housekeeping and, on macOS, the main run loop that Audio
         // Units rely on.
         olh_plugins::run_main_loop(0.02);
+        while let Some(message) = midi.try_recv() {
+            engine.handle_midi(&message.data);
+        }
+        if last_midi_check.elapsed() >= Duration::from_secs(2) {
+            last_midi_check = Instant::now();
+            midi.refresh();
+        }
         for event in engine.idle() {
             if let olh_core::EngineEvent::Error(message) = event {
                 eprintln!("error: {message}");

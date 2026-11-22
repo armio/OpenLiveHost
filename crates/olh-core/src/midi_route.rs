@@ -550,6 +550,118 @@ impl MidiRoute {
     }
 }
 
+/// The name of a note the way Logic and Live write it: middle C (60) is C3.
+pub fn note_name(note: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    ];
+    format!("{}{}", NAMES[note as usize % 12], note as i32 / 12 - 2)
+}
+
+/// `1, 3, 5–8`: channel numbers as people count them, from 1.
+fn channel_list(channels: Channels) -> String {
+    let mut parts = Vec::new();
+    let mut numbers = channels.iter().map(|c| c + 1).peekable();
+    while let Some(start) = numbers.next() {
+        let mut end = start;
+        while numbers.peek() == Some(&(end + 1)) {
+            end = numbers.next().unwrap_or(end);
+        }
+        parts.push(match end - start {
+            0 => format!("{start}"),
+            1 => format!("{start}, {end}"),
+            _ => format!("{start}–{end}"),
+        });
+    }
+    parts.join(", ")
+}
+
+fn range_words(range: ValueRange, name: impl Fn(u8) -> String) -> String {
+    if range.low == range.high {
+        name(range.low)
+    } else {
+        format!("{}–{}", name(range.low), name(range.high))
+    }
+}
+
+impl MidiFilter {
+    /// What it holds back, in a few words each; empty when it lets
+    /// everything through.
+    pub fn describe(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        if !self.channels.is_all() {
+            words.push(match self.channels.len() {
+                0 => "no channel".to_string(),
+                1 => format!("channel {}", channel_list(self.channels)),
+                _ => format!("channels {}", channel_list(self.channels)),
+            });
+        }
+        if !self.kinds.is_all() {
+            let kept: Vec<&str> = self.kinds.iter().map(|k| k.label()).collect();
+            let left_out: Vec<String> = MessageKind::ALL
+                .into_iter()
+                .filter(|k| !self.kinds.contains(*k))
+                .map(|k| k.label().to_lowercase())
+                .collect();
+            words.push(match kept.len() {
+                0 => "nothing".to_string(),
+                1 | 2 => format!("{} only", kept.join(" and ")),
+                _ => format!("no {}", left_out.join(", no ")),
+            });
+        }
+        if self.notes != ValueRange::NOTES {
+            words.push(format!("keys {}", range_words(self.notes, note_name)));
+        }
+        if self.velocities != ValueRange::VELOCITIES {
+            words.push(format!(
+                "velocities {}",
+                range_words(self.velocities, |v| v.to_string())
+            ));
+        }
+        if !self.controllers.is_all() {
+            words.push(if self.controllers.is_empty() {
+                "no controllers".to_string()
+            } else {
+                format!("controllers {}", self.controllers.to_text())
+            });
+        }
+        words
+    }
+}
+
+impl MidiTransform {
+    /// What it changes, in a few words each; empty when it changes nothing.
+    pub fn describe(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        if self.transpose != 0 {
+            let sign = if self.transpose > 0 { "+" } else { "−" };
+            words.push(format!(
+                "transposed {sign}{}",
+                self.transpose.unsigned_abs()
+            ));
+        }
+        if self.velocities != ValueRange::VELOCITIES {
+            words.push(format!(
+                "velocity {}",
+                range_words(self.velocities, |v| v.to_string())
+            ));
+        }
+        if self.controller_values != ValueRange::VALUES {
+            words.push(format!(
+                "controller values {}",
+                range_words(self.controller_values, |v| v.to_string())
+            ));
+        }
+        if let Some(controller) = self.controller {
+            words.push(format!("as controller {controller}"));
+        }
+        if let Some(channel) = self.channel {
+            words.push(format!("on channel {}", channel + 1));
+        }
+        words
+    }
+}
+
 /// Pack a channel and a note as the route state keeps them: 0 is "none".
 fn pack(channel: u8, note: u8) -> u16 {
     (((channel as u16) << 7) | note as u16) + 1
@@ -1125,6 +1237,65 @@ mod tests {
         assert_eq!(json["transform"]["transpose"], -12);
         assert!(json["filter"].get("velocities").is_none());
         assert_eq!(serde_json::from_value::<MidiRoute>(json).unwrap(), route);
+    }
+
+    #[test]
+    fn notes_are_named_with_middle_c_as_c3() {
+        assert_eq!(note_name(60), "C3");
+        assert_eq!(note_name(0), "C-2");
+        assert_eq!(note_name(61), "C♯3");
+        assert_eq!(note_name(127), "G8");
+    }
+
+    #[test]
+    fn filters_and_transforms_describe_themselves() {
+        assert!(MidiFilter::default().describe().is_empty());
+        assert!(MidiTransform::default().describe().is_empty());
+        let mut filter = MidiFilter {
+            channels: Channels::NONE,
+            notes: ValueRange::new(0, 59),
+            velocities: ValueRange::new(100, 127),
+            controllers: Controllers::parse("1, 64-66").unwrap(),
+            ..MidiFilter::default()
+        };
+        for channel in [0, 2, 3, 4] {
+            filter.channels.set(channel, true);
+        }
+        filter.kinds.set(MessageKind::PitchBend, false);
+        assert_eq!(
+            filter.describe(),
+            [
+                "channels 1, 3–5",
+                "no pitch bend",
+                "keys C-2–B2",
+                "velocities 100–127",
+                "controllers 1, 64-66",
+            ]
+        );
+        let mut notes_only = MidiFilter {
+            kinds: Kinds::NONE,
+            ..MidiFilter::default()
+        };
+        notes_only.kinds.set(MessageKind::Notes, true);
+        assert_eq!(notes_only.describe(), ["Notes only"]);
+
+        let transform = MidiTransform {
+            transpose: -12,
+            velocities: ValueRange::new(100, 100),
+            controller_values: ValueRange::new(127, 0),
+            controller: Some(11),
+            channel: Some(1),
+        };
+        assert_eq!(
+            transform.describe(),
+            [
+                "transposed −12",
+                "velocity 100",
+                "controller values 127–0",
+                "as controller 11",
+                "on channel 2",
+            ]
+        );
     }
 
     #[test]

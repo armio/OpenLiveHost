@@ -1,12 +1,18 @@
 //! MIDI input: every available port is opened and merged into one stream of
 //! messages, and ports that appear later (a controller plugged in mid-show)
 //! are picked up by [`MidiInputs::refresh`].
+//!
+//! Each message goes two ways: to the control thread, for MIDI learn and the
+//! controls assigned with it ([`MidiInputs::try_recv`]), and, given the
+//! engine's [`olh_core::MidiInput`], straight to the audio thread for the
+//! MIDI routes, from the port's own thread.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 use midir::{Ignore, MidiInput, MidiInputConnection};
+use olh_core::midi::split_messages;
 
 const CLIENT_NAME: &str = "OpenLiveHost";
 
@@ -25,19 +31,23 @@ pub struct MidiInputs {
     tx: Sender<MidiInputMessage>,
     rx: Receiver<MidiInputMessage>,
     waker: Option<Waker>,
+    /// Where the MIDI routes take their MIDI from, if they are fed.
+    routes: Option<olh_core::MidiInput>,
     last_error: Option<String>,
 }
 
 impl MidiInputs {
     /// Open every MIDI input port. `waker`, if given, is called from the
     /// MIDI thread whenever a message arrives (use it to wake the UI loop).
-    pub fn open(waker: Option<Waker>) -> Self {
+    /// `routes`, if given, is fed every message for the MIDI routes.
+    pub fn open(waker: Option<Waker>, routes: Option<olh_core::MidiInput>) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut inputs = Self {
             connections: HashMap::new(),
             tx,
             rx,
             waker,
+            routes,
             last_error: None,
         };
         inputs.refresh();
@@ -77,14 +87,21 @@ impl MidiInputs {
             input.ignore(Ignore::All);
             let tx = self.tx.clone();
             let waker = self.waker.clone();
+            let route = self.routes.as_ref().map(|routes| routes.port(&name));
             let port_name = name.clone();
             let result = input.connect(
                 port,
                 "olh-in",
                 move |_timestamp, data, _| {
-                    let _ = tx.send(MidiInputMessage {
-                        port: port_name.clone(),
-                        data: data.to_vec(),
+                    // A port can deliver several messages at once.
+                    split_messages(data, |message| {
+                        if let Some(route) = &route {
+                            route.send(message);
+                        }
+                        let _ = tx.send(MidiInputMessage {
+                            port: port_name.clone(),
+                            data: message.to_vec(),
+                        });
                     });
                     if let Some(waker) = &waker {
                         waker();

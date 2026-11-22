@@ -16,6 +16,7 @@ use olh_core::plugin::{
     PluginInstance, PluginProcessor, PortBuffers, ProcessContext as HostContext, Widths,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
+use vst3::Steinberg::Vst::ControllerNumbers_::{kAfterTouch, kCtrlProgramChange, kPitchBend};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
 use vst3::{ComPtr, ComWrapper};
@@ -297,6 +298,76 @@ impl Vst3Instance {
     }
 }
 
+impl Vst3Instance {
+    /// Which parameter the plugin wants each MIDI controller, channel
+    /// aftertouch, pitch bend and program change to set, on each channel,
+    /// as it says through `IMidiMapping`: VST3 has no events for them.
+    /// `None` if it maps nothing.
+    fn midi_map(&self) -> Option<Box<MidiMap>> {
+        let controller = self.controller.as_ref()?;
+        let mapping = controller.cast::<IMidiMapping>()?;
+        let mut map = Box::new(MidiMap {
+            ids: [[NO_PARAM; MIDI_MAP_NUMBERS]; 16],
+            program_steps: [0; 16],
+        });
+        let mut any = false;
+        // SAFETY: plain queries; `id` is written by the plugin.
+        unsafe {
+            for channel in 0..16 {
+                for number in 0..MIDI_MAP_NUMBERS {
+                    let mut id: ParamID = 0;
+                    if mapping.getMidiControllerAssignment(
+                        0,
+                        channel as i16,
+                        number as CtrlNumber,
+                        &mut id,
+                    ) == kResultOk
+                    {
+                        map.ids[channel][number] = id;
+                        any = true;
+                    }
+                }
+            }
+            // A program change picks one of the steps of its parameter.
+            let count = controller.getParameterCount().max(0);
+            for channel in 0..16 {
+                let id = map.ids[channel][kCtrlProgramChange as usize];
+                if id == NO_PARAM {
+                    continue;
+                }
+                for index in 0..count {
+                    let mut raw: ParameterInfo = std::mem::zeroed();
+                    if controller.getParameterInfo(index, &mut raw) == kResultOk && raw.id == id {
+                        map.program_steps[channel] = raw.stepCount.max(0) as u32;
+                        break;
+                    }
+                }
+            }
+        }
+        any.then_some(map)
+    }
+}
+
+/// Controller numbers a VST3 plugin can map: the 128 MIDI controllers, then
+/// channel aftertouch, pitch bend and program change.
+const MIDI_MAP_NUMBERS: usize = 131;
+const NO_PARAM: ParamID = ParamID::MAX;
+
+/// Where a plugin wants the MIDI it has no events for to go.
+struct MidiMap {
+    /// The parameter each controller number sets, on each channel.
+    ids: [[ParamID; MIDI_MAP_NUMBERS]; 16],
+    /// Steps of the program change parameter on each channel.
+    program_steps: [u32; 16],
+}
+
+impl MidiMap {
+    fn param(&self, channel: u8, number: u32) -> Option<ParamID> {
+        let id = self.ids[channel as usize & 0x0F][number as usize];
+        (id != NO_PARAM).then_some(id)
+    }
+}
+
 impl PluginInstance for Vst3Instance {
     fn descriptor(&self) -> &PluginDescriptor {
         &self.descriptor
@@ -372,6 +443,11 @@ impl PluginInstance for Vst3Instance {
             if has_event_input {
                 self.component.activateBus(EVENT, INPUT, 0, 1);
             }
+            let midi_map = if has_event_input {
+                self.midi_map()
+            } else {
+                None
+            };
 
             let mut setup = ProcessSetup {
                 processMode: REALTIME,
@@ -407,6 +483,7 @@ impl PluginInstance for Vst3Instance {
                 output_buses as usize,
                 sidechain,
                 has_event_input,
+                midi_map,
                 config,
                 edits_rx,
                 feedback_tx,
@@ -461,6 +538,11 @@ impl PluginInstance for Vst3Instance {
             Some((_, channels)) => channels.min(2),
             None => 0,
         }
+    }
+
+    fn accepts_midi(&self) -> bool {
+        // SAFETY: plain getter.
+        unsafe { self.component.getBusCount(EVENT, INPUT) > 0 }
     }
 
     fn params(&mut self) -> Vec<ParamInfo> {
@@ -748,6 +830,7 @@ pub(super) struct Vst3Processor {
     output_changes: ComWrapper<ParamChanges>,
     input_events: ComWrapper<EventList>,
     has_event_input: bool,
+    midi_map: Option<Box<MidiMap>>,
     /// Edits from the plugin's own editor.
     edits: Consumer<(u32, f64)>,
     /// Values reported by the plugin, for its controller.
@@ -770,6 +853,7 @@ impl Vst3Processor {
         output_bus_count: usize,
         sidechain: Option<(usize, usize)>,
         has_event_input: bool,
+        midi_map: Option<Box<MidiMap>>,
         config: &ActivateConfig,
         edits: Consumer<(u32, f64)>,
         feedback: Producer<(u32, f64)>,
@@ -836,44 +920,79 @@ impl Vst3Processor {
             output_changes: ParamChanges::new(),
             input_events: EventList::new(),
             has_event_input,
+            midi_map,
             edits,
             feedback,
             context,
         }
     }
 
-    /// Translate a MIDI note message into a VST3 event.
+    /// Translate a MIDI message for the plugin: notes and polyphonic
+    /// aftertouch become events; controllers, channel aftertouch, pitch
+    /// bend and program changes set the parameters the plugin maps them to.
     fn push_midi(&self, offset: u32, data: [u8; 3]) {
-        let channel = (data[0] & 0x0F) as i16;
-        let status = data[0] & 0xF0;
-        let note_on = status == 0x90 && data[2] > 0;
-        let note_off = status == 0x80 || (status == 0x90 && data[2] == 0);
-        if !note_on && !note_off {
-            return;
-        }
+        let [status, d1, d2] = data;
+        let channel = status & 0x0F;
+        let kind = status & 0xF0;
         // SAFETY: `Event` is plain data, valid when zeroed.
         let mut event: Event = unsafe { std::mem::zeroed() };
         event.sampleOffset = offset as i32;
         event.flags = 1; // kIsLive
-        if note_on {
-            event.r#type = 0; // kNoteOnEvent
-            event.__field0.noteOn = NoteOnEvent {
-                channel,
-                pitch: data[1] as i16,
-                tuning: 0.0,
-                velocity: data[2] as f32 / 127.0,
-                length: 0,
-                noteId: -1,
-            };
-        } else {
-            event.r#type = 1; // kNoteOffEvent
-            event.__field0.noteOff = NoteOffEvent {
-                channel,
-                pitch: data[1] as i16,
-                velocity: data[2] as f32 / 127.0,
-                noteId: -1,
-                tuning: 0.0,
-            };
+        match kind {
+            0x90 if d2 > 0 => {
+                event.r#type = 0; // kNoteOnEvent
+                event.__field0.noteOn = NoteOnEvent {
+                    channel: channel as i16,
+                    pitch: d1 as i16,
+                    tuning: 0.0,
+                    velocity: d2 as f32 / 127.0,
+                    length: 0,
+                    noteId: -1,
+                };
+            }
+            0x80 | 0x90 => {
+                event.r#type = 1; // kNoteOffEvent
+                event.__field0.noteOff = NoteOffEvent {
+                    channel: channel as i16,
+                    pitch: d1 as i16,
+                    velocity: d2 as f32 / 127.0,
+                    noteId: -1,
+                    tuning: 0.0,
+                };
+            }
+            0xA0 => {
+                event.r#type = 3; // kPolyPressureEvent
+                event.__field0.polyPressure = PolyPressureEvent {
+                    channel: channel as i16,
+                    pitch: d1 as i16,
+                    pressure: d2 as f32 / 127.0,
+                    noteId: -1,
+                };
+            }
+            _ => {
+                let Some(map) = self.midi_map.as_deref() else {
+                    return;
+                };
+                let (number, value) = match kind {
+                    0xB0 => (d1 as u32, d2 as f64 / 127.0),
+                    0xD0 => (kAfterTouch, d1 as f64 / 127.0),
+                    0xE0 => (kPitchBend, ((d2 as u32) << 7 | d1 as u32) as f64 / 16383.0),
+                    0xC0 => {
+                        let steps = map.program_steps[channel as usize];
+                        let value = if steps == 0 {
+                            d1 as f64 / 127.0
+                        } else {
+                            (d1 as u32).min(steps) as f64 / steps as f64
+                        };
+                        (kCtrlProgramChange, value)
+                    }
+                    _ => return,
+                };
+                if let Some(id) = map.param(channel, number) {
+                    self.input_changes.add(id, offset as i32, value);
+                }
+                return;
+            }
         }
         self.input_events.push(event);
     }

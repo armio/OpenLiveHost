@@ -100,14 +100,18 @@ impl App {
             }
         };
 
+        let engine = Engine::new(Box::new(HostLoader::new()));
         let repaint = cc.egui_ctx.clone();
-        let midi = MidiInputs::open(Some(Arc::new(move || repaint.request_repaint())));
+        let midi = MidiInputs::open(
+            Some(Arc::new(move || repaint.request_repaint())),
+            Some(engine.midi_input()),
+        );
 
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
         let mut app = Self {
             _show: olh_audio::cores::ShowActivity::begin(),
-            engine: Engine::new(Box::new(HostLoader::new())),
+            engine,
             audio: AudioManager::new(request.clone()),
             midi,
             settings,
