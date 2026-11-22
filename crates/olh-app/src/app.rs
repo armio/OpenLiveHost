@@ -26,6 +26,7 @@ use olh_plugins::HostLoader;
 use crate::audio::AudioManager;
 use crate::editor_window::EditorWindows;
 use crate::settings::AppSettings;
+use crate::thumbnails::{picture_key, Thumbnails};
 use crate::ui::cues::{cue_detail, CueInfo, NewCue};
 use crate::ui::kit::{self, Confirmation};
 use crate::ui::midi::{self as midi_ui, KeyEnd, MidiInfo, MidiTarget, RouteView};
@@ -72,6 +73,8 @@ pub struct App {
     settings: AppSettings,
     plugins: Vec<PluginDescriptor>,
     editors: EditorWindows,
+    /// Pictures of plugin editors, per kind of plugin.
+    thumbnails: Thumbnails,
     state: UiState,
     session_path: Option<PathBuf>,
     status: Status,
@@ -132,6 +135,7 @@ impl App {
 
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
+        let show_thumbnails = settings.show_plugin_thumbnails;
         let mut app = Self {
             _show: olh_audio::cores::ShowActivity::begin(),
             engine,
@@ -141,9 +145,11 @@ impl App {
             settings,
             plugins: olh_plugins::scan(),
             editors: EditorWindows::default(),
+            thumbnails: Thumbnails::new(cc.egui_ctx.clone(), Thumbnails::default_folder()),
             state: UiState {
                 show_timeline,
                 show_browser,
+                show_thumbnails,
                 ..UiState::default()
             },
             session_path: None,
@@ -1015,6 +1021,19 @@ impl App {
                 self.open_params(slot);
                 Ok(None)
             }
+            Action::TakeThumbnail(slot) => {
+                if self.editors.take_picture(slot) {
+                    Ok(Some("Taking a picture of the editor".into()))
+                } else {
+                    Err("Open the plugin's editor to take a picture of it".into())
+                }
+            }
+            Action::RemoveThumbnail(slot) => {
+                if let Some(slot) = self.engine.slot(slot) {
+                    self.thumbnails.remove(&thumbnail_key(slot.descriptor()));
+                }
+                Ok(None)
+            }
 
             Action::CaptureSnapshot(name) => {
                 let id = self.engine.capture_snapshot(name.clone());
@@ -1622,6 +1641,12 @@ impl App {
                             .count(),
                         midi_mute: slot.midi_mute(),
                         midi_muted: self.engine.midi_muted(slot.id()),
+                        thumbnail: if self.state.show_thumbnails {
+                            self.thumbnails.get(&thumbnail_key(slot.descriptor()))
+                        } else {
+                            None
+                        },
+                        native_editor: self.editors.is_open(slot.id()),
                     })
                     .collect(),
             });
@@ -2434,6 +2459,11 @@ fn cue_info<'a>(
     }
 }
 
+/// Where a kind of plugin's picture is kept.
+fn thumbnail_key(descriptor: &olh_core::PluginDescriptor) -> String {
+    picture_key(descriptor.format, &descriptor.id)
+}
+
 fn file_stem(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -2454,13 +2484,21 @@ impl eframe::App for App {
         self.run_osc(ctx);
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
+        for (slot, picture) in self.editors.take_pictures() {
+            if let Some(slot) = self.engine.slot(slot) {
+                self.thumbnails
+                    .store(&thumbnail_key(slot.descriptor()), &picture);
+            }
+        }
         self.mark_dropouts();
         self.poll_rescan();
         if self.state.show_timeline != self.settings.show_cpu_timeline
             || self.state.show_browser != self.settings.show_plugin_list
+            || self.state.show_thumbnails != self.settings.show_plugin_thumbnails
         {
             self.settings.show_cpu_timeline = self.state.show_timeline;
             self.settings.show_plugin_list = self.state.show_browser;
+            self.settings.show_plugin_thumbnails = self.state.show_thumbnails;
             self.settings.save();
         }
         if self.last_slow_poll.elapsed() >= Duration::from_secs(1) {

@@ -34,6 +34,9 @@ pub struct AppSettings {
     /// Whether the plugin list beside the chains is shown.
     #[serde(default = "shown")]
     pub show_plugin_list: bool,
+    /// Whether the chains show pictures of plugin editors.
+    #[serde(default = "shown")]
+    pub show_plugin_thumbnails: bool,
     /// Settings of one kind of plugin may be put on another, parameter by
     /// parameter.
     #[serde(default)]
@@ -56,6 +59,7 @@ impl Default for AppSettings {
             last_session: None,
             show_cpu_timeline: true,
             show_plugin_list: true,
+            show_plugin_thumbnails: true,
             settings_across_kinds: false,
         }
     }

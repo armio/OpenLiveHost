@@ -335,6 +335,16 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
             {
                 ui.close();
             }
+            if crate::editor_window::EditorWindows::supported()
+                && kit::check(ui, &mut state.show_thumbnails, "Plugin thumbnails")
+                    .on_hover_text(
+                        "A picture of each plugin's editor in its row, taken while the \
+                         editor is open. Kept on this computer for every copy of the plugin.",
+                    )
+                    .clicked()
+            {
+                ui.close();
+            }
             ui.separator();
             if ui
                 .button("Show log file")

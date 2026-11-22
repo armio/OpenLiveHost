@@ -7,6 +7,8 @@
 
 use olh_core::{Engine, EngineEvent, SlotId};
 
+use crate::thumbnails::Picture;
+
 /// All open plugin editor windows.
 #[derive(Default)]
 pub struct EditorWindows {
@@ -15,6 +17,8 @@ pub struct EditorWindows {
     /// Where the next window goes, so that windows do not stack exactly.
     #[cfg(target_os = "macos")]
     cascade: Option<(f64, f64)>,
+    /// Pictures of editors taken since they were last collected.
+    pictures: Vec<(SlotId, Picture)>,
 }
 
 impl EditorWindows {
@@ -81,15 +85,45 @@ impl EditorWindows {
         }
     }
 
+    /// Take a picture of a plugin's editor now, if its window is open.
+    pub fn take_picture(&mut self, slot: SlotId) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            match self.windows.get_mut(&slot) {
+                Some(window) => {
+                    window.picture_soon(std::time::Duration::ZERO);
+                    true
+                }
+                None => false,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = slot;
+            false
+        }
+    }
+
+    /// The pictures of editors taken since the last call.
+    pub fn take_pictures(&mut self) -> Vec<(SlotId, Picture)> {
+        std::mem::take(&mut self.pictures)
+    }
+
     /// Per-frame housekeeping: notice windows the user closed or resized and
-    /// windows whose plugin is gone.
+    /// windows whose plugin is gone, and take pictures of editors.
     pub fn update(&mut self, engine: &mut Engine) {
         #[cfg(target_os = "macos")]
         {
+            let pictures = &mut self.pictures;
             let gone: Vec<SlotId> = self
                 .windows
                 .iter_mut()
-                .filter_map(|(slot, window)| (!window.update(engine, *slot)).then_some(*slot))
+                .filter_map(|(slot, window)| {
+                    if let Some(picture) = window.picture() {
+                        pictures.push((*slot, picture));
+                    }
+                    (!window.update(engine, *slot)).then_some(*slot)
+                })
                 .collect();
             for slot in gone {
                 if let Some(window) = self.windows.remove(&slot) {
@@ -129,6 +163,7 @@ impl EditorWindows {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
+    use std::time::{Duration, Instant};
 
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
@@ -136,11 +171,22 @@ mod macos {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use olh_core::{Engine, ParentWindow, SlotId};
 
+    use crate::capture::{self, Pending};
+    use crate::thumbnails::Picture;
+
+    /// The first picture of an editor, once it has had time to draw.
+    const FIRST_PICTURE: Duration = Duration::from_millis(1500);
+    /// Then another every so often, to follow what it shows.
+    const PICTURE_EVERY: Duration = Duration::from_secs(20);
+
     pub struct EditorWindow {
         window: Retained<NSWindow>,
         /// Content size we last agreed on with the plugin.
         size: (u32, u32),
         resizable: bool,
+        /// When the next picture of the editor is due, and one being taken.
+        next_picture: Instant,
+        taking: Option<Pending>,
     }
 
     fn content_size(window: &NSWindow) -> Option<(u32, u32)> {
@@ -220,7 +266,37 @@ mod macos {
                 window,
                 size,
                 resizable,
+                next_picture: Instant::now() + FIRST_PICTURE,
+                taking: None,
             })
+        }
+
+        /// Take the next picture in `delay`.
+        pub fn picture_soon(&mut self, delay: Duration) {
+            self.next_picture = self.next_picture.min(Instant::now() + delay);
+        }
+
+        /// A picture of the editor, when one is ready; starts the next when
+        /// it is due and the window can be seen.
+        pub fn picture(&mut self) -> Option<Picture> {
+            let mut ready = None;
+            if let Some(taking) = &self.taking {
+                if let Some(outcome) = taking.take() {
+                    ready = outcome;
+                    self.taking = None;
+                }
+            }
+            let now = Instant::now();
+            if self.taking.is_none()
+                && now >= self.next_picture
+                && self.window.isVisible()
+                && !self.window.isMiniaturized()
+                && self.window.isOnActiveSpace()
+            {
+                self.taking = Some(capture::capture(&self.window));
+                self.next_picture = now + PICTURE_EVERY;
+            }
+            ready
         }
 
         pub fn focus(&self) {
@@ -232,6 +308,8 @@ mod macos {
             self.size = (width, height);
             self.window
                 .setContentSize(NSSize::new(width as f64, height as f64));
+            // It may show something else now.
+            self.picture_soon(Duration::from_secs(1));
         }
 
         /// Returns false once the window should be torn down.

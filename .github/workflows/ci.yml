@@ -65,6 +65,11 @@ jobs:
           sleep 8
           screencapture -x app-editors.png || echo "screenshot not available"
           wait $APP
+          # The editors' pictures for the chains' thumbnails.
+          ls -la "$HOME/Library/Application Support/OpenLiveHost/Thumbnails" \
+            || echo "no thumbnails were taken"
+          grep -i -E "thumbnail|ScreenCaptureKit|picture of window" \
+            "$HOME/Library/Logs/OpenLiveHost/OpenLiveHost.log" || true
       # Build OpenLiveHost.app and open it the way the Finder does, through
       # LaunchServices: the bundle, its Info.plist, its signature and the app
       # starting without a terminal. It writes its log to a file.

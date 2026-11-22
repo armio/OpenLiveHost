@@ -21,6 +21,15 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   them, a level meter at each end, a mute, and a bypass that takes every
   plugin out at once (each keeps its own bypass for when the chain goes back
   in). Mono, stereo, mono in and stereo out, or up to 64 channels wide.
+- **Plugin thumbnails** — each plugin's row in a chain shows a picture of
+  the top of its editor, so a chain reads at a glance. The picture is taken
+  when the editor opens and every 20 seconds while it stays open (or by
+  *Thumbnail → Take a new picture* in the plugin's menu), and every copy of
+  that plugin shows it, in this session and the next. Hovering shows the
+  whole picture; pressing it opens the editor and dragging it moves the
+  plugin. *Setup → Plugin thumbnails* hides them. macOS only, since editors
+  open only there; on macOS 14.4 and later no screen-recording permission
+  is asked for.
 - **Plugins only where they fit** — a plugin runs at the width of its chain
   or not at all: nothing is summed to mono, spread or passed around it. The
   *Add plugin* list greys out what a chain cannot take and says why
