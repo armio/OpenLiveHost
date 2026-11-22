@@ -2366,7 +2366,7 @@ impl Engine {
                 return Err(EngineError::InvalidRoute(format!(
                     "{} has no channel {}",
                     c.name,
-                    channel + 1
+                    u64::from(channel) + 1
                 )));
             }
             Ok(())
@@ -2388,7 +2388,7 @@ impl Engine {
                     return Err(EngineError::InvalidRoute(if target.sidechain_inputs == 0 {
                         format!("{name} has no sidechain input")
                     } else {
-                        format!("{name} has no sidechain channel {}", channel + 1)
+                        format!("{name} has no sidechain channel {}", u64::from(channel) + 1)
                     }));
                 }
             }
@@ -2487,7 +2487,7 @@ impl Engine {
                 .map(|ch| {
                     Route::new(
                         Source::Hardware {
-                            channel: first + ch as u32,
+                            channel: first.saturating_add(ch as u32),
                         },
                         to(ch),
                     )
@@ -2663,7 +2663,7 @@ impl Engine {
             for ch in 0..channels {
                 self.routes.push(Route::new(
                     Source::Hardware {
-                        channel: first + ch,
+                        channel: first.saturating_add(ch),
                     },
                     Dest::Chain {
                         chain: id,
@@ -2694,7 +2694,7 @@ impl Engine {
                         channel: ch,
                     },
                     Dest::Hardware {
-                        channel: first + ch,
+                        channel: first.saturating_add(ch),
                     },
                 ));
             }
@@ -4202,7 +4202,7 @@ fn classify_patch(mut pairs: Vec<(u32, u32)>, channels: u32) -> HardwarePatch {
         && pairs
             .iter()
             .enumerate()
-            .all(|(i, (ch, hw))| *ch == i as u32 && *hw == first + i as u32);
+            .all(|(i, (ch, hw))| *ch == i as u32 && first.checked_add(i as u32) == Some(*hw));
     if consecutive {
         HardwarePatch::Consecutive(first)
     } else {

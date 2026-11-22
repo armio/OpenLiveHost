@@ -1056,7 +1056,7 @@ fn fuzz_settings_and_controller_files() {
                 for bytes in [[0xB0u8, 7, 100], [0x90, 60, 127], [0xE0, 0, 64]] {
                     show.engine.handle_midi_from("Faders", &bytes);
                 }
-                let _ = show.engine.remove_controller(id);
+                show.engine.remove_controller(id);
             }
             show.run(1)
         });

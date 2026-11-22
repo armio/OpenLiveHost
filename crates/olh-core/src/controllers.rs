@@ -321,17 +321,23 @@ impl ControlSource {
             ControlSource::Cc {
                 channel,
                 controller,
-            } => format!("CC {controller} · ch {}", channel + 1),
+            } => format!("CC {controller} · ch {}", u16::from(*channel) + 1),
             ControlSource::Note { channel, note } => {
                 format!(
                     "Note {} · ch {}",
                     crate::midi_route::note_name(*note),
-                    channel + 1
+                    u16::from(*channel) + 1
                 )
             }
-            ControlSource::PitchBend { channel } => format!("Pitch bend · ch {}", channel + 1),
+            ControlSource::PitchBend { channel } => {
+                format!("Pitch bend · ch {}", u16::from(*channel) + 1)
+            }
             ControlSource::Program { channel, program } => {
-                format!("Program {} · ch {}", program + 1, channel + 1)
+                format!(
+                    "Program {} · ch {}",
+                    u16::from(*program) + 1,
+                    u16::from(*channel) + 1
+                )
             }
             ControlSource::Osc { address } => address.clone(),
         }
