@@ -239,6 +239,19 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
             {
                 ui.close();
             }
+            ui.separator();
+            if ui
+                .button("Show log file")
+                .on_hover_text(
+                    "What the app has been doing, and why something failed: plugins that \
+                     could not be loaded, audio devices that went away. The run before is \
+                     kept beside it.",
+                )
+                .clicked()
+            {
+                actions.push(Action::ShowLog);
+                ui.close();
+            }
         });
     });
 }

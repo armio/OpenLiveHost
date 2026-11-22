@@ -39,6 +39,8 @@ pub struct Options {
     pub demo: bool,
     /// Start empty instead of reopening the last session.
     pub new_session: bool,
+    /// Shift was held as the app opened, which also starts it empty.
+    pub shift_held: bool,
     /// Open the editors of the first few plugins once running (used by the
     /// automated launch check).
     pub open_editors: bool,
@@ -140,8 +142,14 @@ impl App {
 
         if options.demo {
             app.build_demo();
-        } else if options.new_session {
+        } else if options.new_session || options.shift_held {
             // Nothing to load; the way out if the last session misbehaves.
+            if options.shift_held {
+                app.info(
+                    "Started with an empty session because Shift was held. \
+                     Session → Open finds the last one.",
+                );
+            }
         } else if let Some(path) = options.session.or(app.settings.last_session.clone()) {
             if path.exists() {
                 app.load_session(&path);
@@ -666,6 +674,11 @@ impl App {
                 Ok(Some("CPU timeline cleared".into()))
             }
             Action::ExportLoadHistory => self.export_load_history(),
+            Action::ShowLog => {
+                let path = crate::logging::file().ok_or("There is no log file")?;
+                reveal(&path).map_err(|e| format!("Could not show {}: {e}", path.display()))?;
+                Ok(None)
+            }
             Action::ResetDropouts => {
                 self.dropouts = 0;
                 Ok(None)
@@ -698,7 +711,7 @@ impl App {
                 let shown = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
                 let more = names.len().saturating_sub(3);
                 message.push_str(&format!(
-                    " · {} could not be loaded: {shown}{} (see the log)",
+                    " · {} could not be loaded: {shown}{} (Setup → Show log file)",
                     names.len(),
                     if more > 0 {
                         format!(" and {more} more")
@@ -991,6 +1004,20 @@ impl App {
             self.shown_title = title;
         }
     }
+}
+
+/// Show a file in the Finder (on other systems, open its folder).
+fn reveal(path: &Path) -> std::io::Result<()> {
+    let mut command = if cfg!(target_os = "macos") {
+        let mut open = std::process::Command::new("open");
+        open.arg("-R").arg(path);
+        open
+    } else {
+        let mut open = std::process::Command::new("xdg-open");
+        open.arg(path.parent().unwrap_or(path));
+        open
+    };
+    command.spawn().map(drop)
 }
 
 fn file_stem(path: &Path) -> String {

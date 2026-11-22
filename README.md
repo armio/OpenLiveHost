@@ -131,25 +131,44 @@ cd OpenLiveHost
 ```
 
 ```bash
-cargo run --release
+packaging/macos/build-app.sh --install
 ```
 
-The first build takes a few minutes. To look around without touching your
-audio setup, start with an example session and no device:
-
-```bash
-cargo run --release -- --demo --null-audio
-```
+That builds **OpenLiveHost.app** and puts it in your Applications folder
+(your own, `~/Applications`, if the shared one is not writable). From then
+on it is an app like any other: open it from the Finder, Launchpad, Spotlight
+or the Dock. The first build takes a few minutes; run the same command again
+to update after pulling new changes. Without `--install` the app is left in
+`target/release/OpenLiveHost.app`.
 
 The app reopens the last session on launch. If that ever goes wrong (a
-plugin that misbehaves while loading, say), `--new` starts empty instead.
+plugin that misbehaves while loading, say), **hold Shift while it opens** to
+start with an empty session instead; *Session → Open* still finds the last
+one.
+
+To look around without touching your audio setup, start with an example
+session and no device:
+
+```bash
+open -a OpenLiveHost --args --demo --null-audio
+```
+
+For working on the code, `cargo run --release` still starts it straight from
+the terminal.
 
 Notes for macOS:
 
-- **Microphone permission.** macOS only delivers audio input to apps the user
-  has approved. When started from a terminal, the prompt names your terminal
-  app; approve it, or inputs will be silent. A proper `.app` bundle is on the
-  roadmap.
+- **Microphone permission.** macOS only delivers audio input to apps you
+  have approved. The first time audio comes in, it asks whether OpenLiveHost
+  may use the microphone; say yes, or inputs will be silent (*System
+  Settings → Privacy & Security → Microphone* changes it later). The app is
+  signed for your Mac only, so after building a new version macOS may ask
+  again. Started from a terminal with `cargo run`, the question names your
+  terminal app instead.
+- **The log.** *Setup → Show log file* shows it in the Finder:
+  `~/Library/Logs/OpenLiveHost/OpenLiveHost.log`, with the run before beside
+  it. Console opens it too. Plugins that could not be loaded, devices that
+  went away and any crash are in it.
 - **An input device and an output device.** Pick them under *Setup → Audio
   device*: the same interface for both, two different devices (say, the
   built-in microphone and speakers), or *None* for one of them. Two devices
@@ -341,7 +360,8 @@ Roughly in order:
 - CLAP hosting
 - MIDI routed to instrument plugins (today MIDI only drives controls)
 - Spreading chains across CPU cores
-- A signed `.app` bundle
+- A signed and notarized download, so the app runs on other Macs without
+  being built there (needs an Apple Developer ID)
 - Per-route send levels in the interface
 - MIDI output and OSC control
 - Undo, session autosave and backups
