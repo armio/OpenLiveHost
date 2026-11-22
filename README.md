@@ -54,9 +54,14 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   Mac (v2 and v3), with their own editor windows. Plugins that publish no
   editor get the system's generic one.
 - **VST3** — press *Rescan* in the plugin list to find them. Each new plugin
-  is loaded once to see what it contains and the result is cached; a plugin
-  that crashes the scan is skipped from then on instead of taking the host
-  down at every launch.
+  is loaded once to see what it contains and the result is cached.
+- **Rescans that can't hurt the show** — a rescan never loads a plugin into
+  the host. New plugins are looked at by separate scanner processes, a few
+  at a time, while the audio and the interface carry on; the plugin list
+  shows how far it has got. A plugin that crashes or hangs while being
+  looked at only takes its scanner down: it is reported by name, the rest
+  are looked at by a fresh scanner, and what was found is saved as it comes
+  in.
 - **Snapshots** — store and recall the parameters of every plugin plus
   gains, mutes and bypasses. Recall is by parameter (glitch-free, the
   default) or by full plugin state. Any chain or plugin can be made

@@ -614,3 +614,43 @@ fn loader_refuses_formats_it_cannot_host_yet() {
     descriptor.format = PluginFormat::Vst3;
     assert!(loader.instantiate(&descriptor).is_err());
 }
+
+fn delay_and_lowpass(plugin: &PluginDescriptor) -> bool {
+    plugin.id == "aufx:dely:appl" || plugin.id == "aufx:lpas:appl"
+}
+
+#[test]
+fn a_rescan_asks_audio_units_their_widths_in_scanner_processes() {
+    use olh_plugins::scanner::{Rescan, RescanOptions, Worker, WORKER_FLAG};
+    let root = std::env::temp_dir().join(format!("olh-au-rescan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let worker = Worker::program(env!("CARGO_BIN_EXE_olh-scan-worker"), [WORKER_FLAG]);
+    let mut options = RescanOptions::new(worker);
+    options.vst3_folders = Vec::new();
+    options.vst3_cache = Some(root.join("vst3.json"));
+    options.widths_cache = Some(root.join("widths.json"));
+    options.audio_unit_filter = Some(delay_and_lowpass);
+    let report = Rescan::start(options).wait();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.looked_at, 2);
+    for id in ["aufx:dely:appl", "aufx:lpas:appl"] {
+        let plugin = report.plugins.iter().find(|p| p.id == id).expect(id);
+        assert!(
+            plugin.widths.is_some_and(|w| w.contains(2)),
+            "{id}: {:?}",
+            plugin.widths
+        );
+    }
+    // Kept for the next launch.
+    let mut listed = vec![apple("aufx", "dely")];
+    listed[0].version = report
+        .plugins
+        .iter()
+        .find(|p| p.id == "aufx:dely:appl")
+        .unwrap()
+        .version
+        .clone();
+    olh_plugins::widths::apply_from(&root.join("widths.json"), &mut listed);
+    assert!(listed[0].widths.is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -137,6 +137,20 @@ pub fn notice(ui: &mut Ui, tone: Tone, add: impl FnOnce(&mut Ui)) {
 
 /// What a list shows when it has nothing in it: what belongs here and how to
 /// put it there.
+/// A thin bar for how far something that takes a while has got, from 0 to
+/// 1. `spoken` says the same in words.
+pub fn progress_bar(ui: &mut Ui, fraction: f32, spoken: &str) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(2), theme::WELL);
+    let mut done = rect;
+    done.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    painter.rect_filled(done, CornerRadius::same(2), theme::INK_SOFT);
+    response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, spoken));
+    response
+}
+
 pub fn empty_state(ui: &mut Ui, title: &str, body: &str) {
     ui.add_space(6.0);
     ui.label(

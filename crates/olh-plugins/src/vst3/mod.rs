@@ -1,9 +1,10 @@
 //! VST3 hosting.
 //!
-//! * [`scan`] finds the VST3 plugins installed on the machine. Finding out
-//!   what a bundle contains means loading its code, which is slow and can
-//!   crash, so results are cached and a crash guard blocks a bundle that
-//!   took the host down last time.
+//! * [`find_bundles`] finds the VST3 bundles installed on the machine, and
+//!   [`cached`] lists the plugins in them as the last rescan found them.
+//!   Finding out what a bundle contains means loading its code, which is
+//!   slow and can crash, so it is only done by a rescan, in scanner
+//!   processes (see [`crate::scanner`]).
 //! * [`Vst3Loader`] instantiates plugins and keeps their modules loaded.
 
 use std::collections::HashMap;
@@ -117,43 +118,47 @@ fn describe(module: &Module) -> Vec<PluginDescriptor> {
         .collect()
 }
 
-/// Load one bundle and list the plugins in it.
+/// Load one bundle into this process and list the plugins in it. The bundle
+/// stays loaded; the host leaves this to scanner processes.
 pub fn scan_bundle(path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
     Ok(describe(&Module::load(path)?))
 }
 
+/// What a bundle contained when it was last looked at.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-struct CachedBundle {
-    path: PathBuf,
-    /// Modification time when it was scanned, in seconds.
-    modified: u64,
-    plugins: Vec<PluginDescriptor>,
+pub(crate) struct CachedBundle {
+    pub path: PathBuf,
+    /// Modification time when it was looked at, in seconds.
+    pub modified: u64,
+    pub plugins: Vec<PluginDescriptor>,
 }
 
+/// What each installed bundle contains, kept between launches.
 #[derive(Serialize, Deserialize, Default, Debug)]
-struct Cache {
+pub(crate) struct Cache {
     #[serde(default)]
-    bundles: Vec<CachedBundle>,
-    /// Bundles that crashed the host while being scanned.
-    #[serde(default)]
-    blocked: Vec<PathBuf>,
+    pub bundles: Vec<CachedBundle>,
 }
 
 impl Cache {
-    fn load(file: &Path) -> Self {
+    pub fn load(file: &Path) -> Self {
         std::fs::read_to_string(file)
             .ok()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self, file: &Path) {
+    pub fn save(&self, file: &Path) {
         let result = (|| -> std::io::Result<()> {
             if let Some(folder) = file.parent() {
                 std::fs::create_dir_all(folder)?;
             }
             let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-            std::fs::write(file, json)
+            // Written whole, then put in place: a rescan saves as it goes,
+            // and a reader must never see half a file.
+            let partial = file.with_extension("partial");
+            std::fs::write(&partial, json)?;
+            std::fs::rename(&partial, file)
         })();
         if let Err(err) = result {
             log::warn!(
@@ -164,7 +169,7 @@ impl Cache {
     }
 }
 
-fn modified_seconds(path: &Path) -> u64 {
+pub(crate) fn modified_seconds(path: &Path) -> u64 {
     let stamp = |p: &Path| {
         std::fs::metadata(p)
             .and_then(|m| m.modified())
@@ -179,10 +184,6 @@ fn modified_seconds(path: &Path) -> u64 {
 /// Where the scan cache lives by default.
 pub fn default_cache_file() -> Option<PathBuf> {
     dirs::cache_dir().map(|dir| dir.join("OpenLiveHost").join("vst3-plugins.json"))
-}
-
-fn marker_file(cache_file: &Path) -> PathBuf {
-    cache_file.with_extension("scanning")
 }
 
 /// The VST3 plugins found by the last scan, without touching any plugin.
@@ -200,94 +201,6 @@ pub fn cached_in(cache_file: &Path) -> Vec<PluginDescriptor> {
         .collect()
 }
 
-/// The outcome of a scan.
-#[derive(Debug, Default)]
-pub struct ScanReport {
-    pub plugins: Vec<PluginDescriptor>,
-    /// Bundles that could not be loaded, with the reason.
-    pub failed: Vec<(PathBuf, String)>,
-    /// Bundles skipped because they crashed an earlier scan.
-    pub blocked: Vec<PathBuf>,
-}
-
-/// Scan the standard folders. `progress` is called with each bundle before
-/// it is loaded.
-pub fn scan(progress: &mut dyn FnMut(&Path)) -> ScanReport {
-    match default_cache_file() {
-        Some(file) => scan_in(&search_paths(), &file, progress),
-        None => ScanReport::default(),
-    }
-}
-
-/// Scan specific folders with a specific cache file.
-///
-/// Bundles that have not changed since they were last scanned are taken
-/// from the cache. Before a bundle is loaded its path is written to a
-/// marker file; if the host dies while loading it, the next scan finds the
-/// marker and blocks that bundle instead of crashing again.
-pub fn scan_in(
-    folders: &[PathBuf],
-    cache_file: &Path,
-    progress: &mut dyn FnMut(&Path),
-) -> ScanReport {
-    let mut cache = Cache::load(cache_file);
-    let marker = marker_file(cache_file);
-    if let Ok(crashed) = std::fs::read_to_string(&marker) {
-        let crashed = PathBuf::from(crashed.trim());
-        log::warn!(
-            "{} crashed the previous scan and will be skipped",
-            crashed.display()
-        );
-        if !cache.blocked.contains(&crashed) {
-            cache.blocked.push(crashed);
-        }
-        let _ = std::fs::remove_file(&marker);
-        cache.save(cache_file);
-    }
-
-    let mut report = ScanReport::default();
-    let mut bundles = Vec::new();
-    for path in find_bundles(folders) {
-        if cache.blocked.contains(&path) {
-            report.blocked.push(path);
-            continue;
-        }
-        let modified = modified_seconds(&path);
-        let known = cache
-            .bundles
-            .iter()
-            .find(|b| b.path == path && b.modified == modified);
-        let entry = match known {
-            Some(entry) => entry.clone(),
-            None => {
-                progress(&path);
-                if let Some(folder) = marker.parent() {
-                    let _ = std::fs::create_dir_all(folder);
-                }
-                let _ = std::fs::write(&marker, path.display().to_string());
-                let result = scan_bundle(&path);
-                let _ = std::fs::remove_file(&marker);
-                match result {
-                    Ok(plugins) => CachedBundle {
-                        path,
-                        modified,
-                        plugins,
-                    },
-                    Err(err) => {
-                        report.failed.push((path, err.to_string()));
-                        continue;
-                    }
-                }
-            }
-        };
-        report.plugins.extend(entry.plugins.iter().cloned());
-        bundles.push(entry);
-    }
-    cache.bundles = bundles;
-    cache.save(cache_file);
-    report
-}
-
 /// Instantiates VST3 plugins. Modules stay loaded for the lifetime of the
 /// loader so that every instance of a plugin shares one copy of its code.
 #[derive(Default)]
@@ -303,6 +216,11 @@ impl Vst3Loader {
         let module = Arc::new(Module::load(path)?);
         self.modules.insert(path.to_path_buf(), module.clone());
         Ok(module)
+    }
+
+    /// Load a bundle, keeping it loaded, and list the plugins in it.
+    pub fn describe(&mut self, path: &Path) -> Result<Vec<PluginDescriptor>, PluginError> {
+        Ok(describe(&*self.module(path)?))
     }
 
     pub fn instantiate(
@@ -360,41 +278,6 @@ mod tests {
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().any(|p| p.ends_with("Top.VST3")));
         assert!(found.iter().any(|p| p.ends_with("Deep.vst3")));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn a_bundle_that_crashed_the_last_scan_is_blocked() {
-        let root = std::env::temp_dir().join(format!("olh-vst3-guard-{}", std::process::id()));
-        let bundle = root.join("plugins").join("Crashy.vst3");
-        std::fs::create_dir_all(&bundle).unwrap();
-        let cache_file = root.join("cache.json");
-        // Simulate a host that died while loading the bundle.
-        std::fs::write(marker_file(&cache_file), bundle.display().to_string()).unwrap();
-
-        let mut loaded = Vec::new();
-        let report = scan_in(&[root.join("plugins")], &cache_file, &mut |p| {
-            loaded.push(p.to_path_buf())
-        });
-        assert!(loaded.is_empty(), "the bundle must not be loaded again");
-        assert_eq!(report.blocked, vec![bundle.clone()]);
-        assert!(!marker_file(&cache_file).exists());
-
-        // The block is remembered.
-        let report = scan_in(&[root.join("plugins")], &cache_file, &mut |_| {});
-        assert_eq!(report.blocked, vec![bundle]);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn empty_bundles_fail_without_taking_the_scan_down() {
-        let root = std::env::temp_dir().join(format!("olh-vst3-empty-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("plugins").join("Empty.vst3")).unwrap();
-        let cache_file = root.join("cache.json");
-        let report = scan_in(&[root.join("plugins")], &cache_file, &mut |_| {});
-        assert!(report.plugins.is_empty());
-        assert_eq!(report.failed.len(), 1);
-        assert!(cached_in(&cache_file).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

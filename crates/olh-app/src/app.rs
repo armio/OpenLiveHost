@@ -14,6 +14,7 @@ use olh_core::{
     ChainId, Engine, EngineError, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat,
     SidechainSource, SlotId,
 };
+use olh_plugins::scanner::{Rescan, RescanOptions, Worker};
 use olh_plugins::HostLoader;
 
 use crate::audio::AudioManager;
@@ -76,6 +77,8 @@ pub struct App {
     started: Instant,
     open_editors_pending: bool,
     exit_after: Option<f64>,
+    /// The rescan of the plugins, while one runs.
+    rescan: Option<Rescan>,
 }
 
 impl App {
@@ -127,6 +130,7 @@ impl App {
             started: Instant::now(),
             open_editors_pending: options.open_editors,
             exit_after: options.exit_after,
+            rescan: None,
         };
 
         // Audio first, so that a session's plugins are activated as they load.
@@ -635,28 +639,16 @@ impl App {
                 Ok(None)
             }
             Action::RescanPlugins => {
-                // Loads new and changed VST3 bundles, which can take a while.
-                let (plugins, report) = olh_plugins::rescan(&mut |bundle| {
-                    log::info!("scanning {}", bundle.display());
-                });
-                self.plugins = plugins;
-                for (bundle, reason) in &report.failed {
-                    log::warn!("{}: {reason}", bundle.display());
+                if self.rescan.is_some() {
+                    return Ok(None);
                 }
-                let mut message = format!("{} plugins found", self.plugins.len());
-                if !report.failed.is_empty() {
-                    message.push_str(&format!(
-                        " · {} VST3 bundle(s) could not be loaded (see the log)",
-                        report.failed.len()
-                    ));
-                }
-                if !report.blocked.is_empty() {
-                    message.push_str(&format!(
-                        " · {} skipped after crashing an earlier scan",
-                        report.blocked.len()
-                    ));
-                }
-                Ok(Some(message))
+                // New plugins are loaded in scanner processes, never here;
+                // the rescan reports back as it goes (see `poll_rescan`).
+                let worker = Worker::this_program()
+                    .map_err(|e| format!("Could not rescan: this program was not found: {e}"))?;
+                self.rescan = Some(Rescan::start(RescanOptions::new(worker)));
+                self.state.rescan = Some(Default::default());
+                Ok(Some("Rescanning the plugins…".into()))
             }
             Action::ToggleTimeline => {
                 self.state.show_timeline = !self.state.show_timeline;
@@ -670,6 +662,44 @@ impl App {
             Action::ResetDropouts => {
                 self.dropouts = 0;
                 Ok(None)
+            }
+        }
+    }
+
+    /// Follow a running rescan, and take its result when it is done.
+    fn poll_rescan(&mut self) {
+        let Some(rescan) = &mut self.rescan else {
+            return;
+        };
+        self.state.rescan = Some(rescan.progress().clone());
+        if !rescan.is_finished() {
+            return;
+        }
+        let report = self.rescan.take().map(Rescan::wait).unwrap_or_default();
+        self.state.rescan = None;
+        self.plugins = report.plugins;
+        self.learn_widths();
+        let mut message = format!("Rescan done: {} plugins", self.plugins.len());
+        match report.failed.as_slice() {
+            [] => self.info(message),
+            [(name, reason)] => {
+                message.push_str(&format!(" · {name} could not be loaded: {reason}"));
+                self.error(message);
+            }
+            failed => {
+                let names: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+                let shown = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+                let more = names.len().saturating_sub(3);
+                message.push_str(&format!(
+                    " · {} could not be loaded: {shown}{} (see the log)",
+                    names.len(),
+                    if more > 0 {
+                        format!(" and {more} more")
+                    } else {
+                        String::new()
+                    }
+                ));
+                self.error(message);
             }
         }
     }
@@ -967,6 +997,7 @@ impl eframe::App for App {
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
         self.mark_dropouts();
+        self.poll_rescan();
         if self.state.show_timeline != self.settings.show_cpu_timeline
             || self.state.show_browser != self.settings.show_plugin_list
         {
