@@ -558,6 +558,14 @@ pub trait PluginInstance {
         false
     }
 
+    /// Whether it sends MIDI out (an arpeggiator, a sequencer, a MIDI
+    /// effect): such a plugin can be where a MIDI route takes its MIDI
+    /// from. What it sends comes out of `process` as [`EventKind::Midi`]
+    /// events.
+    fn produces_midi(&self) -> bool {
+        false
+    }
+
     /// Whether it can take one channel in and give two out: the plugin that
     /// widens a mono-in chain to stereo, then activated with one input
     /// channel. `None` if that cannot be known before trying.

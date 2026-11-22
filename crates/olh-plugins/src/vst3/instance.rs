@@ -348,6 +348,50 @@ impl Vst3Instance {
     }
 }
 
+/// The MIDI message a VST3 output event stands for, if it stands for one:
+/// notes, polyphonic aftertouch, and the "legacy" controller events that
+/// carry controllers, channel aftertouch, pitch bend and program changes.
+fn midi_of(event: &Event) -> Option<[u8; 3]> {
+    let seven = |value: f32| (value * 127.0).round().clamp(0.0, 127.0) as u8;
+    // SAFETY: the union field read is the one the event's type says.
+    unsafe {
+        match event.r#type as u32 {
+            0 => {
+                let e = event.__field0.noteOn;
+                let channel = (e.channel as u8) & 0x0F;
+                Some([
+                    0x90 | channel,
+                    (e.pitch as u8) & 0x7F,
+                    seven(e.velocity).max(1),
+                ])
+            }
+            1 => {
+                let e = event.__field0.noteOff;
+                let channel = (e.channel as u8) & 0x0F;
+                Some([0x80 | channel, (e.pitch as u8) & 0x7F, seven(e.velocity)])
+            }
+            3 => {
+                let e = event.__field0.polyPressure;
+                let channel = (e.channel as u8) & 0x0F;
+                Some([0xA0 | channel, (e.pitch as u8) & 0x7F, seven(e.pressure)])
+            }
+            65535 => {
+                let e = event.__field0.midiCCOut;
+                let channel = (e.channel as u8) & 0x0F;
+                let (value, value2) = ((e.value as u8) & 0x7F, (e.value2 as u8) & 0x7F);
+                match e.controlNumber as u32 {
+                    n if n < 128 => Some([0xB0 | channel, n as u8, value]),
+                    n if n == kAfterTouch => Some([0xD0 | channel, value, 0]),
+                    n if n == kPitchBend => Some([0xE0 | channel, value, value2]),
+                    n if n == kCtrlProgramChange => Some([0xC0 | channel, value, 0]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Controller numbers a VST3 plugin can map: the 128 MIDI controllers, then
 /// channel aftertouch, pitch bend and program change.
 const MIDI_MAP_NUMBERS: usize = 131;
@@ -448,6 +492,10 @@ impl PluginInstance for Vst3Instance {
             } else {
                 None
             };
+            let has_event_output = self.component.getBusCount(EVENT, OUTPUT) > 0;
+            if has_event_output {
+                self.component.activateBus(EVENT, OUTPUT, 0, 1);
+            }
 
             let mut setup = ProcessSetup {
                 processMode: REALTIME,
@@ -482,7 +530,7 @@ impl PluginInstance for Vst3Instance {
                 input_buses as usize,
                 output_buses as usize,
                 sidechain,
-                has_event_input,
+                (has_event_input, has_event_output),
                 midi_map,
                 config,
                 edits_rx,
@@ -543,6 +591,11 @@ impl PluginInstance for Vst3Instance {
     fn accepts_midi(&self) -> bool {
         // SAFETY: plain getter.
         unsafe { self.component.getBusCount(EVENT, INPUT) > 0 }
+    }
+
+    fn produces_midi(&self) -> bool {
+        // SAFETY: plain getter.
+        unsafe { self.component.getBusCount(EVENT, OUTPUT) > 0 }
     }
 
     fn params(&mut self) -> Vec<ParamInfo> {
@@ -830,6 +883,9 @@ pub(super) struct Vst3Processor {
     output_changes: ComWrapper<ParamChanges>,
     input_events: ComWrapper<EventList>,
     has_event_input: bool,
+    /// What the plugin sends out, for the MIDI routes.
+    output_events: ComWrapper<EventList>,
+    has_event_output: bool,
     midi_map: Option<Box<MidiMap>>,
     /// Edits from the plugin's own editor.
     edits: Consumer<(u32, f64)>,
@@ -852,7 +908,7 @@ impl Vst3Processor {
         input_bus_count: usize,
         output_bus_count: usize,
         sidechain: Option<(usize, usize)>,
-        has_event_input: bool,
+        (has_event_input, has_event_output): (bool, bool),
         midi_map: Option<Box<MidiMap>>,
         config: &ActivateConfig,
         edits: Consumer<(u32, f64)>,
@@ -920,6 +976,8 @@ impl Vst3Processor {
             output_changes: ParamChanges::new(),
             input_events: EventList::new(),
             has_event_input,
+            output_events: EventList::new(),
+            has_event_output,
             midi_map,
             edits,
             feedback,
@@ -1008,6 +1066,7 @@ impl PluginProcessor for Vst3Processor {
         self.input_changes.clear();
         self.output_changes.clear();
         self.input_events.clear();
+        self.output_events.clear();
         for event in ctx.events_in {
             match event.kind {
                 EventKind::Param { id, value } => {
@@ -1073,7 +1132,13 @@ impl PluginProcessor for Vst3Processor {
             } else {
                 ptr::null_mut()
             },
-            outputEvents: ptr::null_mut(),
+            outputEvents: if self.has_event_output {
+                self.output_events
+                    .as_com_ref::<IEventList>()
+                    .map_or(ptr::null_mut(), |e| e.as_ptr())
+            } else {
+                ptr::null_mut()
+            },
             processContext: &mut self.context,
         };
 
@@ -1087,6 +1152,18 @@ impl PluginProcessor for Vst3Processor {
             return;
         }
         self.ports.store(ctx.audio);
+
+        if self.has_event_output {
+            let events_out = &mut *ctx.events_out;
+            self.output_events.for_each(|event| {
+                if let Some(data) = midi_of(event) {
+                    events_out.push(olh_core::plugin::Event::midi(
+                        event.sampleOffset.max(0) as u32,
+                        data,
+                    ));
+                }
+            });
+        }
 
         for (id, value) in self.output_changes.last_values() {
             // Dropped if the main thread is not keeping up; these are

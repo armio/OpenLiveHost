@@ -9,7 +9,7 @@ use olh_core::engine::{Engine, EngineError};
 use olh_core::midi::{ControlTarget, MidiTrigger};
 use olh_core::midi_route::{MidiDest, MidiSource, ValueRange};
 use olh_core::plugin::{
-    ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginFormat,
+    ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginFormat,
     PluginInstance, PluginLoader, PluginProcessor, ProcessContext,
 };
 use olh_core::{AudioConfig, ChainId, RtProcessor, Session, SlotId};
@@ -20,7 +20,8 @@ const BLOCK: usize = 64;
 type Heard = Arc<Mutex<HashMap<String, Vec<[u8; 3]>>>>;
 
 /// A plugin that takes MIDI (`test.synth`) and writes down every message,
-/// or one that does not (`test.fx`).
+/// one that does not (`test.fx`), or one that also sends every note it is
+/// given back out a fifth higher (`test.echo`).
 struct TestPlugin {
     descriptor: PluginDescriptor,
     heard: Heard,
@@ -29,6 +30,7 @@ struct TestPlugin {
 struct Recorder {
     name: String,
     heard: Heard,
+    echo: bool,
 }
 
 impl PluginInstance for TestPlugin {
@@ -43,13 +45,18 @@ impl PluginInstance for TestPlugin {
         Ok(Box::new(Recorder {
             name: self.descriptor.name.clone(),
             heard: self.heard.clone(),
+            echo: self.descriptor.id == "test.echo",
         }))
     }
 
     fn deactivate(&mut self, _processor: Box<dyn PluginProcessor>) {}
 
     fn accepts_midi(&self) -> bool {
-        self.descriptor.id == "test.synth"
+        self.descriptor.id == "test.synth" || self.descriptor.id == "test.echo"
+    }
+
+    fn produces_midi(&self) -> bool {
+        self.descriptor.id == "test.echo"
     }
 
     fn params(&mut self) -> Vec<ParamInfo> {
@@ -85,6 +92,14 @@ impl PluginProcessor for Recorder {
                 _ => None,
             })
             .collect();
+        if self.echo {
+            for [status, note, velocity] in &midi {
+                if matches!(status & 0xF0, 0x80 | 0x90) {
+                    ctx.events_out
+                        .push(Event::midi(0, [*status, note + 7, *velocity]));
+                }
+            }
+        }
         if !midi.is_empty() {
             let mut heard = self.heard.lock().unwrap();
             heard.entry(self.name.clone()).or_default().extend(midi);
@@ -106,7 +121,7 @@ impl PluginLoader for Loader {
         descriptor: &PluginDescriptor,
     ) -> Result<Box<dyn PluginInstance>, PluginError> {
         match descriptor.id.as_str() {
-            "test.synth" | "test.fx" => Ok(Box::new(TestPlugin {
+            "test.synth" | "test.fx" | "test.echo" => Ok(Box::new(TestPlugin {
                 descriptor: descriptor.clone(),
                 heard: self.heard.clone(),
             })),
@@ -776,4 +791,73 @@ fn midi_never_goes_round_in_a_loop() {
         sent(&rig.engine),
         [("IAC Bus 1".to_string(), vec![0x90, 62, 100])]
     );
+}
+
+#[test]
+fn midi_from_a_plugin_plays_other_plugins_and_outputs() {
+    let mut rig = Rig::new();
+    let echo = rig.add("test.echo", "Echo");
+    let piano = rig.add("test.synth", "Piano");
+    let synth = rig.add("test.synth", "Synth");
+    assert!(rig.engine.produces_midi(echo));
+    assert!(!rig.engine.produces_midi(piano));
+    rig.engine
+        .add_midi_route(port("Keys"), MidiDest::Plugin { slot: echo })
+        .unwrap();
+    let from_echo = MidiSource::Plugin { slot: echo };
+    let id = rig
+        .engine
+        .add_midi_route(from_echo.clone(), MidiDest::Plugin { slot: piano })
+        .unwrap();
+    rig.engine
+        .add_midi_route(from_echo.clone(), out_port("Hardware"))
+        .unwrap();
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+
+    keys.send(&[0x90, 60, 100]);
+    block(&mut rt);
+    assert_eq!(rig.heard("Echo"), [[0x90, 60, 100]]);
+    // What the echo sent arrives in the next block.
+    assert!(rig.heard("Piano").is_empty());
+    assert_eq!(
+        sent(&rig.engine),
+        [("Hardware".to_string(), vec![0x90, 67, 100])]
+    );
+    block(&mut rt);
+    assert_eq!(rig.heard("Piano"), [[0x90, 67, 100]]);
+    assert_eq!(rig.engine.midi_route_activity(id), 1);
+
+    // Plugins that send no MIDI cannot be a source.
+    assert!(rig
+        .engine
+        .add_midi_route(
+            MidiSource::Plugin { slot: piano },
+            MidiDest::Plugin { slot: synth }
+        )
+        .is_err());
+    // MIDI never comes back to the plugin that sent it.
+    assert!(rig
+        .engine
+        .add_midi_route(from_echo.clone(), MidiDest::Plugin { slot: echo })
+        .is_err());
+    let echo2 = rig.add("test.echo", "Echo 2");
+    rig.engine
+        .add_midi_route(from_echo, MidiDest::Plugin { slot: echo2 })
+        .unwrap();
+    assert!(rig
+        .engine
+        .add_midi_route(
+            MidiSource::Plugin { slot: echo2 },
+            MidiDest::Plugin { slot: echo }
+        )
+        .is_err());
+
+    // Routes from a plugin go with it.
+    rig.engine.remove_plugin(echo).unwrap();
+    assert!(rig
+        .engine
+        .midi_routes()
+        .iter()
+        .all(|r| r.from.slot() != Some(echo) && r.to.slot() != Some(echo)));
 }

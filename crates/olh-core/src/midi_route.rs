@@ -40,13 +40,27 @@ pub enum MidiSource {
     AllInputs,
     /// One input, by the name of its port.
     Port { name: String },
+    /// What a plugin sends out (an arpeggiator, a sequencer). It arrives
+    /// one block later than it was sent.
+    Plugin { slot: SlotId },
 }
 
 impl MidiSource {
+    /// Its name, where it has one of its own (a plugin's comes from the
+    /// session).
     pub fn label(&self) -> &str {
         match self {
             MidiSource::AllInputs => "All MIDI inputs",
             MidiSource::Port { name } => name,
+            MidiSource::Plugin { .. } => "A plugin",
+        }
+    }
+
+    /// The plugin it takes MIDI from, if it takes MIDI from one.
+    pub fn slot(&self) -> Option<SlotId> {
+        match self {
+            MidiSource::Plugin { slot } => Some(*slot),
+            _ => None,
         }
     }
 }

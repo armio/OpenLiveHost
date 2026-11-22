@@ -341,7 +341,13 @@ fn print_session(engine: &Engine) {
         } else {
             format!(" ({})", words.join(", "))
         };
-        println!("MIDI {} → {to}{words}", route.from.label());
+        let from = match &route.from {
+            olh_core::MidiSource::Plugin { slot } => engine
+                .slot(*slot)
+                .map_or("?", |slot| slot.descriptor().name.as_str()),
+            other => other.label(),
+        };
+        println!("MIDI {from} → {to}{words}");
     }
     println!(
         "{} snapshots, {} cues, {} MIDI controls, {} MIDI routes",

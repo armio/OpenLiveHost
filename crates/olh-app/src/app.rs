@@ -426,9 +426,12 @@ impl App {
             }
             Action::RemoveMidiRoute(id) => {
                 let route = self.engine.midi_route(*id)?;
-                let to = self.midi_route_to(&route.to);
+                let (from, to) = (
+                    self.midi_route_from(&route.from),
+                    self.midi_route_to(&route.to),
+                );
                 Some(questions::remove_midi_route(&midi_ui::route_title(
-                    route, &to,
+                    &from, &to,
                 )))
             }
             Action::DeleteSnapshot(id) => {
@@ -1081,6 +1084,18 @@ impl App {
         Ok(Some(message))
     }
 
+    /// The name of where a route takes MIDI from.
+    fn midi_route_from(&self, from: &MidiSource) -> String {
+        match from {
+            MidiSource::Plugin { slot } => self
+                .engine
+                .slot(*slot)
+                .map(|s| s.descriptor().name.clone())
+                .unwrap_or_else(|| "a plugin that is gone".to_string()),
+            other => other.label().to_string(),
+        }
+    }
+
     /// The name of where a route sends MIDI: its plugin's or its output's.
     fn midi_route_to(&self, to: &MidiDest) -> String {
         match to {
@@ -1149,6 +1164,7 @@ impl App {
                 }
                 let active = now.duration_since(seen.1) < LIT_FOR;
                 let to = self.midi_route_to(&route.to);
+                let from = self.midi_route_from(&route.from);
                 let (place, resting, muted) = match &route.to {
                     MidiDest::Plugin { slot } => (
                         self.engine
@@ -1165,14 +1181,38 @@ impl App {
                         false,
                     ),
                 };
+                let resting = resting.or_else(|| {
+                    let slot = route.from.slot()?;
+                    (!self.engine.produces_midi(slot)).then(|| format!("{from} is not loaded"))
+                });
                 RouteView {
                     route,
+                    from,
                     to,
                     place,
                     resting,
                     muted,
                     active,
                 }
+            })
+            .collect()
+    }
+
+    /// Every plugin that sends MIDI out, chain by chain.
+    fn midi_sources(&self) -> Vec<MidiTarget> {
+        self.engine
+            .chains()
+            .iter()
+            .flat_map(|chain| {
+                chain
+                    .slots()
+                    .iter()
+                    .filter(|slot| self.engine.produces_midi(slot.id()))
+                    .map(move |slot| MidiTarget {
+                        slot: slot.id(),
+                        plugin: slot.descriptor().name.clone(),
+                        chain: chain.name().to_string(),
+                    })
             })
             .collect()
     }
@@ -1479,6 +1519,7 @@ impl eframe::App for App {
             let routes = self.midi_route_views(now);
             let targets = self.midi_targets();
             let outputs = self.midi_out.port_names();
+            let sources = self.midi_sources();
             midi_ui::midi_routing_window(
                 &ctx,
                 &MidiInfo {
@@ -1486,6 +1527,7 @@ impl eframe::App for App {
                     targets: &targets,
                     ports: &midi_ports,
                     outputs: &outputs,
+                    sources: &sources,
                 },
                 &mut self.state,
                 &mut actions,

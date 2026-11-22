@@ -13,6 +13,7 @@ use block2::RcBlock;
 use objc2_audio_toolbox::{
     kAUParameterListener_AnyParameter, kAudioUnitProperty_ClassInfo,
     kAudioUnitProperty_ElementCount, kAudioUnitProperty_HostCallbacks, kAudioUnitProperty_Latency,
+    kAudioUnitProperty_MIDIOutputCallback, kAudioUnitProperty_MIDIOutputCallbackInfo,
     kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitProperty_ParameterInfo,
     kAudioUnitProperty_ParameterList, kAudioUnitProperty_ParameterStringFromValue,
     kAudioUnitProperty_ParameterValueStrings, kAudioUnitProperty_PresentPreset,
@@ -847,6 +848,20 @@ impl PluginInstance for AuInstance {
         self.wants_midi
     }
 
+    fn produces_midi(&self) -> bool {
+        // A unit that sends MIDI names its outputs.
+        // SAFETY: the unit is valid while the instance lives.
+        unsafe {
+            super::property_info(
+                self.unit,
+                kAudioUnitProperty_MIDIOutputCallbackInfo,
+                kAudioUnitScope_Global,
+                0,
+            )
+        }
+        .is_some_and(|(size, _)| size > 0)
+    }
+
     fn activate(
         &mut self,
         config: &ActivateConfig,
@@ -916,6 +931,23 @@ impl PluginInstance for AuInstance {
                 config,
                 self.wants_midi,
             ));
+
+            // What it sends out is collected while it renders, for the
+            // MIDI routes.
+            if self.produces_midi() {
+                let callback = MidiOutputCallback {
+                    callback: Some(collect_midi_sent),
+                    user_data: (&mut *processor.midi_sent as *mut MidiSent).cast(),
+                };
+                processor.sends_midi = super::set_property(
+                    self.unit,
+                    kAudioUnitProperty_MIDIOutputCallback,
+                    kAudioUnitScope_Global,
+                    0,
+                    &callback,
+                )
+                .is_ok();
+            }
 
             if inputs > 0 {
                 let status = self.connect_input(0, Some(&mut *processor.render));
@@ -1002,9 +1034,22 @@ impl PluginInstance for AuInstance {
                 AudioUnitUninitialize(self.unit);
                 self.initialized = false;
             }
-            // The callback context dies with the processor.
+            // The callback contexts die with the processor.
             if self.has_input {
                 let _ = self.connect_input(0, None);
+            }
+            if self.produces_midi() {
+                let none = MidiOutputCallback {
+                    callback: None,
+                    user_data: ptr::null_mut(),
+                };
+                let _ = super::set_property(
+                    self.unit,
+                    kAudioUnitProperty_MIDIOutputCallback,
+                    kAudioUnitScope_Global,
+                    0,
+                    &none,
+                );
             }
             if self.keyed {
                 let _ = self.connect_input(SIDECHAIN_BUS, None);
@@ -1429,6 +1474,64 @@ pub(super) struct AuProcessor {
     render: Box<RenderState>,
     timestamp: AudioTimeStamp,
     wants_midi: bool,
+    /// What the unit sends out while it renders, and whether it was given
+    /// the callback that collects it.
+    midi_sent: Box<MidiSent>,
+    sends_midi: bool,
+}
+
+/// MIDI an Audio Unit sent out during one render, collected by
+/// [`collect_midi_sent`].
+struct MidiSent {
+    messages: Vec<[u8; 3]>,
+}
+
+/// Messages an Audio Unit can send out in one block.
+const MAX_MIDI_SENT: usize = 512;
+
+/// `AUMIDIOutputCallbackStruct`.
+#[repr(C)]
+struct MidiOutputCallback {
+    callback: Option<
+        unsafe extern "C-unwind" fn(
+            *mut c_void,
+            *const AudioTimeStamp,
+            u32,
+            *const coremidi_sys::MIDIPacketList,
+        ) -> i32,
+    >,
+    user_data: *mut c_void,
+}
+
+/// Called by the unit, during `AudioUnitRender` on the audio thread, with
+/// the MIDI it sends out. Allocation-free: messages beyond the capacity are
+/// dropped.
+unsafe extern "C-unwind" fn collect_midi_sent(
+    user_data: *mut c_void,
+    _time: *const AudioTimeStamp,
+    _output: u32,
+    list: *const coremidi_sys::MIDIPacketList,
+) -> i32 {
+    if user_data.is_null() || list.is_null() {
+        return 0;
+    }
+    let sent = &mut *user_data.cast::<MidiSent>();
+    let count = ptr::addr_of!((*list).numPackets).read_unaligned();
+    let mut packet = ptr::addr_of!((*list).packet).cast::<coremidi_sys::MIDIPacket>();
+    for _ in 0..count {
+        let len = ptr::addr_of!((*packet).length).read_unaligned() as usize;
+        let data =
+            std::slice::from_raw_parts(ptr::addr_of!((*packet).data).cast::<u8>(), len.min(256));
+        olh_core::midi::split_messages(data, |message| {
+            if sent.messages.len() < MAX_MIDI_SENT {
+                let mut bytes = [0; 3];
+                bytes[..message.len()].copy_from_slice(message);
+                sent.messages.push(bytes);
+            }
+        });
+        packet = coremidi_sys::MIDIPacketNext(packet);
+    }
+    0
 }
 
 // SAFETY: the processor is used by one thread at a time (the engine moves
@@ -1475,6 +1578,10 @@ impl AuProcessor {
             }),
             timestamp,
             wants_midi,
+            midi_sent: Box::new(MidiSent {
+                messages: Vec::with_capacity(MAX_MIDI_SENT),
+            }),
+            sends_midi: false,
         }
     }
 }
@@ -1550,6 +1657,11 @@ impl PluginProcessor for AuProcessor {
             )
         };
         self.timestamp.mSampleTime += frames as f64;
+        if self.sends_midi {
+            for data in self.midi_sent.messages.drain(..) {
+                ctx.events_out.push(olh_core::plugin::Event::midi(0, data));
+            }
+        }
         if status != 0 {
             // Leave the chain's audio untouched: a failing effect passes
             // signal rather than dropping it.

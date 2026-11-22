@@ -19,6 +19,8 @@ use super::{theme, windows, Action, SlotView, UiState};
 /// What the window needs to know about a route.
 pub struct RouteView {
     pub route: MidiRoute,
+    /// Where it takes MIDI from: an input, every input, or a plugin's name.
+    pub from: String,
     /// Where it sends MIDI: the plugin's name or the output's, and the
     /// plugin's chain or *MIDI output*.
     pub to: String,
@@ -54,11 +56,13 @@ pub struct MidiInfo<'a> {
     pub ports: &'a [String],
     /// The MIDI outputs connected now.
     pub outputs: &'a [String],
+    /// Plugins that send MIDI out, which a route can take MIDI from.
+    pub sources: &'a [MidiTarget],
 }
 
 /// `Keys → Piano`
-pub fn route_title(route: &MidiRoute, to: &str) -> String {
-    format!("{} → {to}", route.from.label())
+pub fn route_title(from: &str, to: &str) -> String {
+    format!("{from} → {to}")
 }
 
 /// What a route holds back and changes, in a few words.
@@ -226,7 +230,7 @@ fn route_list(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &m
             for view in info.routes {
                 let selected = state.selected_midi_route == Some(view.route.id);
                 let quiet = !view.route.enabled || view.resting.is_some();
-                let title = route_title(&view.route, &view.to);
+                let title = route_title(&view.from, &view.to);
                 let frame = kit::row_frame(selected, quiet).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.set_min_height(theme::ROW_HEIGHT);
@@ -311,7 +315,7 @@ fn editor(
                  notes it was playing stop",
             );
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(kit::heading(route_title(&route, &view.to))).truncate());
+                ui.add(Label::new(kit::heading(route_title(&view.from, &view.to))).truncate());
             });
         },
     );
@@ -329,7 +333,7 @@ fn editor(
     }
 
     kit::section(ui, "From", |ui| {
-        source_picker(ui, &mut route, info.ports);
+        source_picker(ui, &mut route, &view.from, info);
     });
     kit::section(ui, "To", |ui| {
         let label = format!("{} · {}", view.to, view.place);
@@ -388,13 +392,13 @@ fn editor(
     }
 }
 
-fn source_picker(ui: &mut Ui, route: &mut MidiRoute, ports: &[String]) {
+fn source_picker(ui: &mut Ui, route: &mut MidiRoute, label: &str, info: &MidiInfo<'_>) {
+    let ports = info.ports;
     let connected = match &route.from {
-        MidiSource::AllInputs => true,
         MidiSource::Port { name } => ports.contains(name),
+        _ => true,
     };
-    let label = route.from.label().to_string();
-    let mut pick = Pill::new(&label);
+    let mut pick = Pill::new(label);
     if !connected {
         pick = pick.detail("Not connected");
     }
@@ -420,6 +424,27 @@ fn source_picker(ui: &mut Ui, route: &mut MidiRoute, ports: &[String]) {
             };
             if ui.add(Button::selectable(here, text)).clicked() {
                 route.from = MidiSource::Port { name: name.clone() };
+                ui.close();
+            }
+        }
+        if !info.sources.is_empty() {
+            ui.label(kit::caption("Plugins that send MIDI"));
+        }
+        for source in info.sources {
+            // Not the plugin the route plays: MIDI never comes back.
+            if route.to.slot() == Some(source.slot) {
+                continue;
+            }
+            let here = route.from.slot() == Some(source.slot);
+            if ui
+                .add(Button::selectable(
+                    here,
+                    format!("{} · {}", source.plugin, source.chain),
+                ))
+                .on_hover_text("What it sends arrives one block later")
+                .clicked()
+            {
+                route.from = MidiSource::Plugin { slot: source.slot };
                 ui.close();
             }
         }
@@ -853,7 +878,7 @@ mod tests {
     #[test]
     fn routes_are_named_and_summed_up_in_words() {
         let mut r = route();
-        assert_eq!(route_title(&r, "Piano"), "Keys → Piano");
+        assert_eq!(route_title(r.from.label(), "Piano"), "Keys → Piano");
         assert_eq!(route_summary(&r), "Everything, unchanged");
         r.filter = MidiFilter {
             notes: ValueRange::new(0, 59),
@@ -862,7 +887,7 @@ mod tests {
         r.transform.transpose = -12;
         assert_eq!(route_summary(&r), "Keys C-2–B2 · transposed −12");
         r.from = MidiSource::AllInputs;
-        assert_eq!(route_title(&r, "Pad"), "All MIDI inputs → Pad");
+        assert_eq!(route_title(r.from.label(), "Pad"), "All MIDI inputs → Pad");
     }
 
     #[test]

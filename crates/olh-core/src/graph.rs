@@ -68,7 +68,7 @@ impl RouteTarget {
     }
 }
 use crate::parallel::{CoresSeen, HelperSetup, Helpers, Job, Schedule};
-use crate::plugin::{Event, EventQueue, PluginProcessor, ProcessContext, Transport};
+use crate::plugin::{Event, EventKind, EventQueue, PluginProcessor, ProcessContext, Transport};
 use crate::session::SlotId;
 use crate::util::{AtomicF32, AtomicF64, NoDenormals};
 
@@ -352,13 +352,29 @@ impl SlotShared {
         self.meter_output(audio);
     }
 
-    /// Pass on what the plugin reported in this block.
+    /// The MIDI the plugin sent out in this block.
+    ///
+    /// # Safety
+    /// Only by the device's thread, once every chain of the block is done.
+    unsafe fn midi_sent(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
+        let rt = &*self.rt.get();
+        rt.events_out.iter().filter_map(|event| match event.kind {
+            EventKind::Midi(data) => Some(data),
+            _ => None,
+        })
+    }
+
+    /// Pass on what the plugin reported in this block (not the MIDI it
+    /// sent, which only the routes take).
     ///
     /// # Safety
     /// Only by the device's thread, once every chain of the block is done.
     unsafe fn send_events(&self, messages: &mut Producer<RtMessage>) {
         let rt = &mut *self.rt.get();
         for event in rt.events_out.iter() {
+            if matches!(event.kind, EventKind::Midi(_)) {
+                continue;
+            }
             // If the control thread is not keeping up these are dropped; they
             // are notifications, not state.
             let _ = messages.push(RtMessage::PluginEvent {
@@ -536,8 +552,11 @@ impl MidiRouteShared {
 /// A MIDI route as one graph sees it.
 pub(crate) struct GraphMidiRoute {
     pub shared: Arc<MidiRouteShared>,
-    /// The input port it takes MIDI from; every port when `None`.
+    /// The input port it takes MIDI from; every port when `None`, unless it
+    /// takes MIDI from a plugin.
     pub port: Option<u16>,
+    /// The plugin it takes MIDI from, where it is in this graph.
+    pub from_plugin: Option<(usize, usize)>,
     /// An input it does not take MIDI from although it takes from every
     /// input: the one named like the output it sends to, which would send
     /// its own MIDI round in a loop.
@@ -738,7 +757,8 @@ impl Graph {
                 continue;
             }
             for route in &self.midi_routes {
-                if route.port.is_some_and(|port| port != packet.port)
+                if route.from_plugin.is_some()
+                    || route.port.is_some_and(|port| port != packet.port)
                     || route.skip_port == Some(packet.port)
                 {
                     continue;
@@ -757,6 +777,37 @@ impl Graph {
                 if passed > 0 {
                     route.shared.passed.fetch_add(passed, Ordering::Relaxed);
                 }
+            }
+        }
+    }
+
+    /// Run what plugins sent out in this block through the routes that take
+    /// MIDI from them. It reaches the plugins it goes to in their next
+    /// block.
+    ///
+    /// # Safety
+    /// Only by the device's thread, once every chain of the block is done.
+    unsafe fn route_plugin_midi(&self, out: &mut Producer<MidiPacket>) {
+        for route in &self.midi_routes {
+            let Some((chain, slot)) = route.from_plugin else {
+                continue;
+            };
+            let from = &self.chains[chain].slots[slot].shared;
+            let state = &mut *route.shared.state.get();
+            let mut passed = 0;
+            for data in from.midi_sent() {
+                let send = |msg| {
+                    self.deliver(route.target, out, msg);
+                    passed += 1;
+                };
+                if route.muted {
+                    state.process_muted(&route.transform, data, send);
+                } else {
+                    state.process(&route.filter, &route.transform, data, send);
+                }
+            }
+            if passed > 0 {
+                route.shared.passed.fetch_add(passed, Ordering::Relaxed);
             }
         }
     }
@@ -906,6 +957,7 @@ impl Graph {
             }
         }
 
+        self.route_plugin_midi(midi_out);
         for chain in &self.chains {
             for slot in &chain.slots {
                 slot.shared.send_events(messages);

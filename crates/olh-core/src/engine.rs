@@ -2684,12 +2684,22 @@ impl Engine {
                             .then(|| self.midi_input.port_number(name)),
                     ),
                 };
+                let from_plugin = match &route.from {
+                    MidiSource::Plugin { slot } => {
+                        if !self.produces_midi(*slot) {
+                            return None;
+                        }
+                        Some(*places.get(slot)?)
+                    }
+                    _ => None,
+                };
                 Some(GraphMidiRoute {
                     shared: self.midi_route_cells.get(&route.id)?.clone(),
                     port: match &route.from {
-                        MidiSource::AllInputs => None,
                         MidiSource::Port { name } => Some(self.midi_input.port_number(name)),
+                        _ => None,
                     },
+                    from_plugin,
                     skip_port,
                     filter: route.filter,
                     transform: route.transform,
@@ -3063,9 +3073,59 @@ impl Engine {
             .is_some_and(|instance| instance.accepts_midi())
     }
 
+    /// Whether the plugin in a slot sends MIDI out.
+    pub fn produces_midi(&self, slot: SlotId) -> bool {
+        self.slot(slot)
+            .and_then(|s| s.instance.as_ref())
+            .is_some_and(|instance| instance.produces_midi())
+    }
+
+    /// Whether MIDI from plugin `from` would come back to it if it were
+    /// routed to plugin `to`: `to` is `from`, or sends MIDI on to it.
+    fn closes_midi_loop(&self, from: SlotId, to: SlotId, ignore: Option<MidiRouteId>) -> bool {
+        let mut seen = vec![to];
+        let mut next = vec![to];
+        while let Some(at) = next.pop() {
+            if at == from {
+                return true;
+            }
+            for route in &self.midi_routes {
+                if Some(route.id) == ignore || route.from.slot() != Some(at) {
+                    continue;
+                }
+                if let Some(slot) = route.to.slot() {
+                    if !seen.contains(&slot) {
+                        seen.push(slot);
+                        next.push(slot);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// A route can go to any plugin that takes MIDI, and to one that is not
     /// loaded (it is kept for when the plugin is back).
     fn validate_midi_route(&self, route: &MidiRoute) -> Result<(), EngineError> {
+        if let MidiSource::Plugin { slot: from } = route.from {
+            let slot = self.slot(from).ok_or(EngineError::NoSuchSlot(from))?;
+            if let Some(instance) = slot.instance.as_ref() {
+                if !instance.produces_midi() {
+                    return Err(EngineError::InvalidRoute(format!(
+                        "{} sends no MIDI",
+                        slot.descriptor.name
+                    )));
+                }
+            }
+            if let Some(to) = route.to.slot() {
+                if self.closes_midi_loop(from, to, Some(route.id)) {
+                    return Err(EngineError::InvalidRoute(format!(
+                        "MIDI from {} would come back to it",
+                        slot.descriptor.name
+                    )));
+                }
+            }
+        }
         match &route.to {
             MidiDest::Plugin { slot: id } => {
                 let slot = self.slot(*id).ok_or(EngineError::NoSuchSlot(*id))?;
@@ -3191,7 +3251,8 @@ impl Engine {
     fn drop_midi_routes_to(&mut self, slots: &[SlotId]) {
         let cells = &mut self.midi_route_cells;
         self.midi_routes.retain(|r| {
-            let keep = !r.to.slot().is_some_and(|slot| slots.contains(&slot));
+            let gone = |slot: Option<SlotId>| slot.is_some_and(|slot| slots.contains(&slot));
+            let keep = !gone(r.to.slot()) && !gone(r.from.slot());
             if !keep {
                 cells.remove(&r.id);
             }
@@ -3610,8 +3671,17 @@ impl Engine {
             .midi_routes
             .iter()
             .filter_map(|r| {
+                // Only routes into the chain's plugins: one from a copied
+                // plugin to anything outside would be heard twice.
                 let slot = *slots.get(&r.to.slot()?)?;
+                let from = match &r.from {
+                    MidiSource::Plugin { slot } => MidiSource::Plugin {
+                        slot: slots.get(slot).copied().unwrap_or(*slot),
+                    },
+                    other => other.clone(),
+                };
                 Some(MidiRoute {
+                    from,
                     to: MidiDest::Plugin { slot },
                     ..r.clone()
                 })
