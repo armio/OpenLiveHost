@@ -52,6 +52,17 @@ pub fn remove_plugin(plugin: &str, chain: &str) -> Confirmation {
     }
 }
 
+/// Before a MIDI route is removed. `title` names it: `Keys → Piano`.
+pub fn remove_midi_route(title: &str) -> Confirmation {
+    Confirmation {
+        title: format!("Remove {title}?"),
+        body: "The route and what it lets through and changes are removed; notes it is \
+               playing stop. This cannot be undone."
+            .to_string(),
+        confirm: "Remove route".to_string(),
+    }
+}
+
 /// Before a snapshot is deleted. `cues` is how many cues recall it.
 pub fn delete_snapshot(name: &str, cues: usize) -> Confirmation {
     let consequence = if cues == 0 {
@@ -99,6 +110,14 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_midi_route_names_it_and_its_notes() {
+        let question = remove_midi_route("Keys → Piano");
+        assert_eq!(question.title, "Remove Keys → Piano?");
+        assert!(question.body.contains("notes it is playing stop"));
+        assert_eq!(question.confirm, "Remove route");
+    }
+
+    #[test]
     fn deleting_a_snapshot_says_what_happens_to_its_cues() {
         let unused = delete_snapshot("Verse", 0);
         assert_eq!(unused.title, "Delete snapshot Verse?");
@@ -134,6 +153,7 @@ mod tests {
             remove_chain("A", 3),
             remove_plugin("A", "B"),
             delete_snapshot("A", 2),
+            remove_midi_route("Keys → Piano"),
         ] {
             assert!(question.title.ends_with('?'));
             assert!(!question.title.to_lowercase().contains("are you sure"));

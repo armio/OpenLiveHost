@@ -47,7 +47,7 @@ read. Five things follow.
 
 **One green.** It lights what is live: the GO button, the light of a plugin
 in the signal path, the cue that is on, the snapshot recalled last, signal on
-a meter, keyboard focus. There is one lit *button* on screen at a time. A
+a meter, a MIDI route that MIDI is getting through, keyboard focus. There is one lit *button* on screen at a time. A
 button that cannot be used yet is unlit glass, never a dimmed green.
 
 **Amber and red are for trouble.** A level near the top, a busy processor, a
@@ -154,6 +154,8 @@ room.
 | Menu | `menu`, `menu_spacing` | Hangs on a button. Items are a fingertip high and sit close |
 | Segmented control | `segmented` | A choice between a few visible options |
 | Checkbox | `check` | A ringed box that fills with a tick |
+| Toggle chip | `toggle_chip` | One of a row of on/off choices (the sixteen MIDI channels): raised when on, ringed when off |
+| Stepper | `stepper` | A whole number: − and + a fingertip each, the figure between dragged sideways or typed into |
 | Search field | `search_field` | |
 | Row | `row_frame` | Rests on its card, lifts under the pointer, keeps a ring when selected |
 | Section | `section` | A titled group in a dialog |

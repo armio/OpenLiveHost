@@ -1,5 +1,5 @@
 //! Floating windows: plugin parameters, audio settings, the routing matrix
-//! and MIDI control assignments.
+//! and MIDI control assignments. MIDI routing has its own module, `midi`.
 
 use eframe::egui::{
     self, Align, ComboBox, Grid, Id, Label, Layout, RichText, Role, ScrollArea, Sense, Slider,
@@ -986,6 +986,34 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
         ControlTarget::NextCue => "next cue".to_string(),
         ControlTarget::PreviousCue => "previous cue".to_string(),
         ControlTarget::TapTempo => "tap tempo".to_string(),
+        ControlTarget::StopAllNotes => "stop all notes".to_string(),
+    }
+}
+
+/// Which MIDI inputs are connected: a light and their names.
+pub fn midi_inputs_notice(ui: &mut Ui, ports: &[String]) {
+    if ports.is_empty() {
+        kit::notice(ui, Tone::Neutral, |ui| {
+            kit::text_row(ui, |ui| {
+                kit::led(ui, Led::Off);
+                ui.label(kit::strong("No MIDI inputs are connected"));
+            });
+            ui.label(
+                RichText::new("A controller is picked up as soon as it is plugged in.")
+                    .color(theme::INK_SOFT),
+            );
+        });
+    } else {
+        kit::notice(ui, Tone::Neutral, |ui| {
+            kit::text_row(ui, |ui| {
+                kit::led(ui, Led::On);
+                ui.label(kit::strong(match ports.len() {
+                    1 => "Listening to 1 input".to_string(),
+                    n => format!("Listening to {n} inputs"),
+                }));
+            });
+            ui.add(Label::new(RichText::new(ports.join(" · ")).color(theme::INK_SOFT)).wrap());
+        });
     }
 }
 
@@ -1006,48 +1034,24 @@ pub fn mappings_window(
         .default_pos([320.0, 120.0])
         .default_size([480.0, 400.0])
         .show(ctx, |ui| {
-            if midi_ports.is_empty() {
-                kit::notice(ui, Tone::Neutral, |ui| {
-                    kit::text_row(ui, |ui| {
-                        kit::led(ui, Led::Off);
-                        ui.label(kit::strong("No MIDI inputs are connected"));
-                    });
-                    ui.label(
-                        RichText::new("A controller is picked up as soon as it is plugged in.")
-                            .color(theme::INK_SOFT),
-                    );
-                });
-            } else {
-                kit::notice(ui, Tone::Neutral, |ui| {
-                    kit::text_row(ui, |ui| {
-                        kit::led(ui, Led::On);
-                        ui.label(kit::strong(match midi_ports.len() {
-                            1 => "Listening to 1 input".to_string(),
-                            n => format!("Listening to {n} inputs"),
-                        }));
-                    });
-                    ui.add(
-                        Label::new(RichText::new(midi_ports.join(" · ")).color(theme::INK_SOFT))
-                            .wrap(),
-                    );
-                });
-            }
+            midi_inputs_notice(ui, midi_ports);
             ui.add_space(8.0);
 
             kit::section(ui, "Assign a control", |ui| {
                 ui.add(
                     Label::new(RichText::new(
                         "Choose MIDI learn in the menu of a chain, gain, plugin, parameter, \
-                         snapshot or cue, then move the control. These three have no \
-                         menu of their own:",
+                         snapshot or cue, then move the control. These have no menu of \
+                         their own:",
                     ))
                     .wrap(),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (label, target) in [
                         ("Next cue", ControlTarget::NextCue),
                         ("Previous cue", ControlTarget::PreviousCue),
                         ("Tap tempo", ControlTarget::TapTempo),
+                        ("Stop all notes", ControlTarget::StopAllNotes),
                     ] {
                         if Pill::new(label).show(ui).clicked() {
                             actions.push(Action::Learn(target));

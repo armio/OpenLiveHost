@@ -558,6 +558,37 @@ pub fn note_name(note: u8) -> String {
     format!("{}{}", NAMES[note as usize % 12], note as i32 / 12 - 2)
 }
 
+/// Read a note typed as a number (`60`) or a name (`C3`, `F#2`, `Bb-1`,
+/// with middle C as C3).
+pub fn parse_note(text: &str) -> Option<u8> {
+    let text = text.trim();
+    if let Ok(number) = text.parse::<u8>() {
+        return (number < 128).then_some(number);
+    }
+    let mut chars = text.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let base: i32 = match letter {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest: String = chars.collect();
+    let (shift, octave) = match rest.chars().next() {
+        Some('#' | '♯') => (1, &rest[rest.chars().next()?.len_utf8()..]),
+        Some('b' | '♭') => (-1, &rest[rest.chars().next()?.len_utf8()..]),
+        _ => (0, rest.as_str()),
+    };
+    let octave: i32 = octave.replace('−', "-").parse().ok()?;
+    u8::try_from((octave + 2) * 12 + base + shift)
+        .ok()
+        .filter(|n| *n < 128)
+}
+
 /// `1, 3, 5–8`: channel numbers as people count them, from 1.
 fn channel_list(channels: Channels) -> String {
     let mut parts = Vec::new();
@@ -1237,6 +1268,25 @@ mod tests {
         assert_eq!(json["transform"]["transpose"], -12);
         assert!(json["filter"].get("velocities").is_none());
         assert_eq!(serde_json::from_value::<MidiRoute>(json).unwrap(), route);
+    }
+
+    #[test]
+    fn notes_are_read_as_numbers_or_names() {
+        assert_eq!(parse_note("60"), Some(60));
+        assert_eq!(parse_note("C3"), Some(60));
+        assert_eq!(parse_note("c#3"), Some(61));
+        assert_eq!(parse_note("C♯3"), Some(61));
+        assert_eq!(parse_note("Bb2"), Some(58));
+        assert_eq!(parse_note("C-2"), Some(0));
+        assert_eq!(parse_note("C−2"), Some(0));
+        assert_eq!(parse_note("G8"), Some(127));
+        assert_eq!(parse_note("G#8"), None);
+        assert_eq!(parse_note("128"), None);
+        assert_eq!(parse_note("H2"), None);
+        assert_eq!(parse_note(""), None);
+        for n in 0..128 {
+            assert_eq!(parse_note(&note_name(n)), Some(n));
+        }
     }
 
     #[test]

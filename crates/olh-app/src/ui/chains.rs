@@ -1271,6 +1271,13 @@ fn slot_row(
                         });
                         let second = match state.word() {
                             Some(word) => Second::State(word),
+                            // An instrument without a route is silent.
+                            None if slot.is_instrument
+                                && slot.takes_midi
+                                && slot.midi_routes == 0 =>
+                            {
+                                Second::State("No MIDI route")
+                            }
                             None => key.as_deref().map_or(Second::None, Second::Key),
                         };
                         let name = slot_name(ui, slot, second, key.as_deref(), out_of_play);
@@ -1574,6 +1581,9 @@ fn slot_menu(
     } else {
         ui.add_enabled(false, Button::new("Sidechain"))
             .on_disabled_hover_text("This plugin has no sidechain input");
+    }
+    if slot.takes_midi {
+        super::midi::plugin_midi_menu(ui, slot.id, slot.midi_routes, actions);
     }
     ui.separator();
     if ui.add_enabled(index > 0, Button::new("Move up")).clicked() {
@@ -1939,6 +1949,9 @@ mod tests {
             chain_bypass: false,
             widths: None,
             widens: None,
+            takes_midi: false,
+            is_instrument: false,
+            midi_routes: 0,
         };
         // Playing: the power symbol is lit, nothing is written under the
         // name, and its latency counts.
@@ -2065,6 +2078,9 @@ mod tests {
             chain_bypass: false,
             widths: None,
             widens: None,
+            takes_midi: false,
+            is_instrument: false,
+            midi_routes: 0,
         }
     }
 

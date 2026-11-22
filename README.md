@@ -75,9 +75,21 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   default) or by full plugin state. Any chain or plugin can be made
   snapshot-safe.
 - **Cue list** — a running order of snapshots with a big GO button.
+- **MIDI routing** — play instruments and MIDI-controlled effects from any
+  keyboard or controller. Each route goes from one MIDI input, or all of
+  them, to a plugin, and decides what gets through (channels, kinds of
+  message, a key zone for a split, a velocity zone for a layer, which
+  controllers) and what is changed on the way (transposed, velocities and
+  controller values scaled into a range or turned upside down, controllers
+  renumbered, everything moved to another channel). MIDI goes straight to
+  the audio thread, never through the interface; changing a route while a
+  key is down never leaves a note hanging; *Stop all notes* is one press
+  (or a MIDI control) away. An instrument added to a chain plays from every
+  input until its route is changed.
 - **MIDI control** — MIDI learn for gains, mutes, bypasses, plugin
-  parameters, snapshot recall, cues and tap tempo. Controllers plugged in
-  mid-session are picked up automatically.
+  parameters, snapshot recall, cues, tap tempo and stop all notes. MIDI
+  assigned to a control plays no plugin. Controllers plugged in mid-session
+  are picked up automatically.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
   and buffer size give you. That holds with two devices too: they are
@@ -115,8 +127,9 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   fingertip (44 points) high, with room around it. Nothing needs a hover, a
   right-click or a double-click: each of those is a shortcut for something
   that also has a button or a menu. A mouse and a keyboard work as before.
-- **Utilities included** — trim/polarity, an alignment delay, a ducker and a
-  tone/pink noise generator.
+- **Utilities included** — trim/polarity, an alignment delay, a ducker, a
+  tone/pink noise generator, and a test synth that plays whatever MIDI
+  reaches it, to check a keyboard gets through.
 
 ## Running it
 
@@ -236,6 +249,12 @@ Notes for macOS:
 9. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
    parameter, snapshot or the cue list, and the panel of a gain): choose it
    and move a control.
+10. Add an instrument (or the built-in *Test Synth*) to a chain: it plays
+    from every MIDI input straight away. *Setup → MIDI routing* (or the
+    instrument's `⋯` menu) lists the routes. Add more from one keyboard to
+    split it (a key zone each, *Learn* sets an end from the next key
+    played) or to layer plugins, and choose what each lets through and
+    changes. A route's light flickers while MIDI gets through it.
 
 For buses and sends, open *Setup → Routing matrix*. A plugin's sidechain is a
 destination there too, for anything the menu does not offer.
@@ -333,7 +352,7 @@ core; `--cores 1` processes one chain at a time.
 
 ## Session files
 
-Sessions (`.olh`) are plain JSON: chains, routes, snapshots, cues and MIDI
+Sessions (`.olh`) are plain JSON: chains, routes, MIDI routes, snapshots, cues and MIDI
 assignments, with plugin state embedded as base64. They can be diffed, kept
 in version control and fixed by hand. See
 [`examples/line-check.olh`](examples/line-check.olh).
@@ -342,7 +361,7 @@ in version control and fixed by hand. See
 
 | Crate | What it is |
 | --- | --- |
-| [`olh-core`](crates/olh-core) | The real-time engine: chains, routing, snapshots, cues, MIDI mappings, sessions, and the plugin abstraction. No platform dependencies. |
+| [`olh-core`](crates/olh-core) | The real-time engine: chains, routing, MIDI routing, snapshots, cues, MIDI mappings, sessions, and the plugin abstraction. No platform dependencies. |
 | [`olh-plugins`](crates/olh-plugins) | Plugin formats: Audio Units and VST3. |
 | [`olh-audio`](crates/olh-audio) | CoreAudio device I/O, a null driver, MIDI input. |
 | [`olh-app`](crates/olh-app) | The desktop application (`openlivehost`). |
@@ -368,10 +387,10 @@ Roughly in order:
 
 - VST3 hardening against commercial plugins; scanning in a separate process
 - CLAP hosting
-- MIDI routed to instrument plugins (today MIDI only drives controls)
 - Spreading chains across CPU cores
 - Per-route send levels in the interface
-- MIDI output and OSC control
+- MIDI output, MIDI from plugins, OSC control: see
+  [docs/PARITY.md](docs/PARITY.md) for everything still to come, in order
 - Undo, session autosave and backups
 - Windows and Linux audio backends (the engine already builds there)
 

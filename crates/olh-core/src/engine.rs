@@ -3239,6 +3239,11 @@ impl Engine {
                     self.previous_cue()?;
                 }
             }
+            ControlTarget::StopAllNotes => {
+                if midi::fires(value) {
+                    self.stop_all_notes();
+                }
+            }
             ControlTarget::TapTempo => {
                 if midi::fires(value) {
                     self.tap_tempo();

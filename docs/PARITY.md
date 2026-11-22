@@ -1,0 +1,175 @@
+# Everything LiveProfessor does: the plan
+
+OpenLiveHost is meant to do everything LiveProfessor does. This page lists
+LiveProfessor's features, says which OpenLiveHost has, and the order the
+rest will come in. Each phase is one pull request, or a few; tick a line off
+when it is merged.
+
+The inventory comes from LiveProfessor's help center (all 49 articles),
+its change log up to 2026.3.0, its PDF manual (July 2026), and the Bitfocus
+Companion module. Where only older release notes describe a feature, the
+line says so. LiveProfessor's own documentation leaves some features
+unexplained (ISO mode, plugin snapshots, MIDI modifiers); for those, the
+plan does what the feature's name and the release notes describe.
+
+**Status:** ✅ has it · ◐ has part of it · ⬜ not yet · ➕ OpenLiveHost goes
+further
+
+## What OpenLiveHost has already
+
+| Area | Feature | Status |
+|---|---|---|
+| Plugins | Audio Units (v2 and v3) and VST3 | ✅ |
+| | Scanning in separate processes: a crashing plugin takes down only its scanner | ✅ |
+| | A missing plugin keeps its place and settings in the session | ✅ |
+| | The latency each plugin adds | ✅ |
+| | Sidechains, fed from inputs or other chains | ✅ |
+| Routing | Any input sums any sources, any output splits to any destinations | ✅ |
+| | Routing matrix | ✅ |
+| | Chains: plugins in series, reordered and moved by dragging, duplicated, bypassed, muted | ✅ |
+| | Mono, stereo and wider chains; mono in, stereo out | ✅ |
+| | Input and output devices chosen separately (and combined into one) | ✅ |
+| | Input and output gain per chain, ramped | ✅ |
+| Snapshots | Store, update, rename, delete and recall global snapshots | ✅ |
+| | Recall by parameters (can't click) or by the plugin's full state | ✅ |
+| | Chains and plugins kept out of recall (snapshot-safe, LiveProfessor's ISO) | ✅ |
+| | Recall from MIDI | ✅ |
+| Cue list | One cue list with GO, which says what it fires next | ✅ |
+| MIDI | MIDI learn for gains, mutes, bypasses, parameters, snapshots, cues, tap tempo | ✅ |
+| | Controllers plugged in while running are picked up | ✅ |
+| | MIDI routes to plugins: split, layer, filter, transpose, scale, rechannel (this PR) | ✅ |
+| | Stop all notes (MIDI panic) | ✅ |
+| Tempo | Tap tempo; tempo passed to plugins | ✅ |
+| Show | Processing time in milliseconds, dropouts counted | ✅ |
+| | Chains processed on several performance cores, Audio Workgroups | ✅ |
+| | Opens the last session on start (hold Shift for an empty one) | ✅ |
+| | Atomic saves: a crash never leaves half a show file | ✅ |
+| Extras | Latency compensation where signals meet | ➕ |
+| | CPU timeline over twelve hours with dropouts, recalls and cues marked | ➕ |
+| | A plugin's garbage (NaN) output silences its chain for the block instead of the PA | ➕ |
+| | Built-in trim, alignment delay, ducker, tone and noise generator | ➕ |
+| | `olh` on the command line: devices, plugins, check a session, run without the interface | ➕ |
+| | Session files are plain JSON, readable and diffable | ➕ |
+
+## Still to do, in order
+
+### Phase 1 · MIDI routing (this PR)
+
+- [x] Routes from one input, or all of them, to any plugin that takes MIDI
+- [x] Filter per route: channels, kinds of message, key zone, velocity zone, controllers
+- [x] Modifiers per route: transpose, velocity range, controller value range (upside down too), controller renumbering, output channel
+- [x] Held notes stop where they started however a route changes; changes never leave a note hanging
+- [x] MIDI assigned to a control plays no plugin
+- [x] Stop all notes
+- [x] VST3: controllers, pitch bend, aftertouch and program changes through the plugin's MIDI mapping
+- [x] The MIDI routing window, a plugin's own MIDI menu, and activity lights
+- [x] A built-in Test Synth, to check a keyboard gets through
+
+### Phase 2 · MIDI, the rest
+
+- [ ] MIDI outputs: routes to hardware ports, MIDI thru
+- [ ] MIDI from plugins (arpeggiators, sequencers) to other plugins and to outputs
+- [ ] MIDI mute per plugin and per chain: new notes stop, held ones sound on
+- [ ] Named MIDI ports (user labels), and moving a missing device's routes to another device
+- [ ] MIDI routing in snapshots
+
+### Phase 3 · Cue lists
+
+- [ ] Several cue lists, numbered; armed and edit modes
+- [ ] Cue groups: fire everything in the group, or step into it
+- [ ] Pre-wait, post-wait and fade time on every cue
+- [ ] Cue numbers, set as next, step up and down, go to top, stop all
+- [ ] Cue types: global snapshot, gain (with fade), processing state, tempo change (with fade), MIDI mute, MIDI patch, send MIDI, audio route, controller map, view set, workspace, OSC send, audio cue, stop and fade audio cue
+- [ ] Keyboard control: fire next and previous, step up and down, go to top, stop all
+- [ ] The cue list as a full-window view
+
+### Phase 4 · Snapshots
+
+- [ ] A recall filter on every snapshot (what is recalled: bypass and processing, plugin settings, routing, gains, mutes, MIDI, chain settings, controller map, workspace, view set, tempo, plugin chunks), and per chain and plugin; a default filter for new snapshots
+- [ ] Snapshots store routing, MIDI routes, chain names and order, and tempo too
+- [ ] What happens to plugins added after a snapshot: left as they are or bypassed; filtered in old snapshots or not
+- [ ] Fades between snapshots (parameters, gains), from cues
+- [ ] Reorder, folders, recall next and previous, update the last recalled
+- [ ] The active snapshot's name in the header
+
+### Phase 5 · Plugin snapshots, presets and settings
+
+- [ ] Snapshots of one plugin: create, update, rename, recall, delete; a plugin snapshot cue with its own filter
+- [ ] Preset browser for Audio Unit and VST3 preset files
+- [ ] Copy a plugin's settings to another of the same kind; save and load them as files
+- [ ] Replace a plugin (and a missing one) with another
+- [ ] Per plugin: processing off, audio mute (as well as bypass)
+
+### Phase 6 · OSC
+
+- [ ] OSC control on a port, with the commands LiveProfessor documents: snapshots (recall by number or name, add, update, next, previous, refresh), cues (recall, fire next and previous, step, go to top, stop all), chains (select), view sets, tempo, status poll and every application command
+- [ ] Feedback: snapshot and cue changes, tempo, DSP meter
+- [ ] Per-cue OSC triggers; the OSC send cue
+- [ ] Works with Bitfocus Companion and Stream Deck, and from QLab
+
+### Phase 7 · Hardware controllers
+
+- [ ] Controllers defined once (buttons, knobs, faders with their MIDI or OSC messages) and saved as files
+- [ ] Controller maps: as many as needed, switched by snapshots and cues
+- [ ] Quick Assign (move a plugin control and a hardware control together) and Touch'n turn (a knob follows the last parameter clicked)
+- [ ] Transformations: reverse, toggle, relative encoders, input and output limits, logarithmic curve
+- [ ] Feedback to controllers (motor faders, lit buttons); Mackie Control
+- [ ] Copy a plugin's mapping to every plugin of the same kind
+
+### Phase 8 · Tempo and transport
+
+- [ ] Transport: play, stop, return to zero, a time display; time signature
+- [ ] MIDI clock in: source, offset, averaging, ignoring transport messages
+- [ ] Tap tempo options: how many taps, wait for them before applying
+- [ ] Tempo in snapshots and tempo cues with fades
+
+### Phase 9 · Audio cues
+
+- [ ] Play audio files from cues on sixteen cue outputs, routed like any source
+- [ ] Stop and fade audio cues
+
+### Phase 10 · Listening and chains
+
+- [ ] A listen bus: PFL from any chain or plugin to headphone outputs, or solo in place
+- [ ] Chain colours; save a chain to a file and load it again
+- [ ] Templates: save as template, start from one
+
+### Phase 11 · Inputs and outputs
+
+- [ ] Name, enable and disable hardware channels; virtual channels
+- [ ] Offline mode: a session whose device is missing opens on virtual channels
+- [ ] A default audio and MIDI patch for new sessions
+
+### Phase 12 · The interface
+
+- [ ] Navigator: every chain and plugin with its state buttons and editor button
+- [ ] Wire view: audio and MIDI routing as nodes and wires
+- [ ] View sets (which plugin windows are open, and where) and workspaces (panels and their layout)
+- [ ] Plugin manager: active, disabled and failed plugins; hide plugins; rescan one; forget missing ones
+- [ ] Plugin windows: stay on top, open when added; keyboard shortcuts editor; full screen
+- [ ] Dropouts the engine caused told apart from those the device reported
+
+### Phase 13 · Show safety
+
+- [ ] Auto save every few minutes, keeping a number of copies
+- [ ] Program options: open last session, no messages when opening (unattended rooms), reset the device after loading
+
+### Phase 14 · Timecode and show control
+
+- [ ] LTC timecode from an audio input triggers cues
+- [ ] MIDI Show Control: GO, standby, open cue list
+
+### Phase 15 · Redundancy
+
+- [ ] A backup machine on the network that mirrors the primary's session and runs in parallel, ready for a switch at the console
+
+## Not planned, or your call
+
+- **VST2.** Steinberg no longer licenses the VST2 SDK, and its terms don't
+  fit a GPL program. Most plugins also ship as VST3 or Audio Units.
+- **Windows.** On the roadmap in the README; it needs an ASIO driver
+  layer, which has licensing questions of its own.
+- **Licences, activation, downloaded plugin images.** LiveProfessor's
+  shop and servers; nothing to copy in a free program.
+- **Waves SoundGrid.** Works through SoundGrid's own Core Audio driver,
+  like any interface.

@@ -218,6 +218,8 @@ pub enum ControlTarget {
     NextCue,
     PreviousCue,
     TapTempo,
+    /// Stop every note the MIDI routes are playing.
+    StopAllNotes,
 }
 
 /// A controller assignment.

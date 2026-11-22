@@ -1,9 +1,9 @@
 //! Built-in utility plugins.
 //!
 //! These exist for two reasons: they are the small tools a live rig always
-//! needs (trim, polarity, alignment delay, test tone, a ducker), and they let
-//! the whole engine be exercised in tests without any third-party plugin
-//! installed.
+//! needs (trim, polarity, alignment delay, test tone, a ducker, a test synth
+//! to check that a keyboard gets through), and they let the whole engine be
+//! exercised in tests without any third-party plugin installed.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -24,6 +24,9 @@ trait Dsp: Send + 'static {
     fn set_param(&mut self, id: u32, value: f64);
     /// `sidechain` is the key signal, for the kernels that listen to one.
     fn process(&mut self, audio: &mut AudioBuffer, sidechain: Option<&AudioBuffer>);
+    /// A MIDI message, for the kernels that take MIDI; given before the
+    /// block it arrived for.
+    fn midi(&mut self, _data: [u8; 3]) {}
     fn reset(&mut self) {}
 }
 
@@ -41,6 +44,8 @@ struct BuiltinSpec {
     /// Whether it has a sidechain input. One that does takes up to two
     /// channels of key signal.
     sidechain: bool,
+    /// Whether it is an instrument, played with MIDI.
+    instrument: bool,
 }
 
 const SPECS: &[BuiltinSpec] = &[
@@ -51,6 +56,7 @@ const SPECS: &[BuiltinSpec] = &[
         params: gain_params,
         dsp: || Box::new(GainDsp::default()),
         sidechain: false,
+        instrument: false,
     },
     BuiltinSpec {
         id: "delay",
@@ -59,6 +65,7 @@ const SPECS: &[BuiltinSpec] = &[
         params: delay_params,
         dsp: || Box::new(DelayDsp::default()),
         sidechain: false,
+        instrument: false,
     },
     BuiltinSpec {
         id: "tone",
@@ -67,6 +74,7 @@ const SPECS: &[BuiltinSpec] = &[
         params: tone_params,
         dsp: || Box::new(ToneDsp::default()),
         sidechain: false,
+        instrument: false,
     },
     BuiltinSpec {
         id: "ducker",
@@ -75,6 +83,16 @@ const SPECS: &[BuiltinSpec] = &[
         params: ducker_params,
         dsp: || Box::new(DuckerDsp::default()),
         sidechain: true,
+        instrument: false,
+    },
+    BuiltinSpec {
+        id: "synth",
+        name: "Test Synth",
+        category: "Instrument",
+        params: synth_params,
+        dsp: || Box::new(SynthDsp::default()),
+        sidechain: false,
+        instrument: true,
     },
 ];
 
@@ -83,7 +101,8 @@ pub fn descriptors() -> Vec<PluginDescriptor> {
     SPECS.iter().map(descriptor_of).collect()
 }
 
-/// Descriptor of one built-in by id (`gain`, `delay`, `tone`, `ducker`).
+/// Descriptor of one built-in by id (`gain`, `delay`, `tone`, `ducker`,
+/// `synth`).
 pub fn descriptor(id: &str) -> Option<PluginDescriptor> {
     SPECS.iter().find(|s| s.id == id).map(descriptor_of)
 }
@@ -97,7 +116,7 @@ fn descriptor_of(spec: &BuiltinSpec) -> PluginDescriptor {
         version: env!("CARGO_PKG_VERSION").to_string(),
         category: spec.category.to_string(),
         path: Default::default(),
-        is_instrument: false,
+        is_instrument: spec.instrument,
         // Every built-in works on the chain's own buffer, at any width.
         widths: Some(Widths::ANY),
         widens: Some(false),
@@ -173,6 +192,10 @@ impl PluginInstance for BuiltinInstance {
 
     fn deactivate(&mut self, _processor: Box<dyn PluginProcessor>) {}
 
+    fn accepts_midi(&self) -> bool {
+        self.spec.instrument
+    }
+
     fn channel_widths(&mut self) -> Option<Widths> {
         Some(Widths::ANY)
     }
@@ -239,8 +262,10 @@ struct BuiltinProcessor {
 impl PluginProcessor for BuiltinProcessor {
     fn process(&mut self, ctx: &mut ProcessContext<'_>) {
         for event in ctx.events_in {
-            if let EventKind::Param { id, value } = event.kind {
-                self.dsp.set_param(id, value);
+            match event.kind {
+                EventKind::Param { id, value } => self.dsp.set_param(id, value),
+                EventKind::Midi(data) => self.dsp.midi(data),
+                _ => {}
             }
         }
         self.dsp.process(ctx.audio, ctx.sidechain);
@@ -675,6 +700,205 @@ impl Dsp for ToneDsp {
     fn reset(&mut self) {
         self.phase = 0.0;
         self.pink_state = [0.0; 7];
+    }
+}
+
+// --- Test Synth ------------------------------------------------------------
+
+/// Parameter ids and ranges of the Test Synth.
+pub mod synth {
+    pub const LEVEL: u32 = 0;
+    pub const MIN_DB: f64 = -60.0;
+    /// Notes it plays at once; the one held longest gives way to a new one.
+    pub const VOICES: usize = 16;
+    /// How far pitch bend goes, in semitones either way.
+    pub const BEND_RANGE: f64 = 2.0;
+
+    pub fn db_to_normalized(db: f64) -> f64 {
+        (1.0 - db / MIN_DB).clamp(0.0, 1.0)
+    }
+
+    pub fn normalized_to_db(value: f64) -> f64 {
+        MIN_DB * (1.0 - value.clamp(0.0, 1.0))
+    }
+}
+
+fn synth_params() -> Vec<ParamDef> {
+    let mut level = ParamInfo::new(synth::LEVEL, "Level");
+    level.unit = "dBFS".into();
+    level.default = synth::db_to_normalized(-12.0);
+    vec![ParamDef {
+        info: level,
+        text: |v| format!("{:.1}", synth::normalized_to_db(v)),
+    }]
+}
+
+#[derive(Clone, Copy, Default)]
+struct Voice {
+    note: u8,
+    channel: u8,
+    /// Gain from the velocity it was struck with.
+    gain: f32,
+    phase: f64,
+    /// Envelope level, 0..1.
+    level: f32,
+    /// Let go (and not held by the pedal): fading out.
+    released: bool,
+    /// Let go while the pedal was down: it sounds until the pedal lifts.
+    sustained: bool,
+    /// When it was struck, to find the oldest.
+    age: u64,
+    sounding: bool,
+}
+
+/// A sine wave per note: enough to hear that a keyboard gets through, a
+/// split splits and a transposition transposes. Added to what is already on
+/// the chain, like the test tone.
+struct SynthDsp {
+    sample_rate: f64,
+    level_db: f64,
+    voices: [Voice; synth::VOICES],
+    struck: u64,
+    /// Pitch bend per channel, in semitones.
+    bend: [f64; 16],
+    pedal: [bool; 16],
+}
+
+impl Default for SynthDsp {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000.0,
+            level_db: -12.0,
+            voices: [Voice::default(); synth::VOICES],
+            struck: 0,
+            bend: [0.0; 16],
+            pedal: [false; 16],
+        }
+    }
+}
+
+impl SynthDsp {
+    fn release(&mut self, channel: u8, note: Option<u8>) {
+        let pedal = self.pedal[channel as usize];
+        for voice in &mut self.voices {
+            if voice.sounding
+                && voice.channel == channel
+                && note.is_none_or(|n| voice.note == n)
+                && !voice.released
+            {
+                if pedal && note.is_some() {
+                    voice.sustained = true;
+                } else {
+                    voice.released = true;
+                }
+            }
+        }
+    }
+}
+
+impl Dsp for SynthDsp {
+    fn prepare(&mut self, config: &ActivateConfig) {
+        self.sample_rate = config.sample_rate;
+    }
+
+    fn set_param(&mut self, id: u32, value: f64) {
+        if id == synth::LEVEL {
+            self.level_db = synth::normalized_to_db(value);
+        }
+    }
+
+    fn midi(&mut self, [status, d1, d2]: [u8; 3]) {
+        let channel = status & 0x0F;
+        match status & 0xF0 {
+            0x90 if d2 > 0 => {
+                self.struck += 1;
+                // A free voice, or the one struck longest ago.
+                let index = self
+                    .voices
+                    .iter()
+                    .position(|v| !v.sounding)
+                    .unwrap_or_else(|| {
+                        (0..synth::VOICES)
+                            .min_by_key(|i| self.voices[*i].age)
+                            .unwrap_or(0)
+                    });
+                let velocity = d2 as f32 / 127.0;
+                self.voices[index] = Voice {
+                    note: d1,
+                    channel,
+                    gain: velocity * velocity,
+                    phase: 0.0,
+                    level: 0.0,
+                    released: false,
+                    sustained: false,
+                    age: self.struck,
+                    sounding: true,
+                };
+            }
+            0x80 | 0x90 => self.release(channel, Some(d1)),
+            0xB0 if d1 == 64 => {
+                let down = d2 >= 64;
+                self.pedal[channel as usize] = down;
+                if !down {
+                    for voice in &mut self.voices {
+                        if voice.channel == channel && voice.sustained {
+                            voice.sustained = false;
+                            voice.released = true;
+                        }
+                    }
+                }
+            }
+            // All sound off, all notes off.
+            0xB0 if d1 == 120 || d1 == 123 => {
+                self.pedal[channel as usize] = false;
+                self.release(channel, None);
+            }
+            0xE0 => {
+                let bend = ((d2 as i32) << 7 | d1 as i32) - 8192;
+                self.bend[channel as usize] = bend as f64 / 8192.0 * synth::BEND_RANGE;
+            }
+            _ => {}
+        }
+    }
+
+    fn process(&mut self, audio: &mut AudioBuffer, _sidechain: Option<&AudioBuffer>) {
+        let frames = audio.frames();
+        let channels = audio.channels();
+        let master = db_to_gain(self.level_db as f32);
+        let attack = 1.0 / (0.005 * self.sample_rate as f32).max(1.0);
+        // Let go, a note falls by 60 dB in about a third of a second.
+        let fade = (-1.0 / (0.05 * self.sample_rate as f32)).exp();
+        for voice in &mut self.voices {
+            if !voice.sounding {
+                continue;
+            }
+            let semitones = voice.note as f64 - 69.0 + self.bend[voice.channel as usize];
+            let step = 440.0 * 2f64.powf(semitones / 12.0) / self.sample_rate;
+            for i in 0..frames {
+                if voice.released {
+                    voice.level *= fade;
+                } else if voice.level < 1.0 {
+                    voice.level = (voice.level + attack).min(1.0);
+                }
+                let sample = (voice.phase * TAU).sin() as f32 * voice.level * voice.gain * master;
+                voice.phase += step;
+                if voice.phase >= 1.0 {
+                    voice.phase -= 1.0;
+                }
+                for ch in 0..channels {
+                    audio.channel_mut(ch)[i] += sample;
+                }
+            }
+            if voice.released && voice.level < 1e-4 {
+                voice.sounding = false;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.voices = [Voice::default(); synth::VOICES];
+        self.bend = [0.0; 16];
+        self.pedal = [false; 16];
     }
 }
 
@@ -1118,5 +1342,69 @@ mod tests {
         let expected = db_to_gain(-20.0);
         assert!((peak - expected).abs() < 0.01, "peak {peak}");
         assert_eq!(audio.channel(0), audio.channel(1));
+    }
+
+    fn play(inst: &mut Box<dyn PluginInstance>, events: &[[u8; 3]], blocks: usize) -> f32 {
+        use crate::plugin::{Event, EventQueue, Transport};
+        let config = ActivateConfig {
+            sample_rate: 48_000.0,
+            max_block: 64,
+            channels: 2,
+            input_channels: 2,
+            sidechain_channels: 0,
+        };
+        let mut processor = inst.activate(&config).unwrap();
+        let events: Vec<Event> = events.iter().map(|d| Event::midi(0, *d)).collect();
+        let mut out = EventQueue::with_capacity(16);
+        let mut audio = AudioBuffer::new(2, 64);
+        let mut peak = 0.0_f32;
+        for block in 0..blocks {
+            audio.clear();
+            processor.process(&mut ProcessContext {
+                audio: &mut audio,
+                sidechain: None,
+                events_in: if block == 0 { &events } else { &[] },
+                events_out: &mut out,
+                transport: &Transport::default(),
+            });
+            if block == blocks - 1 {
+                peak = audio.iter().flatten().fold(0.0, |p, s| p.max(s.abs()));
+            }
+        }
+        inst.deactivate(processor);
+        peak
+    }
+
+    #[test]
+    fn the_test_synth_plays_what_midi_tells_it() {
+        let mut inst = instance("synth");
+        assert!(inst.accepts_midi());
+        assert!(descriptor("synth").unwrap().is_instrument);
+        assert!(!instance("tone").accepts_midi());
+        // Silent until a note is played.
+        assert_eq!(play(&mut inst, &[], 4), 0.0);
+        // A note sounds, at about the level set (−12 dBFS at full velocity).
+        let loud = play(&mut inst, &[[0x90, 69, 127]], 20);
+        assert!((loud - db_to_gain(-12.0)).abs() < 0.02, "{loud}");
+        // Softer when struck softly.
+        let soft = play(&mut inst, &[[0x90, 69, 40]], 20);
+        assert!(soft < loud * 0.2, "{soft}");
+        // Let go, it dies away.
+        let gone = play(&mut inst, &[[0x90, 69, 127], [0x80, 69, 0]], 400);
+        assert!(gone < 1e-3, "{gone}");
+        // Held by the pedal, it sounds on after the key is let go.
+        let held = play(
+            &mut inst,
+            &[[0xB0, 64, 127], [0x90, 69, 127], [0x80, 69, 0]],
+            400,
+        );
+        assert!(held > 0.1, "{held}");
+        // All notes off stops it.
+        let stopped = play(
+            &mut inst,
+            &[[0xB0, 64, 127], [0x90, 69, 127], [0xB0, 123, 0]],
+            400,
+        );
+        assert!(stopped < 1e-3, "{stopped}");
     }
 }

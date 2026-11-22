@@ -567,3 +567,47 @@ fn routes_can_be_reordered_and_a_bad_id_is_refused() {
     ));
     assert!(rig.engine.set_midi_route_enabled(a, false).is_err());
 }
+
+#[test]
+fn a_keyboard_plays_the_test_synth_out_of_the_speakers() {
+    use olh_core::builtin::{self, BuiltinLoader};
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let keys = engine.add_chain("Keys", 2);
+    engine.set_chain_output(keys, Some(0)).unwrap();
+    let synth = engine
+        .add_plugin(keys, None, &builtin::descriptor("synth").unwrap())
+        .unwrap();
+    assert!(engine.takes_midi(synth));
+    let (from, to) = all_inputs_to(synth);
+    engine.add_midi_route(from, to).unwrap();
+    let mut rt = engine
+        .start(AudioConfig {
+            sample_rate: 48_000.0,
+            max_block: BLOCK,
+            inputs: 2,
+            outputs: 2,
+        })
+        .unwrap();
+    let peak = |rt: &mut RtProcessor, blocks: usize| {
+        let mut peak = 0.0_f32;
+        for _ in 0..blocks {
+            block(rt);
+            for ch in 0..2 {
+                peak = rt
+                    .output()
+                    .channel(ch)
+                    .iter()
+                    .fold(peak, |p, s| p.max(s.abs()));
+            }
+        }
+        peak
+    };
+    assert_eq!(peak(&mut rt, 4), 0.0);
+    let keyboard = engine.midi_input().port("Keyboard");
+    keyboard.send(&[0x90, 60, 127]);
+    assert!(peak(&mut rt, 20) > 0.1);
+    keyboard.send(&[0x80, 60, 0]);
+    // Let go, it is gone within a second.
+    peak(&mut rt, 750);
+    assert!(peak(&mut rt, 4) < 1e-3);
+}
