@@ -676,6 +676,28 @@ get their own native windows. `Engine::idle` is called every frame; it
 drains the queues from the audio thread, finishes pending plugin teardown
 and gives plugins their main-thread time.
 
+### Plugin thumbnails
+
+A chain row can show a picture of the plugin's editor. `capture` (macOS)
+takes it from the editor's window: through ScreenCaptureKit on macOS 14.4
+and later, asking only for this program's own windows
+(`SCShareableContent.currentProcess`, which needs no screen-recording
+permission); before that from the window server
+(`CGWindowListCreateImage`); and failing both by having the editor view draw
+itself into a bitmap. ScreenCaptureKit is weakly linked (`build.rs`) so the
+app still starts on macOS 11, and is looked for before it is used. Pictures
+of the whole window lose the title bar, are averaged down to 400 pixels wide
+and are dropped if they are blank (what a view drawn on the graphics card
+gives the last way).
+
+`EditorWindow` takes a picture 1.5 s after an editor opens and every 20 s
+while it stays open; ScreenCaptureKit answers on a queue of its own, so the
+picture waits in a `Pending` for the next frame. `thumbnails::Thumbnails`
+keeps one picture per kind of plugin (format and id) as a texture and as a
+PNG in the application's data folder, written on a thread of its own and put
+in place whole. Pictures belong to the computer, not the session. A row
+shows the top of the picture, the whole width; the tooltip shows all of it.
+
 ### The app bundle
 
 `packaging/macos/build-app.sh` makes `OpenLiveHost.app` from the release

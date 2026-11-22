@@ -93,6 +93,11 @@ pub struct SlotView {
     /// its chain's).
     pub midi_mute: bool,
     pub midi_muted: bool,
+    /// A picture of its editor, as a texture and its size in pixels, when
+    /// thumbnails are shown and there is one.
+    pub thumbnail: Option<(eframe::egui::TextureId, eframe::egui::Vec2)>,
+    /// Its own editor window is open (so a picture of it can be taken).
+    pub native_editor: bool,
 }
 
 /// A plugin's presets: those it comes with, and its format's preset files
@@ -345,6 +350,8 @@ pub struct UiState {
     pub show_cue_lists: bool,
     pub show_osc: bool,
     pub show_controllers: bool,
+    /// Pictures of plugin editors in the chains.
+    pub show_thumbnails: bool,
     pub show_transport: bool,
     /// The controller and control chosen in the Controllers window.
     pub selected_controller: Option<olh_core::session::ControllerId>,
@@ -552,6 +559,10 @@ pub enum Action {
 
     SetTempo(f64),
     TapTempo,
+    /// Take a new picture of a plugin's open editor, or forget the picture
+    /// of its kind.
+    TakeThumbnail(SlotId),
+    RemoveThumbnail(SlotId),
     TogglePlay,
     ReturnToZero,
     SetTimeSignature(olh_core::transport::TimeSignature),
@@ -818,6 +829,8 @@ mod tests {
             midi_routes: 0,
             midi_mute: false,
             midi_muted: false,
+            thumbnail: None,
+            native_editor: false,
         }
     }
 

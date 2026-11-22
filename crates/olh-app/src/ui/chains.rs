@@ -29,6 +29,8 @@ const SLOT_HEIGHT: f32 = theme::ROW_HEIGHT;
 /// Under that line: the plugin's meters and its latency.
 const SLOT_METERS: f32 = 22.0;
 const SLOT_PAD: f32 = 6.0;
+/// Over the line, when there is one: a picture of the plugin's editor.
+const THUMBNAIL_HEIGHT: f32 = 56.0;
 /// A whole plugin row.
 const PLUGIN_ROW: f32 = SLOT_HEIGHT + SLOT_METERS + SLOT_PAD;
 /// Between plugin rows. They are rows of one list, each a full fingertip
@@ -1285,6 +1287,21 @@ fn slot_row(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
+            if let Some((texture, size)) = slot.thumbnail {
+                let band = thumbnail_band(ui, slot, texture, size, out_of_play);
+                if band.clicked() {
+                    actions.push(Action::OpenEditor(slot.id));
+                }
+                drag::pick_up(
+                    &band,
+                    drag::Carried::Plugin {
+                        slot: slot.id,
+                        name: slot.name.clone(),
+                        widths: slot.widths,
+                        widens: slot.widens,
+                    },
+                );
+            }
             ui.allocate_ui_with_layout(
                 egui::vec2(width, SLOT_HEIGHT),
                 Layout::left_to_right(Align::Center),
@@ -1346,6 +1363,72 @@ fn slot_row(
         drag::paint_lifted(ui, row.rect, f32::from(theme::RADIUS_ROW));
     }
     row.rect
+}
+
+/// A picture of a plugin's editor across the top of its row: the top of
+/// the editor, where its name and maker usually are. Pressed, it opens the
+/// editor; dragged, it moves the plugin, as the name does.
+fn thumbnail_band(
+    ui: &mut Ui,
+    slot: &SlotView,
+    texture: egui::TextureId,
+    size: egui::Vec2,
+    out_of_play: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, THUMBNAIL_HEIGHT), Sense::click_and_drag());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Picture of the editor of {}: open the editor", slot.name),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let radius = theme::RADIUS_ROW;
+        let corners = CornerRadius {
+            nw: radius,
+            ne: radius,
+            sw: 0,
+            se: 0,
+        };
+        // Out of play, it fades with the row.
+        let tint = if out_of_play {
+            egui::Color32::from_gray(96)
+        } else if response.is_pointer_button_down_on() && !response.dragged() {
+            egui::Color32::from_gray(200)
+        } else {
+            egui::Color32::WHITE
+        };
+        egui::Image::from_texture(egui::load::SizedTexture::new(texture, size))
+            .uv(crate::thumbnails::band_uv(size, rect.size()))
+            .corner_radius(corners)
+            .tint(tint)
+            .paint_at(ui, rect);
+        if response.hovered() {
+            ui.painter().rect_stroke(
+                rect.shrink(0.5),
+                corners,
+                Stroke::new(1.0, theme::RING),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    kit::focus_ring(ui, &response, f32::from(theme::RADIUS_ROW));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            kit::tooltip_spacing(ui);
+            ui.label(kit::strong(&slot.name));
+            // The whole picture, as big as a tooltip allows.
+            let scale = (320.0 / size.x).min(240.0 / size.y).min(1.0);
+            ui.add(
+                egui::Image::from_texture(egui::load::SizedTexture::new(texture, size * scale))
+                    .corner_radius(6),
+            );
+            ui.label(kit::hint("Press to open the editor · drag to move"));
+        })
 }
 
 /// The second line under a plugin's name.
@@ -1589,6 +1672,31 @@ fn slot_menu(
     {
         actions.push(Action::OpenParams(slot.id));
         ui.close();
+    }
+    if crate::editor_window::EditorWindows::supported() && slot.format != PluginFormat::Builtin {
+        ui.menu_button("Thumbnail", |ui| {
+            kit::menu_spacing(ui);
+            if ui
+                .add_enabled(slot.native_editor, Button::new("Take a new picture"))
+                .on_hover_text("Of the editor as it is now; every copy of the plugin shows it")
+                .on_disabled_hover_text(
+                    "Open the editor first: the picture is of its window. One is taken \
+                     when it opens, and again every 20 seconds while it stays open.",
+                )
+                .clicked()
+            {
+                actions.push(Action::TakeThumbnail(slot.id));
+                ui.close();
+            }
+            if ui
+                .add_enabled(slot.thumbnail.is_some(), Button::new("Remove the picture"))
+                .on_hover_text("Until the editor is opened again")
+                .clicked()
+            {
+                actions.push(Action::RemoveThumbnail(slot.id));
+                ui.close();
+            }
+        });
     }
     let mut bypassed = slot.bypass;
     if ui
@@ -2068,6 +2176,8 @@ mod tests {
             midi_routes: 0,
             midi_mute: false,
             midi_muted: false,
+            thumbnail: None,
+            native_editor: false,
         };
         // Playing: the power symbol is lit, nothing is written under the
         // name, and its latency counts.
@@ -2207,6 +2317,8 @@ mod tests {
             midi_routes: 0,
             midi_mute: false,
             midi_muted: false,
+            thumbnail: None,
+            native_editor: false,
         }
     }
 

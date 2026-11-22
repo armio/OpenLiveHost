@@ -7,6 +7,8 @@
 
 use olh_core::{Engine, EngineEvent, SlotId};
 
+use crate::thumbnails::Picture;
+
 /// All open plugin editor windows.
 #[derive(Default)]
 pub struct EditorWindows {
@@ -15,6 +17,8 @@ pub struct EditorWindows {
     /// Where the next window goes, so that windows do not stack exactly.
     #[cfg(target_os = "macos")]
     cascade: Option<(f64, f64)>,
+    /// Pictures of editors taken since they were last collected.
+    pictures: Vec<(SlotId, Picture)>,
 }
 
 impl EditorWindows {
@@ -81,15 +85,45 @@ impl EditorWindows {
         }
     }
 
+    /// Take a picture of a plugin's editor now, if its window is open.
+    pub fn take_picture(&mut self, slot: SlotId) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            match self.windows.get_mut(&slot) {
+                Some(window) => {
+                    window.picture_soon(std::time::Duration::ZERO);
+                    true
+                }
+                None => false,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = slot;
+            false
+        }
+    }
+
+    /// The pictures of editors taken since the last call.
+    pub fn take_pictures(&mut self) -> Vec<(SlotId, Picture)> {
+        std::mem::take(&mut self.pictures)
+    }
+
     /// Per-frame housekeeping: notice windows the user closed or resized and
-    /// windows whose plugin is gone.
+    /// windows whose plugin is gone, and take pictures of editors.
     pub fn update(&mut self, engine: &mut Engine) {
         #[cfg(target_os = "macos")]
         {
+            let pictures = &mut self.pictures;
             let gone: Vec<SlotId> = self
                 .windows
                 .iter_mut()
-                .filter_map(|(slot, window)| (!window.update(engine, *slot)).then_some(*slot))
+                .filter_map(|(slot, window)| {
+                    if let Some(picture) = window.picture() {
+                        pictures.push((*slot, picture));
+                    }
+                    (!window.update(engine, *slot)).then_some(*slot)
+                })
                 .collect();
             for slot in gone {
                 if let Some(window) = self.windows.remove(&slot) {
@@ -129,6 +163,7 @@ impl EditorWindows {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
+    use std::time::{Duration, Instant};
 
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
@@ -136,11 +171,27 @@ mod macos {
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use olh_core::{Engine, ParentWindow, SlotId};
 
+    use crate::capture::{self, Pending};
+    use crate::thumbnails::Picture;
+
+    /// The first picture of an editor, once it has had time to draw.
+    const FIRST_PICTURE: Duration = Duration::from_millis(1500);
+    /// Then another every so often, to follow what it shows.
+    const PICTURE_EVERY: Duration = Duration::from_secs(20);
+    /// A window that has just changed size waits this long, so that a
+    /// picture is not taken of every step of a resize.
+    const SETTLE: Duration = Duration::from_secs(2);
+
     pub struct EditorWindow {
         window: Retained<NSWindow>,
         /// Content size we last agreed on with the plugin.
         size: (u32, u32),
         resizable: bool,
+        /// When the next picture of the editor is due, and one being taken.
+        next_picture: Instant,
+        taking: Option<Pending>,
+        /// When the editor last changed size.
+        resized: Instant,
     }
 
     fn content_size(window: &NSWindow) -> Option<(u32, u32)> {
@@ -189,6 +240,12 @@ mod macos {
             let content = window
                 .contentView()
                 .ok_or("the editor window has no content view")?;
+            // The editor's size is set by asking the plugin (see `update`),
+            // never by AppKit stretching its view along with the window: a
+            // view stretched as the window is first fitted to it ends up
+            // bigger than the window, which is then fitted again, without
+            // end (Apple's generic Audio Unit view did this).
+            content.setAutoresizesSubviews(false);
             let parent = Retained::as_ptr(&content) as *mut c_void;
             let size = instance
                 .open_editor(ParentWindow::Cocoa(parent))
@@ -220,7 +277,39 @@ mod macos {
                 window,
                 size,
                 resizable,
+                next_picture: Instant::now() + FIRST_PICTURE,
+                taking: None,
+                resized: Instant::now(),
             })
+        }
+
+        /// Take the next picture in `delay`.
+        pub fn picture_soon(&mut self, delay: Duration) {
+            self.next_picture = self.next_picture.min(Instant::now() + delay);
+        }
+
+        /// A picture of the editor, when one is ready; starts the next when
+        /// it is due and the window can be seen.
+        pub fn picture(&mut self) -> Option<Picture> {
+            let mut ready = None;
+            if let Some(taking) = &self.taking {
+                if let Some(outcome) = taking.take() {
+                    ready = outcome;
+                    self.taking = None;
+                }
+            }
+            let now = Instant::now();
+            if self.taking.is_none()
+                && now >= self.next_picture
+                && now.duration_since(self.resized) >= SETTLE
+                && self.window.isVisible()
+                && !self.window.isMiniaturized()
+                && self.window.isOnActiveSpace()
+            {
+                self.taking = Some(capture::capture(&self.window));
+                self.next_picture = now + PICTURE_EVERY;
+            }
+            ready
         }
 
         pub fn focus(&self) {
@@ -232,6 +321,9 @@ mod macos {
             self.size = (width, height);
             self.window
                 .setContentSize(NSSize::new(width as f64, height as f64));
+            // It may show something else now.
+            self.resized = Instant::now();
+            self.picture_soon(SETTLE);
         }
 
         /// Returns false once the window should be torn down.
@@ -259,6 +351,7 @@ mod macos {
                         // decide what size it actually takes.
                         let accepted = instance.resize_editor(current.0, current.1);
                         self.size = accepted;
+                        self.resized = Instant::now();
                         if accepted != current {
                             self.window
                                 .setContentSize(NSSize::new(accepted.0 as f64, accepted.1 as f64));
