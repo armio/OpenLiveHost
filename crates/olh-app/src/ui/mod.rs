@@ -30,6 +30,7 @@ pub mod cues;
 pub mod drag;
 pub mod kit;
 pub mod midi;
+pub mod osc;
 pub mod plugin_tools;
 pub mod processing;
 pub mod questions;
@@ -340,6 +341,10 @@ pub struct UiState {
     pub show_mappings: bool,
     pub show_midi_routing: bool,
     pub show_cue_lists: bool,
+    pub show_osc: bool,
+    /// The plugin application commands act on (from OSC): the one whose
+    /// editor was opened last, or chosen by stepping.
+    pub selected_slot: Option<SlotId>,
     /// The cue list and the cue chosen in the Cue lists window.
     pub selected_cue_list: Option<CueListId>,
     pub selected_cue: Option<CueId>,
@@ -440,6 +445,13 @@ pub enum Action {
     /// Look for a plugin's presets again.
     RefreshPresets(SlotId),
     SetSettingsAcrossKinds(bool),
+    /// OSC control on or off, and its input and output ports.
+    SetOsc(bool, u16, u16),
+    AddOscDestination,
+    UpdateOscDestination(olh_core::remote::OscDestination),
+    RemoveOscDestination(olh_core::session::OscDestinationId),
+    /// Cues of a list fire from their own triggers only while it is armed.
+    SetTriggersWhenArmed(CueListId, bool),
     SetChainMidiMute(ChainId, bool),
     RestartPlugin(SlotId),
     /// Feed a plugin's sidechain from here, or from nothing.

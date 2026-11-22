@@ -71,6 +71,10 @@ id_type!(
     /// Identifies one of a plugin's own snapshots within a session.
     PluginSnapshotId
 );
+id_type!(
+    /// Identifies a place OSC is sent to, within a session.
+    OscDestinationId
+);
 
 /// Opaque binary data, serialized as base64.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -426,6 +430,12 @@ pub struct Session {
     /// Which MIDI reaches which plugin, filtered and scaled on the way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_routes: Vec<MidiRoute>,
+    /// OSC control: on or off, its ports, and where send-OSC cues send to.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::remote::OscSettings::is_default"
+    )]
+    pub osc: crate::remote::OscSettings,
     /// Names given to MIDI devices, by the name of their port: *Keys* for a
     /// keyboard whose port is called something long.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -455,6 +465,7 @@ impl Default for Session {
             midi_mappings: Vec::new(),
             midi_routes: Vec::new(),
             midi_port_labels: Default::default(),
+            osc: Default::default(),
             next_id: 1,
         }
     }
@@ -533,6 +544,9 @@ impl Session {
         }
         for route in &self.midi_routes {
             max = max.max(route.id.0);
+        }
+        for destination in &self.osc.destinations {
+            max = max.max(destination.id.0);
         }
         max
     }
@@ -668,6 +682,7 @@ mod tests {
                 id: CueListId(5),
                 name: "Show".into(),
                 number: 1,
+                triggers_when_armed: false,
                 cues: vec![crate::cues::Cue::new(
                     CueId(4),
                     "Song 1",

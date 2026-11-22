@@ -22,7 +22,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    ChainId, CueId, CueListId, MidiRouteId, PluginSnapshotId, SlotId, SnapshotId,
+    ChainId, CueId, CueListId, MidiRouteId, OscDestinationId, PluginSnapshotId, SlotId, SnapshotId,
 };
 
 /// One cue list.
@@ -33,6 +33,10 @@ pub struct CueList {
     /// Its number, for MIDI Show Control and OSC.
     #[serde(default)]
     pub number: u32,
+    /// Cues fire from their own MIDI and OSC triggers only while the list
+    /// is armed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub triggers_when_armed: bool,
     #[serde(default)]
     pub cues: Vec<Cue>,
 }
@@ -58,6 +62,9 @@ pub struct Cue {
     /// group wait. Without one, they do not wait for it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub post_wait: f64,
+    /// An OSC address that fires it, whatever the message's arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc_trigger: Option<String>,
 }
 
 fn is_zero(value: &f64) -> bool {
@@ -182,6 +189,14 @@ pub enum CueAction {
         #[serde(default)]
         output: PatchChange,
     },
+    /// Send an OSC message, written as text (`/eos/key go 1 0.5 "text"`),
+    /// to one of the session's OSC destinations.
+    SendOsc {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        destination: Option<OscDestinationId>,
+        #[serde(default)]
+        message: String,
+    },
     /// Send MIDI to an output: messages written in hexadecimal, separated
     /// by semicolons (`C0 05; B0 07 64`). SysEx too.
     SendMidi {
@@ -213,6 +228,7 @@ impl CueAction {
             CueAction::MidiRoutes { .. } => "MIDI routes",
             CueAction::Tempo { .. } => "Tempo",
             CueAction::AudioRoute { .. } => "Audio patch",
+            CueAction::SendOsc { .. } => "Send OSC",
             CueAction::SendMidi { .. } => "Send MIDI",
             CueAction::Note => "Note",
         }
@@ -244,6 +260,7 @@ impl Cue {
             pre_wait: 0.0,
             fade: 0.0,
             post_wait: 0.0,
+            osc_trigger: None,
         }
     }
 
@@ -610,6 +627,7 @@ mod tests {
             id: CueListId(1),
             name: "Show".into(),
             number: 1,
+            triggers_when_armed: false,
             cues: vec![group(2, GroupMode::StepInto, vec![note(4)])],
         };
         let json = serde_json::to_string(&list).unwrap();

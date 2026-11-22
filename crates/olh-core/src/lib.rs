@@ -11,6 +11,7 @@
 //! * [`cues`] — cue lists: groups, waits, fades and stepping
 //! * [`load`] — the recorded timeline of DSP load
 //! * [`midi_route`] — MIDI from the inputs to plugins, filtered and scaled
+//! * [`osc`] and [`remote`] — Open Sound Control, and control from a network
 //! * [`session`] — the serializable show file model
 //! * [`snapshots`] — what a snapshot recalls, and snapshot folders
 //! * [`builtin`] — utility plugins (trim, alignment delay, test tone)
@@ -28,8 +29,10 @@ pub mod layout;
 pub mod load;
 pub mod midi;
 pub mod midi_route;
+pub mod osc;
 pub mod parallel;
 pub mod plugin;
+pub mod remote;
 pub mod session;
 pub mod snapshots;
 pub mod util;
