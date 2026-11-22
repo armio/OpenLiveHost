@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use objc2_audio_toolbox::{
     kAUParameterListener_AnyParameter, kAudioUnitProperty_ClassInfo,
-    kAudioUnitProperty_ElementCount, kAudioUnitProperty_HostCallbacks, kAudioUnitProperty_Latency,
+    kAudioUnitProperty_ElementCount, kAudioUnitProperty_FactoryPresets,
+    kAudioUnitProperty_HostCallbacks, kAudioUnitProperty_Latency,
     kAudioUnitProperty_MIDIOutputCallback, kAudioUnitProperty_MIDIOutputCallbackInfo,
     kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitProperty_ParameterInfo,
     kAudioUnitProperty_ParameterList, kAudioUnitProperty_ParameterStringFromValue,
@@ -21,8 +22,8 @@ use objc2_audio_toolbox::{
     kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, kAudioUnitScope_Input,
     kAudioUnitScope_Output, AUChannelInfo, AUListenerAddParameter, AUListenerCreate,
     AUListenerDispose, AUParameterListenerNotify, AUParameterListenerRef, AUParameterSet,
-    AUParameterValueFromLinear, AUParameterValueToLinear, AURenderCallbackStruct, AudioComponent,
-    AudioComponentFindNext, AudioComponentFlags, AudioComponentGetDescription,
+    AUParameterValueFromLinear, AUParameterValueToLinear, AUPreset, AURenderCallbackStruct,
+    AudioComponent, AudioComponentFindNext, AudioComponentFlags, AudioComponentGetDescription,
     AudioComponentInstance, AudioComponentInstanceDispose, AudioComponentInstanceNew,
     AudioComponentInstantiate, AudioComponentInstantiationOptions, AudioUnit,
     AudioUnitAddPropertyListener, AudioUnitElement, AudioUnitGetParameter, AudioUnitGetProperty,
@@ -479,6 +480,85 @@ impl AuInstance {
             AudioUnitGetParameter(self.unit, id, scope, element, NonNull::from(&mut value))
         };
         (status == 0).then_some(value)
+    }
+
+    /// The unit's class info (its complete state) as a property list in
+    /// `format`.
+    fn class_info(&mut self, format: CFPropertyListFormat) -> Result<Vec<u8>, PluginError> {
+        // SAFETY: `self.unit` is valid. ClassInfo hands back a property list
+        // we own a reference to.
+        unsafe {
+            let mut plist: *const CFPropertyList = ptr::null();
+            let mut size = size_of::<*const c_void>() as u32;
+            let status = AudioUnitGetProperty(
+                self.unit,
+                kAudioUnitProperty_ClassInfo,
+                kAudioUnitScope_Global,
+                0,
+                NonNull::from(&mut plist).cast::<c_void>(),
+                NonNull::from(&mut size),
+            );
+            let plist = NonNull::new(plist as *mut CFPropertyList)
+                .filter(|_| status == 0)
+                .ok_or_else(|| {
+                    PluginError::State(format!(
+                        "the Audio Unit did not provide its state ({})",
+                        status_string(status)
+                    ))
+                })?;
+            let plist = CFRetained::from_raw(plist);
+            let data = CFPropertyListCreateData(None, Some(&plist), format, 0, ptr::null_mut())
+                .ok_or_else(|| PluginError::State("the state could not be serialized".into()))?;
+            Ok(data.to_vec())
+        }
+    }
+
+    /// The presets the unit comes with: their numbers and names.
+    ///
+    /// # Safety
+    /// `self.unit` must be valid.
+    unsafe fn factory_preset_list(&self) -> Vec<(i32, String)> {
+        let mut array: *const CFArray = ptr::null();
+        let mut size = size_of::<*const c_void>() as u32;
+        let status = AudioUnitGetProperty(
+            self.unit,
+            kAudioUnitProperty_FactoryPresets,
+            kAudioUnitScope_Global,
+            0,
+            NonNull::from(&mut array).cast::<c_void>(),
+            NonNull::from(&mut size),
+        );
+        // The unit hands over a reference to the array.
+        let Some(array) = NonNull::new(array as *mut CFArray).filter(|_| status == 0) else {
+            return Vec::new();
+        };
+        let array = CFRetained::from_raw(array);
+        (0..array.count())
+            .filter_map(|index| {
+                let preset = (array.value_at_index(index) as *const AUPreset).as_ref()?;
+                let name = if preset.presetName.is_null() {
+                    format!("Preset {}", preset.presetNumber)
+                } else {
+                    (*preset.presetName).to_string()
+                };
+                Some((preset.presetNumber, name))
+            })
+            .collect()
+    }
+
+    /// Tell the unit's own view, and the host, that every parameter may
+    /// have changed.
+    ///
+    /// # Safety
+    /// `self.unit` and the listener must be valid.
+    unsafe fn everything_changed(&mut self) {
+        let mut any = self.parameter(kAUParameterListener_AnyParameter);
+        AUParameterListenerNotify(
+            self.listener,
+            self.listener_object(),
+            NonNull::from(&mut any),
+        );
+        self.shared.params_dirty.store(true, Ordering::Release);
     }
 
     fn listener_object(&self) -> *mut c_void {
@@ -1216,38 +1296,54 @@ impl PluginInstance for AuInstance {
     }
 
     fn save_state(&mut self) -> Result<Vec<u8>, PluginError> {
-        // SAFETY: `self.unit` is valid. ClassInfo hands back a property list
-        // we own a reference to.
+        self.class_info(CFPropertyListFormat::BinaryFormat_v1_0)
+    }
+
+    fn factory_presets(&mut self) -> Vec<String> {
+        // SAFETY: `self.unit` is valid.
+        unsafe { self.factory_preset_list() }
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    fn load_factory_preset(&mut self, index: usize) -> Result<Option<(u32, f64)>, PluginError> {
+        // SAFETY: `self.unit` is valid; the preset's name outlives the call.
         unsafe {
-            let mut plist: *const CFPropertyList = ptr::null();
-            let mut size = size_of::<*const c_void>() as u32;
-            let status = AudioUnitGetProperty(
+            let presets = self.factory_preset_list();
+            let (number, name) = presets
+                .get(index)
+                .ok_or_else(|| PluginError::failed("there is no such preset"))?;
+            let name = CFString::from_str(name);
+            let preset = AUPreset {
+                presetNumber: *number,
+                presetName: &*name as *const CFString,
+            };
+            set_property(
                 self.unit,
-                kAudioUnitProperty_ClassInfo,
+                kAudioUnitProperty_PresentPreset,
                 kAudioUnitScope_Global,
                 0,
-                NonNull::from(&mut plist).cast::<c_void>(),
-                NonNull::from(&mut size),
-            );
-            let plist = NonNull::new(plist as *mut CFPropertyList)
-                .filter(|_| status == 0)
-                .ok_or_else(|| {
-                    PluginError::State(format!(
-                        "the Audio Unit did not provide its state ({})",
-                        status_string(status)
-                    ))
-                })?;
-            let plist = CFRetained::from_raw(plist);
-            let data = CFPropertyListCreateData(
-                None,
-                Some(&plist),
-                CFPropertyListFormat::BinaryFormat_v1_0,
-                0,
-                ptr::null_mut(),
+                &preset,
             )
-            .ok_or_else(|| PluginError::State("the state could not be serialized".into()))?;
-            Ok(data.to_vec())
+            .map_err(|status| {
+                PluginError::State(format!(
+                    "the Audio Unit would not load the preset ({})",
+                    status_string(status)
+                ))
+            })?;
+            self.everything_changed();
         }
+        Ok(None)
+    }
+
+    fn load_preset_file(&mut self, data: &[u8]) -> Result<(), PluginError> {
+        // An .aupreset is the unit's class info, written as a property list.
+        self.load_state(data)
+    }
+
+    fn save_preset_file(&mut self) -> Result<Vec<u8>, PluginError> {
+        self.class_info(CFPropertyListFormat::XMLFormat_v1_0)
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<(), PluginError> {

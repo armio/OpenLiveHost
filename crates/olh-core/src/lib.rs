@@ -58,6 +58,7 @@ pub use session::{
     ChainId, CueId, CueListId, Dest, MidiRouteId, RecallMode, Route, Session, SessionError, SlotId,
     Snapshot, SnapshotFolderId, SnapshotId, Source,
 };
+pub use session::{PluginSettings, PluginSnapshot, PluginSnapshotId};
 pub use snapshots::{
     NewPluginFilter, SnapshotFilter, SnapshotFolder, SnapshotItem, SnapshotOptions, SnapshotPart,
     UnknownPlugins,

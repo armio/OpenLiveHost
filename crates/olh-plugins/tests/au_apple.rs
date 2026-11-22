@@ -262,6 +262,32 @@ fn state_round_trips_and_parameters_follow() {
 }
 
 #[test]
+fn presets_come_with_some_units_and_travel_as_aupreset_files() {
+    // AUDelay's settings as an .aupreset: its class info, as XML.
+    let mut instance = au::instantiate(&apple("aufx", "dely")).expect("AUDelay");
+    let time = find_param(&instance.params(), "time");
+    instance.param_changed_by_host(time.id, 0.3);
+    let file = instance.save_preset_file().expect("save a preset");
+    assert!(file.starts_with(b"<?xml"), "an XML property list");
+    let mut other = au::instantiate(&apple("aufx", "dely")).unwrap();
+    other.load_preset_file(&file).expect("load the preset");
+    assert!((other.param_value(time.id).unwrap() - 0.3).abs() < 0.01);
+    assert!(other.load_preset_file(b"not a preset").is_err());
+
+    // AUMatrixReverb comes with rooms and halls.
+    if let Ok(mut reverb) = au::instantiate(&apple("aufx", "mrev")) {
+        let presets = reverb.factory_presets();
+        println!("AUMatrixReverb presets: {presets:?}");
+        assert!(!presets.is_empty());
+        assert_eq!(reverb.load_factory_preset(presets.len() - 1).unwrap(), None);
+        let mut events = Vec::new();
+        reverb.idle(&mut events);
+        assert!(events.contains(&PluginEvent::ParamsChanged), "{events:?}");
+        assert!(reverb.load_factory_preset(presets.len()).is_err());
+    }
+}
+
+#[test]
 fn delay_delays() {
     let mut instance = au::instantiate(&apple("aufx", "dely")).expect("AUDelay");
     let params = instance.params();

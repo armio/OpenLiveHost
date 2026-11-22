@@ -13,10 +13,9 @@ use super::{Engine, EngineError, EngineEvent};
 use crate::cues::{Cue, CueAction};
 use crate::load::MarkerKind;
 use crate::midi::ControlTarget;
-use crate::plugin::Event;
 use crate::session::{
-    Blob, ChainId, ChainSnapshot, Dest, ParamValue, RecallMode, Route, SlotId, SlotSnapshot,
-    Snapshot, SnapshotFolderId, SnapshotId, Source,
+    ChainId, ChainSnapshot, Dest, RecallMode, Route, SlotId, SlotSnapshot, Snapshot,
+    SnapshotFolderId, SnapshotId, Source,
 };
 use crate::snapshots::{
     self, NewPluginFilter, SnapshotFilter, SnapshotFolder, SnapshotItem, SnapshotOptions,
@@ -192,23 +191,13 @@ impl Engine {
                     .slots
                     .iter_mut()
                     .map(|slot| {
-                        let (params, state) = match slot.instance.as_mut() {
-                            Some(instance) => {
-                                let params = instance
-                                    .params()
-                                    .iter()
-                                    .filter(|p| p.is_recallable())
-                                    .filter_map(|p| {
-                                        instance.param_value(p.id).map(|v| ParamValue(p.id, v))
-                                    })
-                                    .collect();
-                                (params, instance.save_state().ok().map(Blob))
-                            }
-                            None => (Vec::new(), slot.saved_state.clone().map(Blob)),
-                        };
+                        let (params, state) = slot.capture_settings();
                         SlotSnapshot {
                             slot: slot.id,
+                            plugin: Some(slot.descriptor.id.clone()),
                             bypass: slot.bypass,
+                            off: Some(slot.off),
+                            mute: Some(slot.mute),
                             midi_mute: Some(slot.midi_mute),
                             params,
                             state,
@@ -630,7 +619,9 @@ impl Engine {
         }
     }
 
-    /// A plugin's bypass, MIDI mute and settings.
+    /// A plugin's bypass, on/off, mute, MIDI mute and settings. Settings
+    /// stored from another kind of plugin (it was replaced since) are left
+    /// alone, unless settings may cross kinds.
     fn apply_slot(
         &mut self,
         ss: &SlotSnapshot,
@@ -641,6 +632,12 @@ impl Engine {
         let part = |p: SnapshotPart| filter.recalls(p);
         if part(SnapshotPart::Processing) {
             let _ = self.set_bypass(ss.slot, ss.bypass);
+            if let Some(off) = ss.off {
+                let _ = self.set_plugin_off(ss.slot, off);
+            }
+            if let Some(mute) = ss.mute {
+                let _ = self.set_plugin_mute(ss.slot, mute);
+            }
         }
         if part(SnapshotPart::MidiMute) {
             if let Some(mute) = ss.midi_mute {
@@ -650,53 +647,25 @@ impl Engine {
         if !part(SnapshotPart::PluginSettings) {
             return;
         }
-        let Ok((ci, si)) = self.slot_pos(ss.slot) else {
-            return;
+        let same_kind = match (&ss.plugin, self.slot(ss.slot)) {
+            (Some(kind), Some(slot)) => *kind == slot.descriptor().id,
+            _ => true,
         };
-        let full_state =
-            self.recall_mode == RecallMode::FullState && part(SnapshotPart::PluginState) && !fade;
-        let slot = &mut self.chains[ci].slots[si];
-        let Some(instance) = slot.instance.as_mut() else {
-            // Missing on this computer: it keeps the state for when it is
-            // back.
-            if let (true, Some(state)) = (full_state, &ss.state) {
-                slot.saved_state = Some(state.0.clone());
-            }
+        if !same_kind && !self.settings_across_kinds {
             return;
-        };
-        match (full_state, &ss.state) {
-            (true, Some(state)) => {
-                if let Err(err) = instance.load_state(&state.0) {
-                    self.events.push(EngineEvent::Error(format!(
-                        "{}: could not restore state: {err}",
-                        slot.descriptor.name
-                    )));
-                }
-            }
-            _ => {
-                let mut changes = Vec::new();
-                for &ParamValue(param, value) in &ss.params {
-                    // Only what actually changes.
-                    let current = instance.param_value(param);
-                    if current.is_some_and(|now| (now - value).abs() < 1e-7) {
-                        continue;
-                    }
-                    if fade {
-                        moves
-                            .params
-                            .push((ss.slot, param, current.unwrap_or(value), value));
-                    } else {
-                        instance.param_changed_by_host(param, value);
-                        changes.push(Event::param(param, value));
-                    }
-                }
-                for event in changes {
-                    slot.send(event);
-                }
-            }
         }
-        self.events
-            .push(EngineEvent::ParamsChanged { slot: ss.slot });
+        let full_state = self.recall_mode == RecallMode::FullState
+            && part(SnapshotPart::PluginState)
+            && same_kind;
+        let params = self.apply_settings(
+            ss.slot,
+            &ss.params,
+            ss.state.as_ref(),
+            full_state,
+            None,
+            fade,
+        );
+        moves.params.extend(params);
     }
 
     /// Put the audio patch back, except connections into and out of chains

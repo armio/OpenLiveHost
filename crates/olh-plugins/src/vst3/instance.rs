@@ -42,6 +42,8 @@ const PARAM_CAN_AUTOMATE: i32 = 1;
 const PARAM_READ_ONLY: i32 = 2;
 const PARAM_HIDDEN: i32 = 16;
 const PARAM_IS_BYPASS: i32 = 65536;
+/// The parameter that chooses among the plugin's programs.
+const PARAM_IS_PROGRAM_CHANGE: i32 = 32768;
 
 /// `ProcessContext` flags: tempo and time signature fields are valid.
 const CONTEXT_TEMPO_VALID: u32 = 1024;
@@ -299,6 +301,44 @@ impl Vst3Instance {
 }
 
 impl Vst3Instance {
+    /// The programs the plugin comes with, as its root unit lists them, and
+    /// the parameter that chooses among them.
+    fn program_list(&self) -> Option<(u32, Vec<String>)> {
+        let controller = self.controller.as_ref()?;
+        // SAFETY: plain getters on the main thread; the structures are plain
+        // data, valid when zeroed.
+        unsafe {
+            let param = (0..controller.getParameterCount().max(0)).find_map(|index| {
+                let mut raw: ParameterInfo = std::mem::zeroed();
+                (controller.getParameterInfo(index, &mut raw) == kResultOk
+                    && raw.flags & PARAM_IS_PROGRAM_CHANGE != 0)
+                    .then_some(raw.id)
+            })?;
+            let units = controller.cast::<IUnitInfo>()?;
+            let root = (0..units.getUnitCount().max(0)).find_map(|index| {
+                let mut info: UnitInfo = std::mem::zeroed();
+                (units.getUnitInfo(index, &mut info) == kResultOk && info.id == kRootUnitId)
+                    .then_some(info.programListId)
+            })?;
+            let count = (0..units.getProgramListCount().max(0)).find_map(|index| {
+                let mut info: ProgramListInfo = std::mem::zeroed();
+                (units.getProgramListInfo(index, &mut info) == kResultOk && info.id == root)
+                    .then_some(info.programCount)
+            })?;
+            let names = (0..count.max(0))
+                .map(|index| {
+                    let mut name: String128 = [0; 128];
+                    if units.getProgramName(root, index, &mut name) == kResultOk {
+                        utf16_to_string(&name)
+                    } else {
+                        format!("Program {}", index + 1)
+                    }
+                })
+                .collect::<Vec<_>>();
+            (!names.is_empty()).then_some((param, names))
+        }
+    }
+
     /// Which parameter the plugin wants each MIDI controller, channel
     /// aftertouch, pitch bend and program change to set, on each channel,
     /// as it says through `IMidiMapping`: VST3 has no events for them.
@@ -724,6 +764,53 @@ impl PluginInstance for Vst3Instance {
             }
         }
         Ok(())
+    }
+
+    fn factory_presets(&mut self) -> Vec<String> {
+        self.program_list()
+            .map(|(_, names)| names)
+            .unwrap_or_default()
+    }
+
+    fn load_factory_preset(&mut self, index: usize) -> Result<Option<(u32, f64)>, PluginError> {
+        let (param, names) = self
+            .program_list()
+            .ok_or_else(|| PluginError::Unsupported("presets".into()))?;
+        if index >= names.len() {
+            return Err(PluginError::failed("there is no such preset"));
+        }
+        // The program-change parameter steps through the programs.
+        let steps = names.len().saturating_sub(1).max(1);
+        Ok(Some((param, index as f64 / steps as f64)))
+    }
+
+    fn load_preset_file(&mut self, data: &[u8]) -> Result<(), PluginError> {
+        let preset = super::preset::read(data).map_err(PluginError::State)?;
+        if !preset.class_id.eq_ignore_ascii_case(&self.descriptor.id) {
+            return Err(PluginError::State(format!(
+                "this preset is for another plugin than {}",
+                self.descriptor.name
+            )));
+        }
+        let controller = preset.controller.unwrap_or_default();
+        let mut blob = Vec::with_capacity(8 + preset.component.len() + controller.len());
+        blob.extend_from_slice(STATE_MAGIC);
+        blob.extend_from_slice(&(preset.component.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&preset.component);
+        blob.extend_from_slice(&controller);
+        self.load_state(&blob)
+    }
+
+    fn save_preset_file(&mut self) -> Result<Vec<u8>, PluginError> {
+        let blob = self.save_state()?;
+        let length = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
+        let component = blob[8..8 + length].to_vec();
+        let controller = blob[8 + length..].to_vec();
+        Ok(super::preset::write(&super::preset::VstPreset {
+            class_id: self.descriptor.id.clone(),
+            component,
+            controller: (!controller.is_empty()).then_some(controller),
+        }))
     }
 
     fn has_editor(&mut self) -> bool {

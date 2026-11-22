@@ -63,6 +63,15 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   editor get the system's generic one.
 - **VST3** — press *Rescan* in the plugin list to find them. Each new plugin
   is loaded once to see what it contains and the result is cached.
+- **One plugin at a time** — besides bypass, a plugin's processing can be
+  switched **off** (taken out of the signal path and stopped, so it uses
+  nothing) and its output **muted** (it keeps running). A plugin can be given
+  a name of its own, keep **snapshots of its own** (recalled from its menu
+  or from a cue, all of it or only some parameters, with a fade), load the
+  **presets** it comes with and the `.aupreset` and `.vstpreset` files in the
+  usual folders, save its own, copy its settings to another plugin of the
+  same kind, keep them in a file, and be **replaced** by another plugin (a
+  missing one too) without losing its place, routing and snapshot filters.
 - **Rescans that can't hurt the show** — a rescan never loads a plugin into
   the host. New plugins are looked at by separate scanner processes, a few
   at a time, while the audio and the interface carry on; the plugin list

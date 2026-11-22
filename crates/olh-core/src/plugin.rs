@@ -591,6 +591,29 @@ pub trait PluginInstance {
 
     fn load_state(&mut self, data: &[u8]) -> Result<(), PluginError>;
 
+    /// The presets the plugin comes with, by name, in order.
+    fn factory_presets(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Choose one of the presets it comes with. Returns a parameter the
+    /// host must set to choose it (a VST3 program change), if any; the host
+    /// sends it like any parameter change.
+    fn load_factory_preset(&mut self, _index: usize) -> Result<Option<(u32, f64)>, PluginError> {
+        Err(PluginError::Unsupported("presets".into()))
+    }
+
+    /// Load a preset file in its format's own form: `.aupreset` for an
+    /// Audio Unit, `.vstpreset` for a VST3 plugin.
+    fn load_preset_file(&mut self, _data: &[u8]) -> Result<(), PluginError> {
+        Err(PluginError::Unsupported("preset files".into()))
+    }
+
+    /// What it is set to now, as a preset file of its format.
+    fn save_preset_file(&mut self) -> Result<Vec<u8>, PluginError> {
+        Err(PluginError::Unsupported("preset files".into()))
+    }
+
     fn has_editor(&mut self) -> bool {
         false
     }

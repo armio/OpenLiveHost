@@ -952,9 +952,9 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
             .map_or("(removed chain)".to_string(), |c| c.name().to_string())
     };
     let slot_name = |id| {
-        engine.slot(id).map_or("(removed plugin)".to_string(), |s| {
-            s.descriptor().name.clone()
-        })
+        engine
+            .slot(id)
+            .map_or("(removed plugin)".to_string(), |s| s.name().to_string())
     };
     match target {
         ControlTarget::ChainInputGain { chain } => format!("{} input gain", chain_name(chain)),
@@ -964,6 +964,8 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
         ControlTarget::ChainMute { chain } => format!("{} mute", chain_name(chain)),
         ControlTarget::ChainBypass { chain } => format!("{} bypass", chain_name(chain)),
         ControlTarget::SlotBypass { slot } => format!("{} bypass", slot_name(slot)),
+        ControlTarget::SlotOff { slot } => format!("{} on/off", slot_name(slot)),
+        ControlTarget::SlotMute { slot } => format!("{} mute", slot_name(slot)),
         ControlTarget::ChainMidiMute { chain } => format!("{} MIDI mute", chain_name(chain)),
         ControlTarget::SlotMidiMute { slot } => format!("{} MIDI mute", slot_name(slot)),
         ControlTarget::Param { slot, param } => {

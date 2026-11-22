@@ -28,13 +28,15 @@ use crate::plugin::{
     PluginEvent, PluginInstance, PluginLoader, Widths,
 };
 use crate::session::{
-    Blob, ChainId, ChainState, CueId, CueListId, Dest, MidiRouteId, RecallMode, Route, Session,
-    SlotId, SlotState, Snapshot, SnapshotFolderId, SnapshotId, Source, SESSION_VERSION,
+    Blob, ChainId, ChainState, CueId, CueListId, Dest, MidiRouteId, PluginSnapshot,
+    PluginSnapshotId, RecallMode, Route, Session, SlotId, SlotState, Snapshot, SnapshotFolderId,
+    SnapshotId, Source, SESSION_VERSION,
 };
 use crate::snapshots::{SnapshotFilter, SnapshotFolder, SnapshotOptions};
 use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, AtomicF32};
 
 mod cue_runtime;
+mod plugin_runtime;
 mod snapshot_runtime;
 pub use cue_runtime::Clock;
 
@@ -55,6 +57,11 @@ pub enum EngineError {
     NoSuchSnapshot(SnapshotId),
     #[error("snapshot folder {0} does not exist")]
     NoSuchSnapshotFolder(SnapshotFolderId),
+    #[error("that plugin snapshot does not exist")]
+    NoSuchPluginSnapshot,
+    /// Settings of one kind of plugin offered to another.
+    #[error("these are settings of {0}, not of {1}")]
+    OtherKind(String, String),
     #[error("cue does not exist")]
     NoSuchCue,
     #[error("cue list {0} does not exist")]
@@ -123,9 +130,18 @@ pub enum EngineEvent {
 pub struct Slot {
     id: SlotId,
     descriptor: PluginDescriptor,
+    /// A name of its own, shown instead of the plugin's.
+    label: Option<String>,
     bypass: bool,
+    /// Processing switched off: not activated, not in the graph.
+    off: bool,
+    /// Output silenced, still running.
+    mute: bool,
     snapshot_safe: bool,
     midi_mute: bool,
+    /// Its own snapshots, and the one recalled or stored last.
+    snapshots: Vec<PluginSnapshot>,
+    active_snapshot: Option<PluginSnapshotId>,
     instance: Option<Box<dyn PluginInstance>>,
     /// State of a plugin that could not be loaded, kept so that saving the
     /// session again does not lose it.
@@ -153,9 +169,14 @@ impl Slot {
         Self {
             id,
             descriptor,
+            label: None,
             bypass: false,
+            off: false,
+            mute: false,
             snapshot_safe: false,
             midi_mute: false,
+            snapshots: Vec::new(),
+            active_snapshot: None,
             instance: None,
             saved_state: None,
             shared: None,
@@ -218,8 +239,38 @@ impl Slot {
         &self.descriptor
     }
 
+    /// The name it was given, if any.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// What it is called: the name it was given, or the plugin's.
+    pub fn name(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.descriptor.name)
+    }
+
     pub fn bypass(&self) -> bool {
         self.bypass
+    }
+
+    /// Whether its processing is switched off.
+    pub fn off(&self) -> bool {
+        self.off
+    }
+
+    /// Whether its output is silenced.
+    pub fn mute(&self) -> bool {
+        self.mute
+    }
+
+    /// Its own snapshots, in order.
+    pub fn plugin_snapshots(&self) -> &[PluginSnapshot] {
+        &self.snapshots
+    }
+
+    /// The one of its snapshots recalled or stored last.
+    pub fn active_snapshot(&self) -> Option<PluginSnapshotId> {
+        self.active_snapshot
     }
 
     pub fn snapshot_safe(&self) -> bool {
@@ -327,6 +378,10 @@ impl Slot {
     fn activate(&mut self, place: Place, config: &AudioConfig, keyed: bool) {
         let channels = place.output;
         self.probe_sidechain(channels);
+        // Switched off: it stays out of the signal path until it is on.
+        if self.off {
+            return;
+        }
         let sidechain = if keyed { self.sidechain_inputs } else { 0 };
         let Some(instance) = self.instance.as_mut() else {
             return;
@@ -351,6 +406,7 @@ impl Slot {
                     },
                     config,
                     self.bypass,
+                    self.mute,
                 );
                 self.shared = Some(shared);
                 self.param_tx = Some(tx);
@@ -459,6 +515,10 @@ impl Chain {
     fn activate_slot(&mut self, index: usize, config: &AudioConfig, keyed: bool) {
         let place = self.plan().swap_remove(index);
         let slot = &mut self.slots[index];
+        if slot.off {
+            slot.probe_sidechain(self.channels);
+            return;
+        }
         match place {
             Ok(place) => slot.activate(place, config, keyed),
             Err(problem) => {
@@ -716,6 +776,8 @@ pub struct Engine {
     /// The filter new snapshots start with.
     default_snapshot_filter: SnapshotFilter,
     snapshot_options: SnapshotOptions,
+    /// Settings of another kind of plugin may be put on a plugin.
+    settings_across_kinds: bool,
     cue_lists: Vec<CueList>,
     /// The list GO, the keyboard and MIDI controls act on.
     armed_list: Option<CueListId>,
@@ -769,6 +831,7 @@ impl Engine {
             snapshot_folders: Vec::new(),
             default_snapshot_filter: SnapshotFilter::default(),
             snapshot_options: SnapshotOptions::default(),
+            settings_across_kinds: false,
             cue_lists: Vec::new(),
             armed_list: None,
             cue_state: HashMap::new(),
@@ -1235,6 +1298,8 @@ impl Engine {
             | ControlTarget::ChainMidiMute { chain } => chain != id,
             ControlTarget::SlotBypass { slot }
             | ControlTarget::SlotMidiMute { slot }
+            | ControlTarget::SlotOff { slot }
+            | ControlTarget::SlotMute { slot }
             | ControlTarget::Param { slot, .. } => !slot_ids.contains(&slot),
             _ => true,
         });
@@ -1661,6 +1726,8 @@ impl Engine {
                 m.target,
                 ControlTarget::SlotBypass { slot }
                     | ControlTarget::SlotMidiMute { slot }
+                    | ControlTarget::SlotOff { slot }
+                    | ControlTarget::SlotMute { slot }
                     | ControlTarget::Param { slot, .. } if slot == id
             )
         });
@@ -1753,17 +1820,29 @@ impl Engine {
         };
         let state = instance.save_state()?;
         let descriptor = source.descriptor.clone();
-        let (bypass, snapshot_safe, midi_mute) =
-            (source.bypass, source.snapshot_safe, source.midi_mute);
+        let (label, bypass, off, mute, snapshot_safe, midi_mute) = (
+            source.label.clone(),
+            source.bypass,
+            source.off,
+            source.mute,
+            source.snapshot_safe,
+            source.midi_mute,
+        );
+        let (snapshots, active) = (source.snapshots.clone(), source.active_snapshot);
 
         let mut instance = self.loader.instantiate(&descriptor)?;
         instance.load_state(&state)?;
         let copy = SlotId(self.alloc_id());
         let mut slot = Slot::new(copy, instance.descriptor().clone());
         slot.set_instance(instance);
+        slot.label = label;
         slot.bypass = bypass;
+        slot.off = off;
+        slot.mute = mute;
         slot.snapshot_safe = snapshot_safe;
         slot.midi_mute = midi_mute;
+        // Its snapshots come along, each with an id of its own.
+        (slot.snapshots, slot.active_snapshot) = self.renumber_plugin_snapshots(snapshots, active);
         let keys: Vec<Route> = self
             .routes
             .iter()
@@ -1809,6 +1888,50 @@ impl Engine {
         if let Some(shared) = &slot.shared {
             shared.bypass.store(bypass, Ordering::Relaxed);
         }
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Switch a plugin's processing off, or on again. Off, it is taken out
+    /// of the signal path and stopped, so it uses nothing; the signal
+    /// passes on unchanged. On again, it is started at its place.
+    pub fn set_plugin_off(&mut self, id: SlotId, off: bool) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let slot = &mut self.chains[ci].slots[si];
+        if slot.off == off {
+            return Ok(());
+        }
+        slot.off = off;
+        if off {
+            Self::take_out_of_graph(slot, &mut self.retired);
+        } else {
+            self.settle_chain(ci);
+        }
+        self.modified = true;
+        self.commit();
+        Ok(())
+    }
+
+    /// Silence a plugin's output, or let it be heard again. It keeps
+    /// running, so it comes back with its tails and state as they are.
+    pub fn set_plugin_mute(&mut self, id: SlotId, mute: bool) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        let slot = &mut self.chains[ci].slots[si];
+        slot.mute = mute;
+        if let Some(shared) = &slot.shared {
+            shared.mute.store(mute, Ordering::Relaxed);
+        }
+        self.modified = true;
+        Ok(())
+    }
+
+    /// Give a plugin a name of its own, or (`None`, or an empty name) go back
+    /// to the plugin's.
+    pub fn rename_plugin(&mut self, id: SlotId, label: Option<String>) -> Result<(), EngineError> {
+        let (ci, si) = self.slot_pos(id)?;
+        self.chains[ci].slots[si].label = label
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty());
         self.modified = true;
         Ok(())
     }
@@ -3186,6 +3309,19 @@ impl Engine {
                     self.set_bypass(slot, bypass)?;
                 }
             }
+            ControlTarget::SlotOff { slot } => {
+                // The control says "on": lit while it processes.
+                let on = !self.slot(slot).ok_or(EngineError::NoSuchSlot(slot))?.off;
+                if let Some(on) = midi::switch_state(value, on) {
+                    self.set_plugin_off(slot, !on)?;
+                }
+            }
+            ControlTarget::SlotMute { slot } => {
+                let current = self.slot(slot).ok_or(EngineError::NoSuchSlot(slot))?.mute;
+                if let Some(mute) = midi::switch_state(value, current) {
+                    self.set_plugin_mute(slot, mute)?;
+                }
+            }
             ControlTarget::Param { slot, param } => match value {
                 TriggerValue::Continuous(v) => self.set_param(slot, param, v as f64)?,
                 TriggerValue::Press => {
@@ -3302,10 +3438,15 @@ impl Engine {
                     SlotState {
                         id: slot.id,
                         plugin: slot.descriptor.clone(),
+                        label: slot.label.clone(),
                         bypass: slot.bypass,
+                        off: slot.off,
+                        mute: slot.mute,
                         snapshot_safe: slot.snapshot_safe,
                         midi_mute: slot.midi_mute,
                         state: state.map(Blob),
+                        snapshots: slot.snapshots.clone(),
+                        active_snapshot: slot.active_snapshot,
                     }
                 })
                 .collect(),
@@ -3380,9 +3521,16 @@ impl Engine {
         }
         for ss in cs.slots {
             let mut slot = Slot::new(ss.id, ss.plugin.clone());
+            slot.label = ss.label.clone();
             slot.bypass = ss.bypass;
+            slot.off = ss.off;
+            slot.mute = ss.mute;
             slot.snapshot_safe = ss.snapshot_safe;
             slot.midi_mute = ss.midi_mute;
+            slot.snapshots = ss.snapshots.clone();
+            slot.active_snapshot = ss
+                .active_snapshot
+                .filter(|id| ss.snapshots.iter().any(|s| s.id == *id));
             match self.loader.instantiate(&ss.plugin) {
                 Ok(mut instance) => {
                     if let Some(state) = &ss.state {
@@ -3459,6 +3607,9 @@ impl Engine {
             let new = SlotId(self.alloc_id());
             slots.insert(slot.id, new);
             slot.id = new;
+            let snapshots = std::mem::take(&mut slot.snapshots);
+            (slot.snapshots, slot.active_snapshot) =
+                self.renumber_plugin_snapshots(snapshots, slot.active_snapshot);
         }
         // Its stereo point is on the copy of the same plugin.
         state.stereo_from = state.stereo_from.and_then(|id| slots.get(&id).copied());

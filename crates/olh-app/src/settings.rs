@@ -34,6 +34,10 @@ pub struct AppSettings {
     /// Whether the plugin list beside the chains is shown.
     #[serde(default = "shown")]
     pub show_plugin_list: bool,
+    /// Settings of one kind of plugin may be put on another, parameter by
+    /// parameter.
+    #[serde(default)]
+    pub settings_across_kinds: bool,
 }
 
 fn shown() -> bool {
@@ -52,6 +56,7 @@ impl Default for AppSettings {
             last_session: None,
             show_cpu_timeline: true,
             show_plugin_list: true,
+            settings_across_kinds: false,
         }
     }
 }

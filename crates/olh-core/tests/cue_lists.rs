@@ -274,6 +274,7 @@ fn cues_set_states_mutes_routes_and_patches_and_send_midi() {
         cue(CueAction::State {
             target: CueTarget::Chain { chain },
             bypass: Some(true),
+            off: None,
             mute: Some(true),
             midi_mute: None,
         }),
@@ -349,6 +350,7 @@ fn cues_set_states_mutes_routes_and_patches_and_send_midi() {
         cue(CueAction::State {
             target: CueTarget::Plugin { slot: SlotId(9999) },
             bypass: Some(true),
+            off: None,
             mute: None,
             midi_mute: None,
         }),
