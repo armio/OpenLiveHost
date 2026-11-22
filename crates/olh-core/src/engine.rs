@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
+use crate::cues::{Cue, CueAction, CueList, GroupMode};
 use crate::graph::{
     AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphMidiRoute, GraphSlot, History,
     MidiRouteShared, MixSource, MixSourceKind, RouteTarget, RtCommand, RtMessage, RtProcessor,
@@ -27,11 +28,14 @@ use crate::plugin::{
     PluginEvent, PluginInstance, PluginLoader, Widths,
 };
 use crate::session::{
-    Blob, ChainId, ChainSnapshot, ChainState, Cue, CueId, Dest, MidiRouteId, ParamValue,
+    Blob, ChainId, ChainSnapshot, ChainState, CueId, CueListId, Dest, MidiRouteId, ParamValue,
     RecallMode, Route, Session, SlotId, SlotSnapshot, SlotState, Snapshot, SnapshotId, Source,
     SESSION_VERSION,
 };
 use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, AtomicF32};
+
+mod cue_runtime;
+pub use cue_runtime::Clock;
 
 /// Widest chain the engine supports.
 pub const MAX_CHAIN_CHANNELS: usize = 64;
@@ -50,6 +54,12 @@ pub enum EngineError {
     NoSuchSnapshot(SnapshotId),
     #[error("cue does not exist")]
     NoSuchCue,
+    #[error("cue list {0} does not exist")]
+    NoSuchCueList(CueListId),
+    #[error("cues can only go into a group, and a group not into itself")]
+    NotAGroup,
+    #[error("only a step of a list can be next: a cue inside a group that fires all its cues is not one")]
+    NotAStep,
     #[error("invalid route: {0}")]
     InvalidRoute(String),
     #[error("MIDI route {0} does not exist")]
@@ -100,7 +110,8 @@ pub enum EngineEvent {
         snapshot: SnapshotId,
     },
     CueFired {
-        index: usize,
+        list: CueListId,
+        cue: CueId,
     },
     Error(String),
 }
@@ -698,8 +709,14 @@ pub struct Engine {
     chains: Vec<Chain>,
     routes: Vec<Route>,
     snapshots: Vec<Snapshot>,
-    cues: Vec<Cue>,
-    current_cue: Option<usize>,
+    cue_lists: Vec<CueList>,
+    /// The list GO, the keyboard and MIDI controls act on.
+    armed_list: Option<CueListId>,
+    /// Where each list has got to.
+    cue_state: HashMap<CueListId, cue_runtime::ListState>,
+    /// The waits and fades cues have going on.
+    player: cue_runtime::CuePlayer,
+    clock: Clock,
     /// The snapshot recalled last, by any route.
     last_recalled: Option<SnapshotId>,
     mappings: Vec<MidiMapping>,
@@ -742,8 +759,11 @@ impl Engine {
             chains: Vec::new(),
             routes: Vec::new(),
             snapshots: Vec::new(),
-            cues: Vec::new(),
-            current_cue: None,
+            cue_lists: Vec::new(),
+            armed_list: None,
+            cue_state: HashMap::new(),
+            player: cue_runtime::CuePlayer::default(),
+            clock: Box::new(Instant::now),
             last_recalled: None,
             mappings: Vec::new(),
             learn: None,
@@ -906,6 +926,8 @@ impl Engine {
     /// Run housekeeping and collect events. Call this regularly (every UI
     /// frame, or every few milliseconds when headless) on the main thread.
     pub fn idle(&mut self) -> Vec<EngineEvent> {
+        // Cues waiting for their moment, and fades on their way.
+        self.advance_cues();
         // Messages from the audio thread.
         if let Some(link) = self.link.as_mut() {
             link.flush();
@@ -2849,10 +2871,18 @@ impl Engine {
         if self.last_recalled == Some(id) {
             self.last_recalled = None;
         }
-        for cue in &mut self.cues {
-            if cue.snapshot == Some(id) {
-                cue.snapshot = None;
+        // Cues that recalled it stay, recalling nothing.
+        fn forget(cues: &mut [Cue], id: SnapshotId) {
+            for cue in cues {
+                match &mut cue.action {
+                    CueAction::Snapshot { snapshot } if *snapshot == Some(id) => *snapshot = None,
+                    CueAction::Group { cues, .. } => forget(cues, id),
+                    _ => {}
+                }
             }
+        }
+        for list in &mut self.cue_lists {
+            forget(&mut list.cues, id);
         }
         self.mappings
             .retain(|m| m.target != ControlTarget::RecallSnapshot { snapshot: id });
@@ -2971,104 +3001,6 @@ impl Engine {
     /// a MIDI control. What is heard may have been changed since.
     pub fn last_recalled_snapshot(&self) -> Option<SnapshotId> {
         self.last_recalled
-    }
-
-    pub fn cues(&self) -> &[Cue] {
-        &self.cues
-    }
-
-    /// Index of the cue that fired last.
-    pub fn current_cue(&self) -> Option<usize> {
-        self.current_cue
-    }
-
-    pub fn add_cue(&mut self, name: impl Into<String>, snapshot: Option<SnapshotId>) -> CueId {
-        let id = CueId(self.alloc_id());
-        self.cues.push(Cue {
-            id,
-            name: name.into(),
-            snapshot,
-        });
-        self.modified = true;
-        id
-    }
-
-    fn cue_index(&self, id: CueId) -> Result<usize, EngineError> {
-        self.cues
-            .iter()
-            .position(|c| c.id == id)
-            .ok_or(EngineError::NoSuchCue)
-    }
-
-    pub fn update_cue(
-        &mut self,
-        id: CueId,
-        name: impl Into<String>,
-        snapshot: Option<SnapshotId>,
-    ) -> Result<(), EngineError> {
-        let index = self.cue_index(id)?;
-        self.cues[index].name = name.into();
-        self.cues[index].snapshot = snapshot;
-        self.modified = true;
-        Ok(())
-    }
-
-    pub fn remove_cue(&mut self, id: CueId) -> Result<(), EngineError> {
-        let index = self.cue_index(id)?;
-        self.cues.remove(index);
-        self.current_cue = match self.current_cue {
-            Some(current) if current == index => None,
-            Some(current) if current > index => Some(current - 1),
-            other => other,
-        };
-        self.mappings
-            .retain(|m| m.target != ControlTarget::GoCue { cue: id });
-        self.commit();
-        self.modified = true;
-        Ok(())
-    }
-
-    pub fn move_cue(&mut self, id: CueId, to_index: usize) -> Result<(), EngineError> {
-        let index = self.cue_index(id)?;
-        let current_id = self.current_cue.map(|i| self.cues[i].id);
-        let cue = self.cues.remove(index);
-        let to_index = to_index.min(self.cues.len());
-        self.cues.insert(to_index, cue);
-        self.current_cue = current_id.and_then(|id| self.cues.iter().position(|c| c.id == id));
-        self.modified = true;
-        Ok(())
-    }
-
-    /// Fire the cue at `index`.
-    pub fn go_cue(&mut self, index: usize) -> Result<(), EngineError> {
-        let cue = self.cues.get(index).ok_or(EngineError::NoSuchCue)?;
-        let snapshot = cue.snapshot;
-        self.load_history
-            .mark(MarkerKind::Cue, format!("Cue {}: {}", index + 1, cue.name));
-        self.current_cue = Some(index);
-        self.events.push(EngineEvent::CueFired { index });
-        if let Some(snapshot) = snapshot {
-            self.recall(snapshot, false)?;
-        }
-        Ok(())
-    }
-
-    /// Fire the cue after the current one (the first if none fired yet).
-    /// Does nothing at the end of the list.
-    pub fn next_cue(&mut self) -> Result<(), EngineError> {
-        let next = self.current_cue.map_or(0, |i| i + 1);
-        if next < self.cues.len() {
-            self.go_cue(next)?;
-        }
-        Ok(())
-    }
-
-    /// Fire the cue before the current one. Does nothing at the start.
-    pub fn previous_cue(&mut self) -> Result<(), EngineError> {
-        match self.current_cue {
-            Some(current) if current > 0 => self.go_cue(current - 1),
-            _ => Ok(()),
-        }
     }
 
     // --- MIDI routing ---------------------------------------------------------
@@ -3482,18 +3414,37 @@ impl Engine {
             }
             ControlTarget::GoCue { cue } => {
                 if midi::fires(value) {
-                    let index = self.cue_index(cue)?;
-                    self.go_cue(index)?;
+                    self.fire_cue(cue)?;
                 }
             }
             ControlTarget::NextCue => {
                 if midi::fires(value) {
-                    self.next_cue()?;
+                    self.go()?;
                 }
             }
             ControlTarget::PreviousCue => {
                 if midi::fires(value) {
-                    self.previous_cue()?;
+                    self.go_back()?;
+                }
+            }
+            ControlTarget::CueStepUp => {
+                if midi::fires(value) {
+                    self.step_cue(-1);
+                }
+            }
+            ControlTarget::CueStepDown => {
+                if midi::fires(value) {
+                    self.step_cue(1);
+                }
+            }
+            ControlTarget::CueGoToTop => {
+                if midi::fires(value) {
+                    self.go_to_top();
+                }
+            }
+            ControlTarget::StopAllCues => {
+                if midi::fires(value) {
+                    self.stop_all_cues();
                 }
             }
             ControlTarget::StopAllNotes => {
@@ -3569,7 +3520,9 @@ impl Engine {
             chains,
             routes: self.routes.clone(),
             snapshots: self.snapshots.clone(),
-            cues: self.cues.clone(),
+            cues: Vec::new(),
+            cue_lists: self.cue_lists.clone(),
+            armed_cue_list: self.armed_list,
             midi_mappings: self.mappings.clone(),
             midi_routes: self.midi_routes.clone(),
             midi_port_labels: self.midi_port_labels.clone(),
@@ -3825,7 +3778,8 @@ impl Engine {
         self.midi_routes.clear();
         self.midi_route_cells.clear();
         self.learn = None;
-        self.current_cue = None;
+        self.cue_state.clear();
+        self.player = cue_runtime::CuePlayer::default();
         self.last_recalled = None;
 
         self.next_id = session.next_id.max(session.max_id() + 1).max(1);
@@ -3874,7 +3828,48 @@ impl Engine {
         }
         self.midi_port_labels = session.midi_port_labels;
         self.snapshots = session.snapshots;
-        self.cues = session.cues;
+        self.cue_lists = session
+            .cue_lists
+            .into_iter()
+            .map(|mut list| {
+                list.cues = list.cues.into_iter().map(Cue::normalized).collect();
+                list
+            })
+            .collect();
+        // The one cue list of older sessions becomes a list of groups, each
+        // recalling its snapshot (the group keeps the cue's id, so MIDI
+        // controls that fired it still do).
+        if self.cue_lists.is_empty() && !session.cues.is_empty() {
+            let id = CueListId(self.alloc_id());
+            let mut cues = Vec::new();
+            for old in session.cues {
+                let recall = Cue::new(
+                    CueId(self.alloc_id()),
+                    "",
+                    CueAction::Snapshot {
+                        snapshot: old.snapshot,
+                    },
+                );
+                cues.push(Cue::new(
+                    old.id,
+                    old.name,
+                    CueAction::Group {
+                        mode: GroupMode::FireAll,
+                        cues: vec![recall],
+                    },
+                ));
+            }
+            self.cue_lists.push(CueList {
+                id,
+                name: "Cues".into(),
+                number: 1,
+                cues,
+            });
+        }
+        self.armed_list = session
+            .armed_cue_list
+            .filter(|id| self.cue_lists.iter().any(|l| l.id == *id))
+            .or_else(|| self.cue_lists.first().map(|l| l.id));
         self.mappings = session.midi_mappings;
 
         self.commit_needed = true;

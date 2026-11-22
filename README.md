@@ -74,7 +74,16 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   gains, mutes and bypasses. Recall is by parameter (glitch-free, the
   default) or by full plugin state. Any chain or plugin can be made
   snapshot-safe.
-- **Cue list** — a running order of snapshots with a big GO button.
+- **Cue lists** — the show as a running order, theatre style, with a big
+  GO button. As many lists as needed, one armed. A cue is usually a group:
+  firing it fires the cues in it, each after its own wait, and a cue with a
+  hold makes the ones after it wait their turn; a group can also be stepped
+  into, cue by cue. Cues recall snapshots (with a fade, parameters and
+  gains glide there), set or fade gains, set bypasses, mutes and MIDI
+  mutes, switch MIDI routes, set or fade the tempo, patch a chain, send
+  MIDI (SysEx too) or hold a note for whoever runs the show. GO, Back, step
+  up and down, go to top and stop all are on the keyboard (⌥↩, ⌥←, ⌥↑, ⌥↓,
+  ⌥ Home, ⌘⎋) and can be assigned to MIDI controls.
 - **MIDI routing** — play instruments and MIDI-controlled effects from any
   keyboard or controller. Each route goes from one MIDI input, all of them,
   or a plugin that sends MIDI (an arpeggiator, a sequencer), to a plugin or
@@ -363,7 +372,7 @@ core; `--cores 1` processes one chain at a time.
 
 ## Session files
 
-Sessions (`.olh`) are plain JSON: chains, routes, MIDI routes, snapshots, cues and MIDI
+Sessions (`.olh`) are plain JSON: chains, routes, MIDI routes, snapshots, cue lists and MIDI
 assignments, with plugin state embedded as base64. They can be diffed, kept
 in version control and fixed by hand. See
 [`examples/line-check.olh`](examples/line-check.olh).

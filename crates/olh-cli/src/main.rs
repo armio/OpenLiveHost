@@ -352,7 +352,11 @@ fn print_session(engine: &Engine) {
     println!(
         "{} snapshots, {} cues, {} MIDI controls, {} MIDI routes",
         engine.snapshots().len(),
-        engine.cues().len(),
+        engine
+            .cue_lists()
+            .iter()
+            .map(|l| l.cues.len())
+            .sum::<usize>(),
         engine.mappings().len(),
         engine.midi_routes().len()
     );

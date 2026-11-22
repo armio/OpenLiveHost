@@ -10,12 +10,13 @@ use std::path::Path;
 use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::cues::CueList;
 use crate::midi::MidiMapping;
 use crate::midi_route::MidiRoute;
 use crate::plugin::PluginDescriptor;
 
-/// Current session file format version.
-pub const SESSION_VERSION: u32 = 2;
+/// Current session file format version. 3: cue lists.
+pub const SESSION_VERSION: u32 = 3;
 /// File extension of session files (without the dot).
 pub const SESSION_EXTENSION: &str = "olh";
 
@@ -55,6 +56,10 @@ id_type!(
 id_type!(
     /// Identifies a MIDI route within a session.
     MidiRouteId
+);
+id_type!(
+    /// Identifies a cue list within a session.
+    CueListId
 );
 
 /// Opaque binary data, serialized as base64.
@@ -238,9 +243,10 @@ pub struct Snapshot {
     pub midi_routes: Option<Vec<MidiRoute>>,
 }
 
-/// An entry in the cue list.
+/// An entry in the single cue list of sessions from before cue lists
+/// (format 2). Read, and turned into a cue list, never written.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Cue {
+pub struct LegacyCue {
     pub id: CueId,
     pub name: String,
     /// Snapshot recalled when the cue fires.
@@ -290,8 +296,14 @@ pub struct Session {
     pub routes: Vec<Route>,
     #[serde(default)]
     pub snapshots: Vec<Snapshot>,
-    #[serde(default)]
-    pub cues: Vec<Cue>,
+    /// The one cue list of format 2 sessions; see [`LegacyCue`].
+    #[serde(default, skip_serializing)]
+    pub cues: Vec<LegacyCue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cue_lists: Vec<CueList>,
+    /// The list GO, the keyboard and MIDI controls act on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_cue_list: Option<CueListId>,
     #[serde(default)]
     pub midi_mappings: Vec<MidiMapping>,
     /// Which MIDI reaches which plugin, filtered and scaled on the way.
@@ -318,6 +330,8 @@ impl Default for Session {
             routes: Vec::new(),
             snapshots: Vec::new(),
             cues: Vec::new(),
+            cue_lists: Vec::new(),
+            armed_cue_list: None,
             midi_mappings: Vec::new(),
             midi_routes: Vec::new(),
             midi_port_labels: Default::default(),
@@ -385,6 +399,12 @@ impl Session {
         for cue in &self.cues {
             max = max.max(cue.id.0);
         }
+        for list in &self.cue_lists {
+            max = max.max(list.id.0);
+            for cue in &list.cues {
+                cue.walk(&mut |c| max = max.max(c.id.0));
+            }
+        }
         for route in &self.midi_routes {
             max = max.max(route.id.0);
         }
@@ -396,6 +416,16 @@ impl Session {
 mod tests {
     use super::*;
     use crate::plugin::PluginFormat;
+
+    #[test]
+    fn the_single_cue_list_of_older_sessions_is_read_not_written() {
+        let json = r#"{"version": 2, "cues": [{"id": 4, "name": "Song 1", "snapshot": 3}]}"#;
+        let session = Session::from_json(json).unwrap();
+        assert_eq!(session.cues.len(), 1);
+        assert_eq!(session.cues[0].snapshot, Some(SnapshotId(3)));
+        assert_eq!(session.max_id(), 4);
+        assert!(!session.to_json().unwrap().contains("\"cues\""));
+    }
 
     #[test]
     fn blob_round_trips_as_base64() {
@@ -485,12 +515,27 @@ mod tests {
                     }],
                 }],
             }],
-            cues: vec![Cue {
-                id: CueId(4),
-                name: "Song 1".into(),
-                snapshot: Some(SnapshotId(3)),
+            cue_lists: vec![CueList {
+                id: CueListId(5),
+                name: "Show".into(),
+                number: 1,
+                cues: vec![crate::cues::Cue::new(
+                    CueId(4),
+                    "Song 1",
+                    crate::cues::CueAction::Group {
+                        mode: Default::default(),
+                        cues: vec![crate::cues::Cue::new(
+                            CueId(6),
+                            "",
+                            crate::cues::CueAction::Snapshot {
+                                snapshot: Some(SnapshotId(3)),
+                            },
+                        )],
+                    },
+                )],
             }],
-            next_id: 5,
+            armed_cue_list: Some(CueListId(5)),
+            next_id: 7,
             ..Session::default()
         };
         let json = session.to_json().unwrap();
@@ -498,7 +543,8 @@ mod tests {
         assert!(json.contains("\"sidechain\""), "{json}");
         let back = Session::from_json(&json).unwrap();
         assert_eq!(back, session);
-        assert_eq!(back.max_id(), 4);
+        // The cue list (5) and the cue in its group (6).
+        assert_eq!(back.max_id(), 6);
     }
 
     #[test]

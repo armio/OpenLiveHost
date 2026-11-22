@@ -34,7 +34,9 @@ further
 | | Recall by parameters (can't click) or by the plugin's full state | ✅ |
 | | Chains and plugins kept out of recall (snapshot-safe, LiveProfessor's ISO) | ✅ |
 | | Recall from MIDI | ✅ |
-| Cue list | One cue list with GO, which says what it fires next | ✅ |
+| Cue lists | Several numbered lists, one armed; GO, Back, step, go to top, stop all | ✅ |
+| | Groups fired whole or stepped into; pre-wait, fade, post-wait | ✅ |
+| | Cues: snapshot, gain, processing state, MIDI mute, MIDI routes, tempo, audio patch, send MIDI, note | ✅ |
 | MIDI | MIDI learn for gains, mutes, bypasses, parameters, snapshots, cues, tap tempo | ✅ |
 | | Controllers plugged in while running are picked up | ✅ |
 | | MIDI routes to plugins: split, layer, filter, transpose, scale, rechannel | ✅ |
@@ -76,13 +78,15 @@ further
 
 ### Phase 3 · Cue lists
 
-- [ ] Several cue lists, numbered; armed and edit modes
-- [ ] Cue groups: fire everything in the group, or step into it
-- [ ] Pre-wait, post-wait and fade time on every cue
-- [ ] Cue numbers, set as next, step up and down, go to top, stop all
-- [ ] Cue types: global snapshot, gain (with fade), processing state, tempo change (with fade), MIDI mute, MIDI patch, send MIDI, audio route, controller map, view set, workspace, OSC send, audio cue, stop and fade audio cue
-- [ ] Keyboard control: fire next and previous, step up and down, go to top, stop all
-- [ ] The cue list as a full-window view
+- [x] Several cue lists, numbered; one armed
+- [x] Cue groups: fire everything in the group, or step into it
+- [x] Pre-wait, post-wait and fade time on every cue
+- [x] Cue numbers, set as next, step up and down, go to top, stop all
+- [x] Cue types: global snapshot (with fade), gain (with fade), processing state, tempo change (with fade), MIDI mute, MIDI patch (routes on and off), send MIDI, audio route, note
+- [ ] Cue types that come with later phases: plugin snapshot (5), OSC send (6), controller map (7), audio cue, stop and fade (9), view set and workspace (12)
+- [x] Keyboard control: fire next and previous, step up and down, go to top, stop all
+- [x] MIDI controls for the same, and for firing any cue
+- [ ] Dragging cues between lists, an edit lock, the cue list as a full-window view
 
 ### Phase 4 · Snapshots
 
