@@ -27,6 +27,8 @@ pub struct TopBarInfo<'a> {
     pub snapshot: Option<(olh_core::SnapshotId, String)>,
     /// Settings of one kind of plugin may be put on another.
     pub settings_across_kinds: bool,
+    /// Agents and scripts may control the show.
+    pub agent_control: bool,
     /// Quick Assign is on.
     pub quick_assign: bool,
     pub playing: bool,
@@ -305,6 +307,19 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
                 .clicked()
             {
                 actions.push(Action::SetSettingsAcrossKinds(across));
+            }
+            let mut agents = info.agent_control;
+            if kit::check(ui, &mut agents, "Agent control")
+                .on_hover_text(
+                    "Let AI agents and scripts on this computer do anything you can do \
+                     here, through `olh mcp` and `olh do`: build the show, set plugins, \
+                     recall snapshots, fire cues. Nothing on the network can connect, \
+                     and what an agent does is shown in the status line. Kept on this \
+                     computer.",
+                )
+                .clicked()
+            {
+                actions.push(Action::SetAgentControl(agents));
             }
             let mut compensate = info.latency_compensation;
             if kit::check(ui, &mut compensate, "Latency compensation")

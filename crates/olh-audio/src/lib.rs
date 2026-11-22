@@ -27,12 +27,18 @@
 //! engine.stop()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! [`AudioManager`] keeps the two in step for a program that restarts audio
+//! with other settings while it runs.
 
 use olh_core::{AudioConfig, RtProcessor};
+
+pub use manager::AudioManager;
 
 #[cfg(target_os = "macos")]
 mod coreaudio;
 pub mod cores;
+mod manager;
 pub mod midi;
 mod null;
 pub mod osc;

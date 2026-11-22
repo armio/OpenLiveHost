@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
 use olh_audio::midi::{MidiInputs, MidiOutputs};
-use olh_audio::{StreamRequest, NULL_DEVICE_ID};
+use olh_audio::{AudioManager, StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
+use olh_core::control::Host as _;
 use olh_core::midi_route::{note_name, MidiDest, MidiSource, ValueRange};
 use olh_core::session::{
-    CueId, CueListId, Dest, MidiRouteId, Route, Session, Source, PLUGIN_SETTINGS_EXTENSION,
+    CueId, CueListId, Dest, MidiRouteId, Route, Source, PLUGIN_SETTINGS_EXTENSION,
     SESSION_EXTENSION,
 };
 use olh_core::{
@@ -20,10 +21,10 @@ use olh_core::{
     SidechainSource, SlotId,
 };
 use olh_core::{ControlTarget, Cue, CueAction, CueTarget, GroupMode, PatchChange};
-use olh_plugins::scanner::{Rescan, RescanOptions, Worker};
+use olh_plugins::scanner::Rescan;
 use olh_plugins::HostLoader;
 
-use crate::audio::AudioManager;
+use crate::agent::AppHost;
 use crate::editor_window::EditorWindows;
 use crate::settings::AppSettings;
 use crate::ui::cues::{cue_detail, CueInfo, NewCue};
@@ -32,8 +33,7 @@ use crate::ui::midi::{self as midi_ui, KeyEnd, MidiInfo, MidiTarget, RouteView};
 use crate::ui::snapshots::{ShowCue, ShowInfo};
 use crate::ui::top_bar::TopBarInfo;
 use crate::ui::{
-    self, questions, theme, windows, Action, ChainView, HardwareView, ParamWindow, SlotView,
-    UiState,
+    self, questions, theme, windows, Action, ChainView, HardwareView, SlotView, UiState,
 };
 
 /// How the app was asked to start.
@@ -102,6 +102,9 @@ pub struct App {
     /// Plugins' parameter names, asked once and kept, for the controller
     /// target menu.
     param_names: std::collections::HashMap<SlotId, Vec<(u32, String)>>,
+    /// The socket agents and scripts control the show through.
+    agents: crate::agent::Agents,
+    ctx: egui::Context,
 }
 
 impl App {
@@ -166,7 +169,15 @@ impl App {
             osc: Default::default(),
             local_addresses: Vec::new(),
             param_names: Default::default(),
+            agents: Default::default(),
+            ctx: cc.egui_ctx.clone(),
         };
+        if app.settings.agent_control {
+            app.agents.set_enabled(true, &cc.egui_ctx);
+            if let Some(problem) = app.agents.problem.clone() {
+                app.error(format!("Agent control: {problem}"));
+            }
+        }
 
         // Audio first, so that a session's plugins are activated as they load.
         if let Err(err) = app.audio.start(&mut app.engine, request) {
@@ -234,77 +245,52 @@ impl App {
 
     // --- sessions -----------------------------------------------------------
 
+    /// The engine, and the rest of the app as the host of commands: what
+    /// the menus and agents share for files, audio and windows.
+    fn host(&mut self) -> (&mut Engine, AppHost<'_>) {
+        (
+            &mut self.engine,
+            AppHost {
+                ctx: &self.ctx,
+                plugins: &mut self.plugins,
+                editors: &mut self.editors,
+                state: &mut self.state,
+                presets: &mut self.presets,
+                session_path: &mut self.session_path,
+                settings: &mut self.settings,
+                audio: &mut self.audio,
+                dropouts: &mut self.dropouts,
+                rescan: &mut self.rescan,
+                midi: &self.midi,
+                midi_out: &self.midi_out,
+            },
+        )
+    }
+
     fn load_session(&mut self, path: &Path) {
-        let session = match Session::load(path) {
-            Ok(session) => session,
-            Err(err) => {
-                self.error(format!("{}: {err}", path.display()));
-                return;
-            }
-        };
-        self.editors.close_all(&mut self.engine);
-        self.state.param_windows.clear();
-        self.presets.clear();
-        let warnings = self.engine.load_session(session);
-        self.learn_widths();
-        if self.engine.name().is_empty() {
-            self.engine.set_name(file_stem(path));
-            self.engine.clear_modified();
-        }
-        self.session_path = Some(path.to_path_buf());
-        self.state.selected_chain = self.engine.chains().first().map(|c| c.id());
-        self.settings.last_session = Some(path.to_path_buf());
-        self.settings.save();
-        if warnings.is_empty() {
-            self.info(format!("Opened {}", path.display()));
-        } else {
-            self.error(format!(
+        let (engine, mut host) = self.host();
+        match host.open_session(engine, path) {
+            Ok(warnings) if warnings.is_empty() => self.info(format!("Opened {}", path.display())),
+            Ok(warnings) => self.error(format!(
                 "Opened with {} problem(s): {}",
                 warnings.len(),
                 warnings.join(" · ")
-            ));
+            )),
+            Err(err) => self.error(err),
         }
     }
 
     /// Keep what plugins said about their widths when they were loaded, for
     /// the plugin list now and at the next launch.
     fn learn_widths(&mut self) {
-        let learned: Vec<PluginDescriptor> = self
-            .engine
-            .chains()
-            .iter()
-            .flat_map(|chain| chain.slots())
-            .filter(|slot| slot.widths().is_some() || slot.widens().is_some())
-            .map(|slot| slot.descriptor().clone())
-            .collect();
-        for descriptor in learned {
-            let listed = self.plugins.iter_mut().find(|p| {
-                p.same_plugin(&descriptor)
-                    && ((p.widths.is_none() && descriptor.widths.is_some())
-                        || (p.widens.is_none() && descriptor.widens.is_some()))
-            });
-            if let Some(listed) = listed {
-                listed.widths = listed.widths.or(descriptor.widths);
-                listed.widens = listed.widens.or(descriptor.widens);
-                olh_plugins::widths::remember(&descriptor);
-            }
-        }
+        crate::agent::learn_widths(&self.engine, &mut self.plugins);
     }
 
     fn save_session(&mut self, path: &Path) {
-        if self.engine.name().is_empty() {
-            self.engine.set_name(file_stem(path));
-        }
-        let session = self.engine.to_session();
-        match session.save(path) {
-            Ok(()) => {
-                self.engine.clear_modified();
-                self.session_path = Some(path.to_path_buf());
-                self.settings.last_session = Some(path.to_path_buf());
-                self.settings.save();
-                self.info(format!("Saved {}", path.display()));
-            }
-            Err(err) => self.error(format!("Could not save: {err}")),
+        let (engine, mut host) = self.host();
+        match host.save_session(engine, Some(path)) {
+            Ok(path) => self.info(format!("Saved {}", path.display())),
+            Err(err) => self.error(err),
         }
     }
 
@@ -579,12 +565,8 @@ impl App {
         }
         match action {
             Action::NewSession => {
-                self.editors.close_all(&mut self.engine);
-                self.state.param_windows.clear();
-                self.presets.clear();
-                self.engine.new_session();
-                self.session_path = None;
-                self.state.selected_chain = None;
+                let (engine, mut host) = self.host();
+                host.new_session(engine);
                 Ok(Some("New session".into()))
             }
             Action::OpenSession => {
@@ -993,6 +975,19 @@ impl App {
                     "Quick Assign off".into()
                 }))
             }
+            Action::SetAgentControl(on) => {
+                self.settings.agent_control = on;
+                self.settings.save();
+                self.agents.set_enabled(on, &self.ctx);
+                match (&self.agents.problem, self.agents.socket()) {
+                    (Some(problem), _) => Err(format!("Agent control: {problem}")),
+                    (None, Some(path)) => Ok(Some(format!(
+                        "Agents and scripts on this computer can control the show ({})",
+                        path.display()
+                    ))),
+                    (None, None) => Ok(Some("Agent control off".into())),
+                }
+            }
             Action::SetSettingsAcrossKinds(allow) => {
                 self.engine.set_allow_settings_across_kinds(allow);
                 self.settings.settings_across_kinds = allow;
@@ -1247,17 +1242,9 @@ impl App {
                 }
             }
             Action::ApplyAudioSettings(request) => {
-                self.settings.input_device = request.input.clone();
-                self.settings.output_device = request.output.clone();
-                self.settings.sample_rate = request.sample_rate;
-                self.settings.buffer_size = request.buffer_size;
-                self.settings.processing_threads = request.threads;
-                self.settings.save();
-                self.state.audio_draft = Default::default();
-                self.audio
-                    .start(&mut self.engine, request)
+                let (engine, mut host) = self.host();
+                host.apply_audio(engine, request)
                     .map(|()| Some("Audio restarted".into()))
-                    .map_err(|e| format!("Audio device: {e} — running without a device"))
             }
             Action::RefreshDevices => {
                 self.audio.refresh_devices();
@@ -1269,11 +1256,9 @@ impl App {
                 }
                 // New plugins are loaded in scanner processes, never here;
                 // the rescan reports back as it goes (see `poll_rescan`).
-                let worker = Worker::this_program()
-                    .map_err(|e| format!("Could not rescan: this program was not found: {e}"))?;
-                self.rescan = Some(Rescan::start(RescanOptions::new(worker)));
-                self.state.rescan = Some(Default::default());
-                Ok(Some("Rescanning the plugins…".into()))
+                let (_, mut host) = self.host();
+                host.rescan_plugins()
+                    .map(|_| Some("Rescanning the plugins…".into()))
             }
             Action::ToggleTimeline => {
                 self.state.show_timeline = !self.state.show_timeline;
@@ -1352,48 +1337,19 @@ impl App {
         Ok(None)
     }
 
-    fn slot_title(&self, slot: SlotId) -> Option<String> {
-        let chain = self.engine.chain(self.engine.chain_of(slot)?)?;
-        let plugin = self.engine.slot(slot)?;
-        Some(format!("{} — {}", plugin.descriptor().name, chain.name()))
-    }
-
     /// Open the plugin's own editor, or the generic parameter window if it
     /// has none (or this platform cannot host it).
     fn open_editor(&mut self, slot: SlotId) {
-        let Some(title) = self.slot_title(slot) else {
-            return;
-        };
-        let has_editor = self
-            .engine
-            .slot_mut(slot)
-            .and_then(|s| s.instance_mut())
-            .is_some_and(|i| i.has_editor());
-        if has_editor && EditorWindows::supported() {
-            match self.editors.open(&mut self.engine, slot, &title) {
-                Ok(()) => return,
-                Err(err) => self.error(format!("{title}: {err}")),
-            }
+        let (engine, mut host) = self.host();
+        if let Err(err) = host.open_editor(engine, slot) {
+            self.error(err);
         }
-        self.open_params(slot);
     }
 
     fn open_params(&mut self, slot: SlotId) {
-        if self.state.param_windows.iter().any(|w| w.slot == slot) {
-            return;
-        }
-        let Some(title) = self.slot_title(slot) else {
-            return;
-        };
-        match self.engine.params(slot) {
-            Ok(params) => self.state.param_windows.push(ParamWindow {
-                slot,
-                title,
-                params,
-                filter: String::new(),
-                open: true,
-            }),
-            Err(err) => self.error(format!("{title}: {err}")),
+        let (engine, mut host) = self.host();
+        if let Err(err) = host.open_params(engine, slot) {
+            self.error(err);
         }
     }
 
@@ -1489,13 +1445,53 @@ impl App {
         else {
             return Ok(None);
         };
-        let csv = ui::timeline::to_csv(history.points(), history.markers());
-        std::fs::write(&path, csv).map_err(|e| format!("Could not export: {e}"))?;
-        Ok(Some(format!(
-            "Exported {} measurements to {}",
-            history.len(),
-            path.display()
-        )))
+        let (engine, mut host) = self.host();
+        host.export_load_history(engine, &path).map(Some)
+    }
+
+    /// Carry out what agents and scripts have sent, as if done here.
+    fn serve_agents(&mut self) {
+        #[cfg(unix)]
+        while let Some(request) = self.agents.next() {
+            use olh_core::control::{self, Command};
+            let command = match control::parse(request.command.clone()) {
+                Ok(command) => command,
+                Err(err) => {
+                    request.answer(Err(err));
+                    continue;
+                }
+            };
+            if let Command::Screenshot { path } = &command {
+                // Answered once the next frame has been drawn.
+                let path = crate::agent::screenshot_path(path.as_ref().map(PathBuf::from));
+                self.ctx.request_screenshot(move |image| {
+                    let result = crate::agent::write_png(&image, &path)
+                        .map(|()| serde_json::json!({ "path": path }));
+                    request.answer(result);
+                });
+                continue;
+            }
+            let reads = command.reads();
+            let name = command.name();
+            let result = {
+                let (engine, mut host) = self.host();
+                control::execute(engine, &mut host, command)
+            };
+            // The person at the computer sees what an agent did.
+            if !reads {
+                match &result {
+                    Ok(reply) => {
+                        let text = reply
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .map_or_else(|| name.replace('_', " "), str::to_string);
+                        self.info(format!("Agent: {text}"));
+                    }
+                    Err(err) => self.error(format!("Agent: {err}")),
+                }
+            }
+            request.answer(result);
+        }
     }
 
     /// Things that only need doing about once a second.
@@ -2314,7 +2310,7 @@ impl App {
 }
 
 /// Show a file in the Finder (on other systems, open its folder).
-fn reveal(path: &Path) -> std::io::Result<()> {
+pub(crate) fn reveal(path: &Path) -> std::io::Result<()> {
     let mut command = if cfg!(target_os = "macos") {
         let mut open = std::process::Command::new("open");
         open.arg("-R").arg(path);
@@ -2452,6 +2448,7 @@ impl eframe::App for App {
             self.engine.handle_midi_from(&message.port, &message.data);
         }
         self.run_osc(ctx);
+        self.serve_agents();
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
         self.mark_dropouts();
@@ -2523,6 +2520,7 @@ impl eframe::App for App {
                 .and_then(|id| self.engine.snapshot(id))
                 .map(|s| (s.id, s.name.clone())),
             settings_across_kinds: self.engine.allow_settings_across_kinds(),
+            agent_control: self.settings.agent_control,
             quick_assign: self.engine.quick_assign(),
             playing: self.engine.is_playing(),
             position: self.engine.position_text(),

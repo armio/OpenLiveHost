@@ -70,6 +70,26 @@ jobs:
           sleep 8
           screencapture -x app-editors.png || echo "screenshot not available"
           wait $APP
+      # An agent drives the running app through its socket, the way `olh mcp`
+      # does for Claude: builds a chain, sets a plugin by what it shows, opens
+      # windows, and takes a picture of the app as the person sees it.
+      - name: An agent drives the app
+        run: |
+          cargo build -p olh-cli
+          OLH=./target/debug/olh
+          ./target/debug/openlivehost --demo --null-audio --size 1280x800 --exit-after 60 &
+          APP=$!
+          for i in $(seq 1 40); do $OLH do get_status > /dev/null 2>&1 && break; sleep 0.5; done
+          $OLH do get_show > agent-show.json
+          $OLH do add_chain name=Agent
+          $OLH do add_plugin chain=Agent plugin=Trim
+          $OLH do set_param slot=Agent/Trim param=Gain "text=-6 dB"
+          $OLH do open_params slot=Agent/Trim
+          $OLH do show_window window=cue_lists
+          $OLH do screenshot path="$PWD/app-agent.png"
+          test -s app-agent.png
+          $OLH do quit discard_changes=true
+          wait $APP
       # Build OpenLiveHost.app and open it the way the Finder does, through
       # LaunchServices: the bundle, its Info.plist, its signature and the app
       # starting without a terminal. It writes its log to a file.
@@ -83,5 +103,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos-app-screenshots
-          path: app-*.png
+          path: |
+            app-*.png
+            agent-show.json
           if-no-files-found: ignore

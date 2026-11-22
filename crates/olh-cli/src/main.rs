@@ -1,7 +1,12 @@
 //! `olh` — OpenLiveHost from the command line.
 //!
 //! Useful for checking what a machine has installed before a show, for
-//! running a session on a headless rack computer, and for scripting.
+//! running a session on a headless rack computer, and for scripting: every
+//! command a person can give the app, `olh do` gives the running show, `olh
+//! edit` a show file, and `olh mcp` an AI agent.
+
+mod agent;
+mod mcp;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -10,7 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use olh_audio::midi::{MidiInputs, MidiOutputs};
 use olh_audio::osc_control::OscEvent;
-use olh_audio::{StreamRequest, NULL_DEVICE_ID};
+use olh_audio::{AudioManager, StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::Session;
 use olh_core::{Engine, PluginDescriptor, PluginFormat, PluginLoader};
 use olh_plugins::scanner::{Rescan, RescanOptions, Worker};
@@ -73,7 +78,76 @@ enum Command {
         /// Stop after this many seconds (default: run until interrupted)
         #[arg(long)]
         seconds: Option<f64>,
+        /// Take no commands from agents and scripts (`olh do`, `olh mcp`)
+        #[arg(long)]
+        no_agents: bool,
     },
+    /// Send commands to the running app or `olh run`, e.g.
+    /// `olh do set_chain chain=Vox mute=true` (see `olh commands`)
+    Do {
+        /// The command's name, or a whole command as JSON
+        command: Option<String>,
+        /// Its arguments, as key=value
+        args: Vec<String>,
+        /// Run the commands in this file instead: one JSON command per line,
+        /// or a JSON list (`-` reads them from standard input)
+        #[arg(long)]
+        script: Option<PathBuf>,
+        /// Carry on past commands that fail
+        #[arg(long)]
+        keep_going: bool,
+        /// The running show's socket (default: where the app listens)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Change a show file without audio, e.g.
+    /// `olh edit show.olh add_chain name=Vox`; saved afterwards if changed. A
+    /// file that does not exist yet is a new show.
+    Edit {
+        session: PathBuf,
+        /// The command's name, or a whole command as JSON
+        command: Option<String>,
+        /// Its arguments, as key=value
+        args: Vec<String>,
+        /// Run the commands in this file instead (`-` for standard input)
+        #[arg(long)]
+        script: Option<PathBuf>,
+        /// Carry on past commands that fail
+        #[arg(long)]
+        keep_going: bool,
+    },
+    /// List the commands `olh do`, `olh edit` and `olh mcp` take, or say what
+    /// one does
+    Commands {
+        /// One command to describe in full
+        name: Option<String>,
+    },
+    /// Serve the commands to an AI agent as the tools of an MCP server, over
+    /// standard input and output: `claude mcp add openlivehost -- olh mcp`
+    Mcp {
+        /// Edit this show file without audio, instead of controlling the
+        /// running app or `olh run`
+        #[arg(long)]
+        session: Option<PathBuf>,
+        /// The running show's socket (default: where the app listens)
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+/// Commands from the command line, a file, or standard input.
+fn commands(
+    command: Option<String>,
+    args: &[String],
+    script: Option<&Path>,
+) -> Result<Vec<serde_json::Value>> {
+    match (command, script) {
+        (Some(command), None) => Ok(vec![agent::command_from_args(&command, args)?]),
+        (None, Some(path)) if path == Path::new("-") => agent::stdin_commands(),
+        (None, Some(path)) => agent::script(path),
+        (None, None) => bail!("give a command, or --script with a file of them"),
+        (Some(_), Some(_)) => bail!("give a command or --script, not both"),
+    }
 }
 
 fn main() {
@@ -105,6 +179,7 @@ fn dispatch(command: Command) -> Result<()> {
             buffer,
             cores,
             seconds,
+            no_agents,
         } => {
             let (input, output) = match (null_audio, device) {
                 (true, _) => (
@@ -124,8 +199,60 @@ fn dispatch(command: Command) -> Result<()> {
                     threads: cores,
                 },
                 seconds,
+                !no_agents,
             )
         }
+        Command::Do {
+            command,
+            args,
+            script,
+            keep_going,
+            socket,
+        } => agent::send(
+            commands(command, &args, script.as_deref())?,
+            socket,
+            keep_going,
+        ),
+        Command::Edit {
+            session,
+            command,
+            args,
+            script,
+            keep_going,
+        } => agent::edit(
+            &session,
+            commands(command, &args, script.as_deref())?,
+            keep_going,
+        ),
+        Command::Commands { name } => agent::list(name.as_deref()),
+        Command::Mcp { session, socket } => {
+            let target = match session {
+                Some(file) => {
+                    let (show, warnings) = agent::OfflineShow::open(&file)?;
+                    for warning in warnings {
+                        eprintln!("warning: {warning}");
+                    }
+                    mcp::Target::Offline {
+                        show: Box::new(show),
+                        file,
+                    }
+                }
+                None => mcp::Target::live(socket.unwrap_or_else(olh_core_socket_path)),
+            };
+            mcp::serve(target)
+        }
+    }
+}
+
+/// Where the running show takes commands.
+fn olh_core_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        olh_core::control::server::default_socket_path()
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::new()
     }
 }
 
@@ -379,29 +506,31 @@ fn check(path: &Path) -> Result<()> {
     }
 }
 
-fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> {
+fn run(path: &Path, request: StreamRequest, seconds: Option<f64>, agents: bool) -> Result<()> {
     // No napping and no idle sleep while the show runs.
     let _show = olh_audio::cores::ShowActivity::begin();
     let mut engine = Engine::new(Box::new(HostLoader::new()));
 
-    let prepared = olh_audio::prepare(&request)?;
-    let info = prepared.info().clone();
-    let processor = engine.start(info.engine_config())?;
-    let stream = prepared.start(processor)?;
-    println!(
-        "Audio: {} · {:.0} Hz · {} frames · {} in / {} out · round trip {:.2} ms \
-         (in {:.2}, out {:.2}) · {} {}",
-        info.device_name,
-        info.sample_rate,
-        info.buffer_size,
-        info.inputs,
-        info.outputs,
-        info.round_trip_ms(),
-        info.input_latency.ms(info.sample_rate),
-        info.output_latency.ms(info.sample_rate),
-        info.threads,
-        if info.threads == 1 { "core" } else { "cores" }
-    );
+    let mut audio = AudioManager::new(request.clone());
+    audio
+        .start(&mut engine, request)
+        .map_err(|e| anyhow!("audio device: {e}"))?;
+    if let Some(info) = audio.info() {
+        println!(
+            "Audio: {} · {:.0} Hz · {} frames · {} in / {} out · round trip {:.2} ms \
+             (in {:.2}, out {:.2}) · {} {}",
+            info.device_name,
+            info.sample_rate,
+            info.buffer_size,
+            info.inputs,
+            info.outputs,
+            info.round_trip_ms(),
+            info.input_latency.ms(info.sample_rate),
+            info.output_latency.ms(info.sample_rate),
+            info.threads,
+            if info.threads == 1 { "core" } else { "cores" }
+        );
+    }
 
     for warning in load(path, &mut engine)? {
         eprintln!("warning: {warning}");
@@ -426,6 +555,34 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         Ok(None) => println!("OSC: off"),
         Err(problem) => eprintln!("warning: OSC {problem}"),
     }
+    // Agents and scripts on this computer.
+    #[cfg(unix)]
+    let server = if agents {
+        let socket = olh_core::control::server::default_socket_path();
+        match olh_core::control::server::Server::start(&socket, None) {
+            Ok(server) => {
+                println!("Agents: taking commands at {}", socket.display());
+                Some(server)
+            }
+            Err(problem) => {
+                eprintln!("warning: agent control: {problem}");
+                None
+            }
+        }
+    } else {
+        println!("Agents: off");
+        None
+    };
+    #[cfg(not(unix))]
+    let _ = agents;
+    let plugins = if agents {
+        olh_plugins::scan()
+    } else {
+        Vec::new()
+    };
+    let mut session_path = Some(path.to_path_buf());
+    let mut quit = false;
+    let mut dropouts_from = 0;
     println!("\nRunning. Press Ctrl-C to stop.");
 
     let started = Instant::now();
@@ -453,6 +610,32 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         for failure in osc.send(&mut engine) {
             eprintln!("error: {failure}");
         }
+        #[cfg(unix)]
+        if let Some(server) = &server {
+            server.serve(|value| {
+                let mut host = agent::RunHost {
+                    audio: &mut audio,
+                    plugins: &plugins,
+                    session_path: &mut session_path,
+                    midi: &midi,
+                    midi_out: &midi_out,
+                    quit: &mut quit,
+                    dropouts_from: &mut dropouts_from,
+                };
+                let command = olh_core::control::parse(value)?;
+                let (name, reads) = (command.name(), command.reads());
+                let result = olh_core::control::execute(&mut engine, &mut host, command);
+                match &result {
+                    Ok(_) if !reads => println!("agent: {name}"),
+                    Err(err) if !reads => eprintln!("agent: {name}: {err}"),
+                    _ => {}
+                }
+                result
+            });
+        }
+        if quit {
+            break;
+        }
         if last_midi_check.elapsed() >= Duration::from_secs(2) {
             last_midi_check = Instant::now();
             midi.refresh();
@@ -463,7 +646,7 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
                 eprintln!("error: {message}");
             }
         }
-        if let Some(reason) = stream.failure() {
+        if let Some(reason) = audio.failure() {
             bail!("audio stopped: {reason}");
         }
         if last_report.elapsed() >= Duration::from_secs(5) {
@@ -476,7 +659,7 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
                 stats.processing_time * 1000.0,
                 stats.processing_peak * 1000.0,
                 stats.buffer_time * 1000.0,
-                stream.xruns()
+                audio.xruns().saturating_sub(dropouts_from)
             );
         }
         if seconds.is_some_and(|s| started.elapsed().as_secs_f64() >= s) {
@@ -484,8 +667,7 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         }
     }
 
-    drop(stream);
-    engine.stop()?;
+    audio.stop(&mut engine);
     println!("Stopped.");
     Ok(())
 }

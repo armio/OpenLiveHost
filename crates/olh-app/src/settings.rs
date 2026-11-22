@@ -38,6 +38,10 @@ pub struct AppSettings {
     /// parameter.
     #[serde(default)]
     pub settings_across_kinds: bool,
+    /// Agents and scripts on this computer may control the show through
+    /// its local socket (`olh mcp`, `olh do`).
+    #[serde(default = "shown")]
+    pub agent_control: bool,
 }
 
 fn shown() -> bool {
@@ -57,6 +61,7 @@ impl Default for AppSettings {
             show_cpu_timeline: true,
             show_plugin_list: true,
             settings_across_kinds: false,
+            agent_control: true,
         }
     }
 }

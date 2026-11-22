@@ -2764,6 +2764,7 @@ dependencies = [
  "olh-audio",
  "olh-core",
  "olh-plugins",
+ "png",
  "rfd",
  "serde",
  "serde_json",
@@ -2795,6 +2796,7 @@ dependencies = [
  "olh-audio",
  "olh-core",
  "olh-plugins",
+ "serde_json",
 ]
 
 [[package]]

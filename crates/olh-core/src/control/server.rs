@@ -256,8 +256,9 @@ impl Client {
         })
     }
 
-    /// Send a command and wait for its answer.
-    pub fn call(&mut self, command: &Value) -> Result<Value, String> {
+    /// Send a command and wait for its answer: `Err` if the connection
+    /// failed, `Ok(Err)` if the command did.
+    pub fn request(&mut self, command: &Value) -> std::io::Result<Result<Value, String>> {
         let id = self.next_id;
         self.next_id += 1;
         let mut request = command.clone();
@@ -266,20 +267,17 @@ impl Client {
         }
         let mut text = request.to_string();
         text.push('\n');
-        self.writer
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("could not send to OpenLiveHost: {e}"))?;
+        self.writer.write_all(text.as_bytes())?;
         let mut line = String::new();
-        let read = self
-            .reader
-            .read_line(&mut line)
-            .map_err(|e| format!("no answer from OpenLiveHost: {e}"))?;
-        if read == 0 {
-            return Err("OpenLiveHost closed the connection".into());
+        if self.reader.read_line(&mut line)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "OpenLiveHost closed the connection",
+            ));
         }
-        let reply: Value =
-            serde_json::from_str(&line).map_err(|e| format!("a garbled answer: {e}"))?;
-        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        let reply: Value = serde_json::from_str(&line)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(if reply.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(reply.get("result").cloned().unwrap_or(Value::Null))
         } else {
             Err(reply
@@ -287,6 +285,12 @@ impl Client {
                 .and_then(Value::as_str)
                 .unwrap_or("it failed, without saying why")
                 .to_string())
-        }
+        })
+    }
+
+    /// Send a command and wait for its answer.
+    pub fn call(&mut self, command: &Value) -> Result<Value, String> {
+        self.request(command)
+            .map_err(|e| format!("lost the connection to OpenLiveHost: {e}"))?
     }
 }

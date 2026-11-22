@@ -1,7 +1,7 @@
 //! OpenLiveHost — a live sound plugin host.
 
+mod agent;
 mod app;
-mod audio;
 mod editor_window;
 mod logging;
 mod settings;
