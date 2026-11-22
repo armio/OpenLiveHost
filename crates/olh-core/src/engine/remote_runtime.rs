@@ -143,7 +143,9 @@ impl Engine {
             if numbered {
                 return None;
             }
-            crate::cues::steps(&list.cues).get(place).map(|step| step.cue)
+            crate::cues::steps(&list.cues)
+                .get(place)
+                .map(|step| step.cue)
         };
         by_number.or(by_name).or_else(by_place)
     }
