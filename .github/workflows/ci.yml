@@ -70,6 +70,15 @@ jobs:
             || echo "no thumbnails were taken"
           grep -i -E "thumbnail|ScreenCaptureKit|picture of window" \
             "$HOME/Library/Logs/OpenLiveHost/OpenLiveHost.log" || true
+          # ...and the main window again, now showing those pictures.
+          ./target/debug/openlivehost --demo --null-audio --size 1280x800 --exit-after 8 &
+          APP=$!
+          sleep 6
+          screencapture -x app-thumbnails.png || echo "screenshot not available"
+          wait $APP
+          for f in "$HOME/Library/Application Support/OpenLiveHost/Thumbnails/"*.png; do
+            [ -f "$f" ] && cp "$f" "app-thumb-$(basename "$f")"
+          done
       # Build OpenLiveHost.app and open it the way the Finder does, through
       # LaunchServices: the bundle, its Info.plist, its signature and the app
       # starting without a terminal. It writes its log to a file.
