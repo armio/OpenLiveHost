@@ -178,6 +178,9 @@ mod macos {
     const FIRST_PICTURE: Duration = Duration::from_millis(1500);
     /// Then another every so often, to follow what it shows.
     const PICTURE_EVERY: Duration = Duration::from_secs(20);
+    /// A window that has just changed size waits this long, so that a
+    /// picture is not taken of every step of a resize.
+    const SETTLE: Duration = Duration::from_secs(2);
 
     pub struct EditorWindow {
         window: Retained<NSWindow>,
@@ -187,6 +190,8 @@ mod macos {
         /// When the next picture of the editor is due, and one being taken.
         next_picture: Instant,
         taking: Option<Pending>,
+        /// When the editor last changed size.
+        resized: Instant,
     }
 
     fn content_size(window: &NSWindow) -> Option<(u32, u32)> {
@@ -235,6 +240,12 @@ mod macos {
             let content = window
                 .contentView()
                 .ok_or("the editor window has no content view")?;
+            // The editor's size is set by asking the plugin (see `update`),
+            // never by AppKit stretching its view along with the window: a
+            // view stretched as the window is first fitted to it ends up
+            // bigger than the window, which is then fitted again, without
+            // end (Apple's generic Audio Unit view did this).
+            content.setAutoresizesSubviews(false);
             let parent = Retained::as_ptr(&content) as *mut c_void;
             let size = instance
                 .open_editor(ParentWindow::Cocoa(parent))
@@ -268,6 +279,7 @@ mod macos {
                 resizable,
                 next_picture: Instant::now() + FIRST_PICTURE,
                 taking: None,
+                resized: Instant::now(),
             })
         }
 
@@ -289,6 +301,7 @@ mod macos {
             let now = Instant::now();
             if self.taking.is_none()
                 && now >= self.next_picture
+                && now.duration_since(self.resized) >= SETTLE
                 && self.window.isVisible()
                 && !self.window.isMiniaturized()
                 && self.window.isOnActiveSpace()
@@ -309,7 +322,8 @@ mod macos {
             self.window
                 .setContentSize(NSSize::new(width as f64, height as f64));
             // It may show something else now.
-            self.picture_soon(Duration::from_secs(1));
+            self.resized = Instant::now();
+            self.picture_soon(SETTLE);
         }
 
         /// Returns false once the window should be torn down.
@@ -332,6 +346,7 @@ mod macos {
                         // decide what size it actually takes.
                         let accepted = instance.resize_editor(current.0, current.1);
                         self.size = accepted;
+                        self.resized = Instant::now();
                         if accepted != current {
                             self.window
                                 .setContentSize(NSSize::new(accepted.0 as f64, accepted.1 as f64));
