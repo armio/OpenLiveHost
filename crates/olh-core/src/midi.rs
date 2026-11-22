@@ -248,9 +248,111 @@ pub fn fires(value: TriggerValue) -> bool {
     }
 }
 
+/// Bytes in a channel message with this status byte, the status included.
+pub fn message_len(status: u8) -> usize {
+    match status & 0xF0 {
+        0xC0 | 0xD0 => 2,
+        _ => 3,
+    }
+}
+
+/// Split what a MIDI port delivered in one go into its channel messages,
+/// and give each, complete with its status byte, to `f`. A port can deliver
+/// several at once (the notes of a chord, say), and may leave out repeated
+/// status bytes ("running status"). System messages, real-time messages and
+/// SysEx are skipped, and so is anything malformed.
+pub fn split_messages(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut running: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        // Real-time messages are one byte and may come anywhere.
+        if byte >= 0xF8 {
+            i += 1;
+            continue;
+        }
+        if byte == 0xF0 {
+            running = None;
+            i += 1;
+            while i < bytes.len() && bytes[i] != 0xF7 {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if byte >= 0xF0 {
+            running = None;
+            i += 1 + match byte {
+                0xF1 | 0xF3 => 1,
+                0xF2 => 2,
+                _ => 0,
+            };
+            continue;
+        }
+        let status = if byte >= 0x80 {
+            i += 1;
+            running = Some(byte);
+            byte
+        } else {
+            match running {
+                Some(status) => status,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        };
+        let len = message_len(status) - 1;
+        let Some(data) = bytes.get(i..i + len) else {
+            break;
+        };
+        if let Some(bad) = data.iter().position(|d| *d >= 0x80) {
+            // Cut short by another status byte: start again from there.
+            i += bad;
+            continue;
+        }
+        let mut message = [status, 0, 0];
+        message[1..=len].copy_from_slice(data);
+        f(&message[..=len]);
+        i += len;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn split(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        split_messages(bytes, |m| out.push(m.to_vec()));
+        out
+    }
+
+    #[test]
+    fn splits_what_a_port_delivers_into_messages() {
+        // A chord, with running status, a clock tick in the middle and a
+        // two-byte message.
+        assert_eq!(
+            split(&[0x90, 60, 100, 64, 100, 0xF8, 67, 100, 0xC1, 5, 0xB0, 7, 90]),
+            [
+                vec![0x90, 60, 100],
+                vec![0x90, 64, 100],
+                vec![0x90, 67, 100],
+                vec![0xC1, 5],
+                vec![0xB0, 7, 90],
+            ]
+        );
+        // SysEx and system common messages are skipped, and end running
+        // status.
+        assert_eq!(
+            split(&[0xF0, 1, 2, 3, 0xF7, 0x91, 1, 2, 0xF2, 0, 0, 3, 4, 0xD0, 9]),
+            [vec![0x91, 1, 2], vec![0xD0, 9]]
+        );
+        // Truncated and interrupted messages are dropped.
+        assert_eq!(split(&[0x90, 60]), Vec::<Vec<u8>>::new());
+        assert_eq!(split(&[0x90, 60, 0xB0, 1, 2]), [vec![0xB0, 1, 2]]);
+        assert_eq!(split(&[5, 6, 0xE0, 0, 64]), [vec![0xE0, 0, 64]]);
+    }
 
     #[test]
     fn parses_channel_voice_messages() {

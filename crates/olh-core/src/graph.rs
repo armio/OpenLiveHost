@@ -41,6 +41,8 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use crate::buffer::{add_scaled, apply_gain_ramp, AudioBuffer};
 use crate::delay::DelayLine;
 use crate::load::{CoreKind, CoreProbe, LoadMeter, LoadSample};
+use crate::midi::{message_len, MidiMessage, MidiTrigger};
+use crate::midi_route::{MidiFilter, MidiPacket, MidiTransform, RouteState, MIDI_QUEUE_CAPACITY};
 use crate::parallel::{CoresSeen, HelperSetup, Helpers, Job, Schedule};
 use crate::plugin::{Event, EventQueue, PluginProcessor, ProcessContext, Transport};
 use crate::session::SlotId;
@@ -49,8 +51,11 @@ use crate::util::{AtomicF32, AtomicF64, NoDenormals};
 /// Parameter events that can be queued for one plugin between two blocks.
 /// Anything beyond this waits on the control thread and is sent later.
 pub(crate) const PARAM_QUEUE_CAPACITY: usize = 4096;
-/// Events delivered to one plugin in a single block.
+/// Parameter events delivered to one plugin in a single block.
 const MAX_EVENTS_PER_BLOCK: usize = 1024;
+/// MIDI messages delivered to one plugin in a single block; more than
+/// anyone plays in one.
+const MAX_MIDI_PER_BLOCK: usize = 1024;
 /// Length of the bypass crossfade.
 const BYPASS_FADE_SECONDS: f32 = 0.010;
 
@@ -86,6 +91,8 @@ unsafe impl Sync for SlotShared {}
 struct SlotRt {
     processor: Option<Box<dyn PluginProcessor>>,
     params: Consumer<Event>,
+    /// MIDI the routes sent the plugin since its last block.
+    midi: Vec<Event>,
     events_in: Vec<Event>,
     events_out: EventQueue,
     /// Copy of the unprocessed signal, for the bypass crossfade.
@@ -145,7 +152,8 @@ impl SlotShared {
             rt: UnsafeCell::new(SlotRt {
                 processor: Some(processor),
                 params: rx,
-                events_in: Vec::with_capacity(MAX_EVENTS_PER_BLOCK),
+                midi: Vec::with_capacity(MAX_MIDI_PER_BLOCK),
+                events_in: Vec::with_capacity(MAX_EVENTS_PER_BLOCK + MAX_MIDI_PER_BLOCK),
                 events_out: EventQueue::with_capacity(MAX_EVENTS_PER_BLOCK),
                 dry: AudioBuffer::new(channels, max_block),
                 latency,
@@ -163,6 +171,19 @@ impl SlotShared {
     fn meter_output(&self, audio: &AudioBuffer) {
         for (peak, samples) in self.output_peaks.iter().zip(audio.iter()) {
             peak.raise(crate::buffer::peak(samples));
+        }
+    }
+
+    /// Give the plugin a MIDI message in its next block. Dropped if it has
+    /// had more than it can be given in one block already.
+    ///
+    /// # Safety
+    /// Only by the device's thread, while no chain of a block is being
+    /// processed (before the chains of a block, or between blocks).
+    unsafe fn push_midi(&self, data: [u8; 3]) {
+        let rt = &mut *self.rt.get();
+        if rt.midi.len() < MAX_MIDI_PER_BLOCK {
+            rt.midi.push(Event::midi(0, data));
         }
     }
 
@@ -190,6 +211,7 @@ impl SlotShared {
         } = *block;
         let rt = &mut *self.rt.get();
         let Some(processor) = rt.processor.as_mut() else {
+            rt.midi.clear();
             return;
         };
         for (peak, samples) in self.input_peaks.iter().zip(audio.iter()) {
@@ -203,6 +225,9 @@ impl SlotShared {
                 Err(_) => break,
             }
         }
+        // Everything arrives at the start of the block: parameters first,
+        // then MIDI in the order it was played.
+        rt.events_in.append(&mut rt.midi);
 
         // The sidechain is mixed like a chain's input, from hardware inputs
         // and from chains that have already been processed in this block.
@@ -240,7 +265,8 @@ impl SlotShared {
         let fading = rt.bypass_mix != target && !warming;
 
         // Fully bypassed: skip the plugin entirely, unless it has parameter
-        // changes waiting (a snapshot recall must still reach it).
+        // changes or MIDI waiting (a snapshot recall must still reach it,
+        // and so must the end of a note).
         if bypass && !fading && rt.events_in.is_empty() {
             if let Some(line) = rt.dry_line.as_ref() {
                 for ch in 0..audio.channels() {
@@ -459,6 +485,43 @@ impl History {
     }
 }
 
+/// A MIDI route's state on the audio thread, shared by every graph that has
+/// the route, so a note it started is stopped however the route changes.
+///
+/// `state` is only ever touched by the device's thread, while no chain is
+/// being processed: when MIDI is routed before the chains of a block, when
+/// a graph is swapped in, and when every note is stopped.
+pub(crate) struct MidiRouteShared {
+    /// Messages the route has passed on, counted by the audio thread.
+    pub passed: AtomicU64,
+    state: UnsafeCell<RouteState>,
+}
+
+// SAFETY: see above; `passed` is atomic.
+unsafe impl Sync for MidiRouteShared {}
+
+impl MidiRouteShared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            passed: AtomicU64::new(0),
+            state: UnsafeCell::new(RouteState::new()),
+        })
+    }
+}
+
+/// A MIDI route as one graph sees it.
+pub(crate) struct GraphMidiRoute {
+    pub shared: Arc<MidiRouteShared>,
+    /// The input port it takes MIDI from; every port when `None`.
+    pub port: Option<u16>,
+    pub filter: MidiFilter,
+    pub transform: MidiTransform,
+    /// The plugin it plays: its id, and where it is in this graph.
+    pub dest: SlotId,
+    pub chain: usize,
+    pub slot: usize,
+}
+
 /// A plugin as one graph sees it.
 pub(crate) struct GraphSlot {
     pub shared: Arc<SlotShared>,
@@ -498,6 +561,10 @@ pub(crate) struct Graph {
     pub fade_done: AtomicUsize,
     /// The order its chains may be processed in, by several threads.
     pub schedule: Schedule,
+    /// Where the MIDI from the inputs goes, in the order routes were made.
+    pub midi_routes: Vec<GraphMidiRoute>,
+    /// MIDI that drives a control (MIDI learn) and so goes to no plugin.
+    pub midi_controls: Vec<MidiTrigger>,
 }
 
 impl Graph {
@@ -602,6 +669,120 @@ impl Graph {
             .iter()
             .flatten()
             .for_each(|s| check(s, self.chains.len()));
+        // A route plays a plugin of this graph, and each route's state is
+        // in it once.
+        let mut routes = std::collections::HashSet::new();
+        for route in &self.midi_routes {
+            assert_eq!(
+                self.chains[route.chain].slots[route.slot].shared.id,
+                route.dest
+            );
+            assert!(routes.insert(Arc::as_ptr(&route.shared) as usize));
+        }
+    }
+
+    /// Run the MIDI that arrived since the last block through the routes,
+    /// into the plugins they play.
+    ///
+    /// # Safety
+    /// Only by the device's thread, before the chains of a block.
+    unsafe fn route_midi(&self, packets: &[MidiPacket]) {
+        if self.midi_routes.is_empty() {
+            return;
+        }
+        for packet in packets {
+            if self.drives_a_control(packet.data) {
+                continue;
+            }
+            for route in &self.midi_routes {
+                if route.port.is_some_and(|port| port != packet.port) {
+                    continue;
+                }
+                let slot = &self.chains[route.chain].slots[route.slot].shared;
+                let state = &mut *route.shared.state.get();
+                let mut passed = 0;
+                state.process(&route.filter, &route.transform, packet.data, |out| {
+                    slot.push_midi(out);
+                    passed += 1;
+                });
+                if passed > 0 {
+                    route.shared.passed.fetch_add(passed, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Whether a message is one MIDI learn assigned to a control. A note
+    /// off never is: it only stops what a route started, and a note that
+    /// drives a control started nothing.
+    fn drives_a_control(&self, data: [u8; 3]) -> bool {
+        if self.midi_controls.is_empty() {
+            return false;
+        }
+        let Some(message) = MidiMessage::parse(&data[..message_len(data[0])]) else {
+            return false;
+        };
+        if matches!(message, MidiMessage::NoteOff { .. }) {
+            return false;
+        }
+        self.midi_controls
+            .iter()
+            .any(|trigger| trigger.matches(&message).is_some())
+    }
+
+    fn slot_by_id(&self, id: SlotId) -> Option<&SlotShared> {
+        self.chains
+            .iter()
+            .flat_map(|c| &c.slots)
+            .map(|s| &*s.shared)
+            .find(|s| s.id == id)
+    }
+
+    /// Stop, through this graph, what the routes of `old` left sounding
+    /// that this graph no longer plays the same way: routes removed,
+    /// switched off, or sent to another plugin.
+    ///
+    /// # Safety
+    /// Only by the device's thread, between blocks.
+    unsafe fn release_routes_left(&self, old: &Graph) {
+        for route in &old.midi_routes {
+            let kept = self
+                .midi_routes
+                .iter()
+                .any(|r| Arc::ptr_eq(&r.shared, &route.shared) && r.dest == route.dest);
+            let state = &mut *route.shared.state.get();
+            if kept || !state.holding() {
+                continue;
+            }
+            let slot = self.slot_by_id(route.dest);
+            state.release_all(|msg| {
+                if let Some(slot) = slot {
+                    slot.push_midi(msg);
+                }
+            });
+        }
+    }
+
+    /// Stop every note: the routes let go of what they started, and every
+    /// plugin they play is told to stop all notes on every channel.
+    ///
+    /// # Safety
+    /// Only by the device's thread, between blocks.
+    unsafe fn stop_notes(&self) {
+        for (index, route) in self.midi_routes.iter().enumerate() {
+            let slot = &self.chains[route.chain].slots[route.slot].shared;
+            (*route.shared.state.get()).release_all(|msg| slot.push_midi(msg));
+            if self.midi_routes[..index]
+                .iter()
+                .any(|other| other.dest == route.dest)
+            {
+                continue;
+            }
+            for channel in 0..16 {
+                slot.push_midi([0xB0 | channel, 64, 0]);
+                slot.push_midi([0xB0 | channel, 123, 0]);
+            }
+        }
     }
 
     /// Process one block, with the help of `helpers` if there are any and
@@ -611,16 +792,20 @@ impl Graph {
     /// # Safety
     /// Only the device's thread may call this, and no other graph sharing
     /// cells with this one may be processed concurrently.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn process(
         &self,
         hw_in: &AudioBuffer,
         hw_out: &mut AudioBuffer,
+        midi: &[MidiPacket],
         transport: &Transport,
         messages: &mut Producer<RtMessage>,
         helpers: Option<&Helpers>,
         probe: Option<CoreProbe>,
     ) -> Option<CoreKind> {
         let frames = hw_out.frames();
+
+        self.route_midi(midi);
 
         for (ch, index) in &self.input_histories {
             (*self.histories[*index].rt.get()).push_channel(hw_in.channel(*ch));
@@ -836,6 +1021,8 @@ fn widen(mono: &AudioBuffer, wide: &mut AudioBuffer) {
 /// Control → audio messages.
 pub(crate) enum RtCommand {
     SwapGraph(Box<Graph>),
+    /// Stop every note the MIDI routes are playing.
+    StopNotes,
 }
 
 /// Audio → control messages.
@@ -914,6 +1101,9 @@ pub struct RtProcessor {
     retiring: Option<Box<Graph>>,
     commands: Consumer<RtCommand>,
     messages: Producer<RtMessage>,
+    /// MIDI from the input ports, and what arrived for the current block.
+    midi_in: Consumer<MidiPacket>,
+    midi: Vec<MidiPacket>,
     hw_in: AudioBuffer,
     hw_out: AudioBuffer,
     shared: Arc<EngineShared>,
@@ -940,6 +1130,7 @@ impl RtProcessor {
         graph: Box<Graph>,
         commands: Consumer<RtCommand>,
         messages: Producer<RtMessage>,
+        midi_in: Consumer<MidiPacket>,
         load_samples: Producer<LoadSample>,
         shared: Arc<EngineShared>,
         config: AudioConfig,
@@ -953,6 +1144,8 @@ impl RtProcessor {
             retiring: None,
             commands,
             messages,
+            midi_in,
+            midi: Vec::with_capacity(MIDI_QUEUE_CAPACITY),
             hw_in: AudioBuffer::new(config.inputs, config.max_block),
             hw_out: AudioBuffer::new(config.outputs, config.max_block),
             _alive: AliveGuard(shared.clone()),
@@ -1014,6 +1207,15 @@ impl RtProcessor {
 
         self.apply_commands();
 
+        // The MIDI played since the last block.
+        self.midi.clear();
+        while self.midi.len() < MIDI_QUEUE_CAPACITY {
+            match self.midi_in.pop() {
+                Ok(packet) => self.midi.push(packet),
+                Err(_) => break,
+            }
+        }
+
         self.transport.tempo_bpm = self.shared.tempo_bpm.get();
         // SAFETY: this processor is the unique owner of `graph`, and
         // `&mut self` guarantees a single processing thread.
@@ -1021,6 +1223,7 @@ impl RtProcessor {
             self.graph.process(
                 &self.hw_in,
                 &mut self.hw_out,
+                &self.midi,
                 &self.transport,
                 &mut self.messages,
                 self.helpers.as_ref(),
@@ -1070,8 +1273,12 @@ impl RtProcessor {
             match self.commands.pop() {
                 Ok(RtCommand::SwapGraph(graph)) => {
                     let old = std::mem::replace(&mut self.graph, graph);
+                    // SAFETY: between blocks, on the device's thread.
+                    unsafe { self.graph.release_routes_left(&old) };
                     self.retire(old);
                 }
+                // SAFETY: between blocks, on the device's thread.
+                Ok(RtCommand::StopNotes) => unsafe { self.graph.stop_notes() },
                 Err(_) => break,
             }
         }

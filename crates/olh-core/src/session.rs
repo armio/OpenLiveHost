@@ -11,6 +11,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::midi::MidiMapping;
+use crate::midi_route::MidiRoute;
 use crate::plugin::PluginDescriptor;
 
 /// Current session file format version.
@@ -50,6 +51,10 @@ id_type!(
 id_type!(
     /// Identifies a cue within a session.
     CueId
+);
+id_type!(
+    /// Identifies a MIDI route within a session.
+    MidiRouteId
 );
 
 /// Opaque binary data, serialized as base64.
@@ -272,6 +277,9 @@ pub struct Session {
     pub cues: Vec<Cue>,
     #[serde(default)]
     pub midi_mappings: Vec<MidiMapping>,
+    /// Which MIDI reaches which plugin, filtered and scaled on the way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_routes: Vec<MidiRoute>,
     /// Next unused id; ids are never reused within a session.
     #[serde(default)]
     pub next_id: u64,
@@ -290,6 +298,7 @@ impl Default for Session {
             snapshots: Vec::new(),
             cues: Vec::new(),
             midi_mappings: Vec::new(),
+            midi_routes: Vec::new(),
             next_id: 1,
         }
     }
@@ -353,6 +362,9 @@ impl Session {
         }
         for cue in &self.cues {
             max = max.max(cue.id.0);
+        }
+        for route in &self.midi_routes {
+            max = max.max(route.id.0);
         }
         max
     }
