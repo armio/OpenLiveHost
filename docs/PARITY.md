@@ -83,7 +83,8 @@ further
 - [x] Pre-wait, post-wait and fade time on every cue
 - [x] Cue numbers, set as next, step up and down, go to top, stop all
 - [x] Cue types: global snapshot (with fade), gain (with fade), processing state, tempo change (with fade), MIDI mute, MIDI patch (routes on and off), send MIDI, audio route, note
-- [ ] Cue types that come with later phases: plugin snapshot (5), OSC send (6), controller map (7), audio cue, stop and fade (9), view set and workspace (12)
+- [x] Plugin snapshot cues (phase 5)
+- [ ] Cue types that come with later phases: OSC send (6), controller map (7), audio cue, stop and fade (9), view set and workspace (12)
 - [x] Keyboard control: fire next and previous, step up and down, go to top, stop all
 - [x] MIDI controls for the same, and for firing any cue
 - [ ] Dragging cues between lists, an edit lock, the cue list as a full-window view
@@ -100,11 +101,12 @@ further
 
 ### Phase 5 · Plugin snapshots, presets and settings
 
-- [ ] Snapshots of one plugin: create, update, rename, recall, delete; a plugin snapshot cue with its own filter
-- [ ] Preset browser for Audio Unit and VST3 preset files
-- [ ] Copy a plugin's settings to another of the same kind; save and load them as files
-- [ ] Replace a plugin (and a missing one) with another
-- [ ] Per plugin: processing off, audio mute (as well as bypass)
+- [x] Snapshots of one plugin: create, update, rename, recall, reorder, delete; a plugin snapshot cue with its own parameter filter and fade
+- [x] Presets: those an Audio Unit or VST3 plugin comes with, and `.aupreset` and `.vstpreset` files in the usual folders; save as preset
+- [x] Copy a plugin's settings to another of the same kind; save and load them as files; settings across kinds as an option
+- [x] Replace a plugin (and a missing one) with another
+- [x] Per plugin: processing off, audio mute (as well as bypass), a name of its own; MIDI learn and state cues for both
+- [ ] Input and output gain per plugin (LiveProfessor's gain cue sets them on plugins too) — with phase 10
 
 ### Phase 6 · OSC
 

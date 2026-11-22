@@ -5,7 +5,7 @@ use eframe::egui::{self, Align, Button, Label, Layout, RichText, ScrollArea, Ui,
 use olh_core::PluginDescriptor;
 
 use super::kit::{self, Icon, Kind, Led, Pill};
-use super::{theme, Action, ChainView, SlotView, UiState};
+use super::{theme, Action, ChainView, PresetList, SlotView, UiState};
 
 fn find(chains: &[ChainView], slot: olh_core::SlotId) -> Option<(&ChainView, &SlotView)> {
     chains
@@ -60,6 +60,128 @@ pub fn snapshots_menu(ui: &mut Ui, slot: &SlotView, actions: &mut Vec<Action>) {
     if ui.button("All snapshots…").clicked() {
         actions.push(Action::ShowPluginSnapshots(slot.id));
         ui.close();
+    }
+}
+
+/// The plugin menu's *Presets*: those it comes with, the preset files
+/// found for it, saving one, opening one from anywhere.
+pub fn presets_menu(ui: &mut Ui, slot: &SlotView, presets: &PresetList, actions: &mut Vec<Action>) {
+    ui.set_min_width(240.0);
+    ScrollArea::vertical()
+        .id_salt(("presets", slot.id))
+        .max_height(360.0)
+        .show(ui, |ui| {
+            if !presets.factory.is_empty() {
+                ui.label(kit::caption("Comes with"));
+                for (index, name) in presets.factory.iter().enumerate() {
+                    if ui.button(name).clicked() {
+                        actions.push(Action::LoadFactoryPreset(slot.id, index));
+                        ui.close();
+                    }
+                }
+            }
+            if !presets.files.is_empty() {
+                ui.label(kit::caption("Saved"));
+                for file in &presets.files {
+                    let label = match &file.category {
+                        Some(category) => format!("{category} / {}", file.name),
+                        None => file.name.clone(),
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(file.path.display().to_string())
+                        .clicked()
+                    {
+                        actions.push(Action::LoadPresetFile(slot.id, file.path.clone()));
+                        ui.close();
+                    }
+                }
+            }
+            if presets.factory.is_empty() && presets.files.is_empty() {
+                ui.label(kit::hint("No presets found for it yet"));
+            }
+        });
+    ui.separator();
+    if ui
+        .add_enabled(slot.loaded, Button::new("Save as preset…"))
+        .on_hover_text("Save what it is set to now where its format keeps presets")
+        .clicked()
+    {
+        actions.push(Action::StartSavingPreset(slot.id));
+        ui.close();
+    }
+    if ui
+        .add_enabled(slot.loaded, Button::new("Open preset file…"))
+        .clicked()
+    {
+        actions.push(Action::OpenPresetFile(slot.id));
+        ui.close();
+    }
+    if ui
+        .button("Look again")
+        .on_hover_text("Look for its presets again, after adding some")
+        .clicked()
+    {
+        actions.push(Action::RefreshPresets(slot.id));
+        ui.close();
+    }
+}
+
+/// A small window that names a preset to save.
+pub fn save_preset_window(
+    ctx: &egui::Context,
+    chains: &[ChainView],
+    state: &mut UiState,
+    actions: &mut Vec<Action>,
+) {
+    let Some((id, _)) = state.saving_preset.as_ref() else {
+        return;
+    };
+    let Some((_, slot)) = find(chains, *id) else {
+        state.saving_preset = None;
+        return;
+    };
+    let mut open = true;
+    let mut done = None;
+    Window::new("Save preset")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(kit::hint(format!(
+                "What {} is set to now, as a preset of its own format, where other hosts \
+                 find it too.",
+                slot.name
+            )));
+            ui.add_space(theme::GAP);
+            let Some((_, text)) = state.saving_preset.as_mut() else {
+                return;
+            };
+            let edit = ui.add(kit::text_field(text, "Preset name").desired_width(f32::INFINITY));
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(theme::GAP);
+            let name = text.trim().to_string();
+            if (Pill::new("Save")
+                .kind(Kind::Signal)
+                .enabled(!name.is_empty())
+                .show(ui)
+                .clicked()
+                || entered)
+                && !name.is_empty()
+            {
+                done = Some(name);
+            }
+        });
+    if let Some(name) = done {
+        actions.push(Action::SavePreset(slot.id, name));
+        state.saving_preset = None;
+    } else if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.saving_preset = None;
     }
 }
 

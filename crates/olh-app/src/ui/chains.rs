@@ -1658,6 +1658,12 @@ fn slot_menu(
         kit::menu_spacing(ui);
         super::plugin_tools::snapshots_menu(ui, slot, actions);
     });
+    if let Some(presets) = &slot.presets {
+        ui.menu_button("Presets", |ui| {
+            kit::menu_spacing(ui);
+            super::plugin_tools::presets_menu(ui, slot, presets, actions);
+        });
+    }
     ui.menu_button("Settings", |ui| {
         kit::menu_spacing(ui);
         super::plugin_tools::settings_menu(ui, slot, strip.chains, actions);
@@ -2038,6 +2044,7 @@ mod tests {
             mute: false,
             snapshots: Vec::new(),
             active_snapshot: None,
+            presets: None,
             id: SlotId(1),
             name: "EQ".into(),
             vendor: String::new(),
@@ -2176,6 +2183,7 @@ mod tests {
             mute: false,
             snapshots: Vec::new(),
             active_snapshot: None,
+            presets: None,
             id: SlotId(id),
             name: name.to_string(),
             vendor: String::new(),

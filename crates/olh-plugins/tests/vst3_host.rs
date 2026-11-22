@@ -464,6 +464,38 @@ fn state_round_trips_through_a_fresh_instance() {
 }
 
 #[test]
+fn settings_travel_as_a_vstpreset_file() {
+    let fixture = Fixture::new("preset");
+    let mut instance = fixture.instantiate();
+    // The component keeps the value once it has processed the change.
+    let mut processor = instance.activate(&config(2)).unwrap();
+    instance.param_changed_by_host(PARAM_GAIN, 0.25);
+    block(
+        processor.as_mut(),
+        2,
+        0.5,
+        &[Event::param(PARAM_GAIN, 0.25)],
+    );
+    let file = instance.save_preset_file().expect("save a preset");
+    instance.deactivate(processor);
+    let preset = olh_plugins::vst3::preset::read(&file).expect("a valid preset");
+    assert_eq!(preset.class_id, fixture.descriptor().id);
+
+    let mut other = fixture.instantiate();
+    other.load_preset_file(&file).expect("load the preset");
+    assert!(close(other.param_value(PARAM_GAIN).unwrap() as f32, 0.25));
+
+    // A preset of another plugin is refused.
+    let foreign = olh_plugins::vst3::preset::write(&olh_plugins::vst3::preset::VstPreset {
+        class_id: "0".repeat(32),
+        ..preset
+    });
+    assert!(other.load_preset_file(&foreign).is_err());
+    // The test plugin lists no programs.
+    assert!(other.factory_presets().is_empty());
+}
+
+#[test]
 fn a_plugin_runs_at_the_chain_width_or_not_at_all() {
     let fixture = Fixture::new("layout");
     let mut instance = fixture.instantiate();

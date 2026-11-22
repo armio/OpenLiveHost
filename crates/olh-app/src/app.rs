@@ -92,6 +92,8 @@ pub struct App {
     rescan: Option<Rescan>,
     /// The parameters of the plugin a chosen cue recalls a snapshot of.
     cue_params: Option<(SlotId, Vec<(u32, String)>)>,
+    /// Each plugin's presets, asked of it once and kept.
+    presets: std::collections::HashMap<SlotId, Arc<ui::PresetList>>,
 }
 
 impl App {
@@ -152,6 +154,7 @@ impl App {
             exit_after: options.exit_after,
             rescan: None,
             cue_params: None,
+            presets: Default::default(),
         };
 
         // Audio first, so that a session's plugins are activated as they load.
@@ -230,6 +233,7 @@ impl App {
         };
         self.editors.close_all(&mut self.engine);
         self.state.param_windows.clear();
+        self.presets.clear();
         let warnings = self.engine.load_session(session);
         self.learn_widths();
         if self.engine.name().is_empty() {
@@ -525,6 +529,7 @@ impl App {
             Action::NewSession => {
                 self.editors.close_all(&mut self.engine);
                 self.state.param_windows.clear();
+                self.presets.clear();
                 self.engine.new_session();
                 self.session_path = None;
                 self.state.selected_chain = None;
@@ -735,6 +740,7 @@ impl App {
             Action::SavePluginSettings(slot) => self.save_plugin_settings(slot),
             Action::LoadPluginSettings(slot) => self.load_plugin_settings(slot),
             Action::ReplacePlugin(slot, plugin) => {
+                self.presets.remove(&slot);
                 self.editors.close(&mut self.engine, slot);
                 self.state.param_windows.retain(|w| w.slot != slot);
                 match self.engine.replace_plugin(slot, &plugin) {
@@ -744,6 +750,60 @@ impl App {
                     Ok(warnings) => Err(warnings.join(" · ")),
                     Err(err) => Err(err.to_string()),
                 }
+            }
+            Action::LoadFactoryPreset(slot, index) => {
+                let name = self
+                    .presets
+                    .get(&slot)
+                    .and_then(|p| p.factory.get(index).cloned());
+                self.engine
+                    .load_factory_preset(slot, index)
+                    .map(|()| name.map(|n| format!("Loaded the preset “{n}”")))
+                    .map_err(|e| e.to_string())
+            }
+            Action::LoadPresetFile(slot, path) => self.load_preset_file(slot, &path),
+            Action::OpenPresetFile(slot) => {
+                let Some(plugin) = self.engine.slot(slot).map(|s| s.descriptor().clone()) else {
+                    return Ok(None);
+                };
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(ext) = olh_plugins::presets::extension(plugin.format) {
+                    dialog = dialog.add_filter("Presets", &[ext]);
+                }
+                if let Some(folder) = olh_plugins::presets::user_folder(&plugin) {
+                    if folder.is_dir() {
+                        dialog = dialog.set_directory(folder);
+                    }
+                }
+                match dialog.pick_file() {
+                    Some(path) => self.load_preset_file(slot, &path),
+                    None => Ok(None),
+                }
+            }
+            Action::StartSavingPreset(slot) => {
+                self.state.saving_preset = Some((slot, String::new()));
+                Ok(None)
+            }
+            Action::SavePreset(slot, name) => {
+                let plugin = self
+                    .engine
+                    .slot(slot)
+                    .map(|s| s.descriptor().clone())
+                    .ok_or("That plugin is gone")?;
+                let data = self
+                    .engine
+                    .save_preset_file(slot)
+                    .map_err(|e| e.to_string())?;
+                let path = olh_plugins::presets::path_for(&plugin, &name)
+                    .map_err(|e| format!("Could not save the preset: {e}"))?;
+                std::fs::write(&path, data)
+                    .map_err(|e| format!("Could not save the preset: {e}"))?;
+                self.presets.remove(&slot);
+                Ok(Some(format!("Saved the preset to {}", path.display())))
+            }
+            Action::RefreshPresets(slot) => {
+                self.presets.remove(&slot);
+                Ok(None)
             }
             Action::SetSettingsAcrossKinds(allow) => {
                 self.engine.set_allow_settings_across_kinds(allow);
@@ -1212,6 +1272,7 @@ impl App {
 
     /// Things that only need doing about once a second.
     fn slow_poll(&mut self) {
+        self.gather_presets();
         self.midi.refresh();
         self.midi_out.refresh();
         if let Some(reason) = self.audio.failure() {
@@ -1299,6 +1360,7 @@ impl App {
                             .map(|s| (s.id, s.name.clone()))
                             .collect(),
                         active_snapshot: slot.active_snapshot(),
+                        presets: self.presets.get(&slot.id()).cloned(),
                         vendor: slot.descriptor().vendor.clone(),
                         format: slot.descriptor().format,
                         bypass: slot.bypass(),
@@ -1492,6 +1554,41 @@ impl App {
             .unwrap_or_default();
         self.cue_params = Some((slot, params.clone()));
         params
+    }
+
+    /// Load a preset file of a plugin's format.
+    fn load_preset_file(&mut self, slot: SlotId, path: &Path) -> Result<Option<String>, String> {
+        let data =
+            std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        self.engine
+            .load_preset_file(slot, &data)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(format!("Loaded the preset “{}”", file_stem(path))))
+    }
+
+    /// Ask every plugin that has not been asked yet for its presets.
+    fn gather_presets(&mut self) {
+        let wanted: Vec<(SlotId, PluginDescriptor)> = self
+            .engine
+            .chains()
+            .iter()
+            .flat_map(|c| c.slots())
+            .filter(|s| {
+                olh_plugins::presets::extension(s.descriptor().format).is_some()
+                    && !self.presets.contains_key(&s.id())
+            })
+            .map(|s| (s.id(), s.descriptor().clone()))
+            .collect();
+        for (slot, plugin) in wanted {
+            let list = ui::PresetList {
+                factory: self.engine.factory_presets(slot),
+                files: olh_plugins::presets::find(&plugin),
+            };
+            self.presets.insert(slot, Arc::new(list));
+        }
+        // Plugins that are gone are forgotten.
+        let engine = &self.engine;
+        self.presets.retain(|slot, _| engine.slot(*slot).is_some());
     }
 
     /// Save a plugin's settings to a file of their own.
@@ -2129,6 +2226,7 @@ impl eframe::App for App {
             .collect();
         windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
         ui::plugin_tools::rename_window(&ctx, &chains, &mut self.state, &mut actions);
+        ui::plugin_tools::save_preset_window(&ctx, &chains, &mut self.state, &mut actions);
         ui::plugin_tools::snapshots_window(&ctx, &chains, &mut self.state, &mut actions);
         ui::plugin_tools::replace_window(
             &ctx,

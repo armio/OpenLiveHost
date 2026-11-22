@@ -19,6 +19,7 @@ use vst3::Steinberg::TUID;
 mod com;
 mod instance;
 mod module;
+pub mod preset;
 
 pub use instance::Vst3Instance;
 use module::Module;

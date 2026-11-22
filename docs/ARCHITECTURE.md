@@ -457,6 +457,40 @@ snapshots next to each other (`snapshots::group_snapshots`, run on every
 load), so the list as stored is the list as shown, and recalling the next
 snapshot walks it in that order.
 
+## One plugin at a time
+
+A plugin switched **off** is not activated: it has no place in the graph,
+so the signal passes it by and it costs nothing, and its latency stops
+counting. Switching it off takes it out of the graph like a restart does;
+on again, it is activated at its place. A plugin's **mute** is a flag the
+audio thread reads, ramped like a bypass, after the plugin; the plugin keeps
+running, so it comes back with its tails.
+
+A plugin's **own snapshots** (`session::PluginSnapshot`) hold its
+parameters and complete state. Recalling one, from its menu or a cue, uses
+the same code as a global snapshot (`Engine::apply_settings`, in
+`engine/plugin_runtime.rs`): the complete state when snapshots recall full
+state, the parameters otherwise, only some of them for a cue that names
+them, moving them for a cue that fades. Global snapshots store the kind of
+each plugin (its descriptor's id) and put settings back only on the same
+kind, so a plugin replaced by another is not given settings meant for the
+old one.
+
+**Presets** are the formats' own. An Audio Unit's are its factory presets
+(`kAudioUnitProperty_FactoryPresets`, chosen with
+`kAudioUnitProperty_PresentPreset`) and `.aupreset` files, which are its
+class info as a property list. A VST3 plugin's are the programs its root
+unit lists (chosen with its program-change parameter, which the engine
+sends like any parameter change) and `.vstpreset` files
+(`olh_plugins::vst3::preset`, holding the component's and the
+controller's states). Preset files are looked for, and saved, in the
+folders other hosts use (`olh_plugins::presets`).
+
+**Replacing** a plugin puts a new slot with the same id in its place, so
+routes, MIDI routes, mappings of its switches and snapshot filters stay
+pointed at it; what the new plugin cannot take (a sidechain it does not
+have, MIDI it cannot play) is dropped and said.
+
 ## Cue lists
 
 A cue list (`cues::CueList`) is plain data: cues, most of them groups of

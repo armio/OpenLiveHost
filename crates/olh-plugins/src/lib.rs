@@ -17,6 +17,7 @@ use olh_core::plugin::{PluginDescriptor, PluginError, PluginFormat, PluginInstan
 #[cfg(target_os = "macos")]
 pub mod au;
 pub mod au_id;
+pub mod presets;
 pub mod scanner;
 pub mod vst3;
 pub mod widths;

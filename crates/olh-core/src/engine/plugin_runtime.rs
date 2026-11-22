@@ -375,6 +375,46 @@ impl Engine {
         self.apply_plugin_settings(to, &settings)
     }
 
+    // --- presets --------------------------------------------------------------
+
+    /// The presets a plugin comes with, by name; none for a missing one.
+    pub fn factory_presets(&mut self, slot: SlotId) -> Vec<String> {
+        self.slot_mut_checked(slot)
+            .ok()
+            .and_then(|s| s.instance.as_mut())
+            .map(|i| i.factory_presets())
+            .unwrap_or_default()
+    }
+
+    /// Choose one of the presets a plugin comes with.
+    pub fn load_factory_preset(&mut self, slot: SlotId, index: usize) -> Result<(), EngineError> {
+        let target = self.slot_mut_checked(slot)?;
+        let instance = target.instance.as_mut().ok_or(EngineError::PluginMissing)?;
+        if let Some((param, value)) = instance.load_factory_preset(index)? {
+            self.set_param(slot, param, value)?;
+        }
+        self.modified = true;
+        self.events.push(EngineEvent::ParamsChanged { slot });
+        Ok(())
+    }
+
+    /// Load a preset file of the plugin's format (`.aupreset`, `.vstpreset`).
+    pub fn load_preset_file(&mut self, slot: SlotId, data: &[u8]) -> Result<(), EngineError> {
+        let target = self.slot_mut_checked(slot)?;
+        let instance = target.instance.as_mut().ok_or(EngineError::PluginMissing)?;
+        instance.load_preset_file(data)?;
+        self.modified = true;
+        self.events.push(EngineEvent::ParamsChanged { slot });
+        Ok(())
+    }
+
+    /// What a plugin is set to now, as a preset file of its format.
+    pub fn save_preset_file(&mut self, slot: SlotId) -> Result<Vec<u8>, EngineError> {
+        let target = self.slot_mut_checked(slot)?;
+        let instance = target.instance.as_mut().ok_or(EngineError::PluginMissing)?;
+        Ok(instance.save_preset_file()?)
+    }
+
     // --- replacing ------------------------------------------------------------
 
     /// Put another plugin in a plugin's place. It keeps the place, its name

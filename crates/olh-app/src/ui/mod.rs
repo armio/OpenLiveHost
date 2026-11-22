@@ -55,6 +55,9 @@ pub struct SlotView {
     /// Its own snapshots, and the one recalled or stored last.
     pub snapshots: Vec<(PluginSnapshotId, String)>,
     pub active_snapshot: Option<PluginSnapshotId>,
+    /// The presets it comes with and the preset files found for it; `None`
+    /// for a kind of plugin without presets.
+    pub presets: Option<std::sync::Arc<PresetList>>,
     pub vendor: String,
     pub format: PluginFormat,
     pub bypass: bool,
@@ -87,6 +90,14 @@ pub struct SlotView {
     /// its chain's).
     pub midi_mute: bool,
     pub midi_muted: bool,
+}
+
+/// A plugin's presets: those it comes with, and its format's preset files
+/// found in the usual folders.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresetList {
+    pub factory: Vec<String>,
+    pub files: Vec<olh_plugins::presets::PresetFile>,
 }
 
 impl SlotView {
@@ -314,6 +325,8 @@ pub struct UiState {
     /// The plugin being replaced, and what is typed to find its successor.
     pub replacing_plugin: Option<SlotId>,
     pub replace_filter: String,
+    /// A plugin whose settings are being saved as a preset, and its name.
+    pub saving_preset: Option<(SlotId, String)>,
     /// Snapshot folder being renamed and the text typed so far.
     pub renaming_folder: Option<(SnapshotFolderId, String)>,
     /// Where a snapshot being dragged would land if it were let go now.
@@ -417,6 +430,15 @@ pub enum Action {
     SavePluginSettings(SlotId),
     LoadPluginSettings(SlotId),
     ReplacePlugin(SlotId, PluginDescriptor),
+    LoadFactoryPreset(SlotId, usize),
+    LoadPresetFile(SlotId, std::path::PathBuf),
+    /// Pick a preset file to load.
+    OpenPresetFile(SlotId),
+    /// Open the small window that names a preset to save.
+    StartSavingPreset(SlotId),
+    SavePreset(SlotId, String),
+    /// Look for a plugin's presets again.
+    RefreshPresets(SlotId),
     SetSettingsAcrossKinds(bool),
     SetChainMidiMute(ChainId, bool),
     RestartPlugin(SlotId),
@@ -716,6 +738,7 @@ mod tests {
             mute: false,
             snapshots: Vec::new(),
             active_snapshot: None,
+            presets: None,
             id: SlotId(id),
             name: name.into(),
             vendor: String::new(),
