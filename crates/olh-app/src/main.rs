@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod editor_window;
+mod logging;
 mod settings;
 mod ui;
 
@@ -25,7 +26,27 @@ Options:
       --renderer <R>   Graphics backend: wgpu (default) or glow
   -h, --help           Print help
   -V, --version        Print version
+
+Holding Shift while the app opens also starts with an empty session.
 ";
+
+/// The app's icon, for the window and the Dock (the app bundle has its own
+/// copy). Drawn by `packaging/macos/make_icon.py`.
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).unwrap_or_default()
+}
+
+/// Whether Shift is held down right now.
+#[cfg(target_os = "macos")]
+fn shift_held() -> bool {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Shift)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn shift_held() -> bool {
+    false
+}
 
 fn main() -> eframe::Result {
     // A rescan starts this program again to look at plugins out of harm's
@@ -33,9 +54,8 @@ fn main() -> eframe::Result {
     olh_plugins::scanner::serve_if_worker();
     // Plugins use up the 256 open files macOS allows by default.
     olh_plugins::raise_open_file_limit();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .format_timestamp_millis()
-        .init();
+    logging::init();
+    log::info!("OpenLiveHost {} starting", env!("CARGO_PKG_VERSION"));
 
     let mut options = app::Options::default();
     let mut renderer = eframe::Renderer::Wgpu;
@@ -51,6 +71,8 @@ fn main() -> eframe::Result {
                 println!("openlivehost {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            // The Finder may say which process this is; nothing to do.
+            psn if psn.starts_with("-psn_") => {}
             "--new" => options.new_session = true,
             "--null-audio" => options.null_audio = true,
             "--demo" => options.demo = true,
@@ -92,10 +114,18 @@ fn main() -> eframe::Result {
         }
     }
 
+    // The usual Mac way to start without the last session, for when one of
+    // its plugins misbehaves: hold Shift while the app opens.
+    options.shift_held = shift_held();
+    if options.shift_held {
+        log::info!("Shift held: starting with an empty session");
+    }
+
     let native_options = eframe::NativeOptions {
         renderer,
         viewport: egui::ViewportBuilder::default()
             .with_title("OpenLiveHost")
+            .with_icon(app_icon())
             .with_inner_size(window_size)
             .with_min_inner_size([1024.0, 740.0]),
         ..Default::default()

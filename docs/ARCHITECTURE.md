@@ -444,6 +444,26 @@ get their own native windows. `Engine::idle` is called every frame; it
 drains the queues from the audio thread, finishes pending plugin teardown
 and gives plugins their main-thread time.
 
+### The app bundle
+
+`packaging/macos/build-app.sh` makes `OpenLiveHost.app` from the release
+build: the executable, `Info.plist` (from `packaging/macos/Info.plist`, with
+the workspace version filled in) and the icon (`OpenLiveHost.icns`, drawn
+by `make_icon.py`, which also writes the window icon the executable embeds).
+The plist says what the app needs from macOS: why it uses the microphone
+(without that, macOS stops an app that opens an input), that it is a music
+app, and that only one copy runs, since two would fight over the audio
+interface. The bundle is signed ad hoc, for the Mac it was built on, and
+without the hardened runtime: library validation would refuse plugins
+signed by their own makers.
+
+An app opened from the Finder has no terminal, so the log is also written
+to `~/Library/Logs/OpenLiveHost/OpenLiveHost.log` (`logging.rs`), each record
+as it is written, panics included; the run before is kept beside it.
+Scanner processes are the same executable (see *Rescanning*); they keep out
+of the Dock by setting their activation policy before any plugin loads. CI
+builds the bundle and opens it through LaunchServices, as the Finder does.
+
 ## Testing
 
 - `olh-core` is tested everywhere, including the lock-free hand-over under

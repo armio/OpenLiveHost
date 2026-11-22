@@ -65,6 +65,14 @@ jobs:
           sleep 8
           screencapture -x app-editors.png || echo "screenshot not available"
           wait $APP
+      # Build OpenLiveHost.app and open it the way the Finder does, through
+      # LaunchServices: the bundle, its Info.plist, its signature and the app
+      # starting without a terminal. It writes its log to a file.
+      - name: Open the app bundle
+        run: |
+          packaging/macos/build-app.sh --debug
+          open -W target/debug/OpenLiveHost.app --args --demo --null-audio --size 1280x800 --exit-after 8
+          grep "OpenLiveHost .* starting" ~/Library/Logs/OpenLiveHost/OpenLiveHost.log
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v4

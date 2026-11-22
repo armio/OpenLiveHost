@@ -366,6 +366,8 @@ pub enum Action {
     ExportLoadHistory,
     /// Start counting dropouts from zero again.
     ResetDropouts,
+    /// Show the log file in the Finder.
+    ShowLog,
 }
 
 /// `1`, `1–2`, `5–10`: the hardware channels a chain is patched to.
