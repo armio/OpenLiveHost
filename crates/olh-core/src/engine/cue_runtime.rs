@@ -797,6 +797,7 @@ impl Engine {
                     }
                 }
             }
+            CueAction::ControllerMap { map } => self.activate_controller_map(*map),
             CueAction::SendOsc {
                 destination,
                 message,

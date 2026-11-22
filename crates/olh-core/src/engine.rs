@@ -35,6 +35,7 @@ use crate::session::{
 use crate::snapshots::{SnapshotFilter, SnapshotFolder, SnapshotOptions};
 use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, AtomicF32};
 
+mod controller_runtime;
 mod cue_runtime;
 mod plugin_runtime;
 mod remote_runtime;
@@ -98,6 +99,15 @@ pub enum EngineEvent {
         slot: SlotId,
         id: u32,
         value: f64,
+    },
+    /// A control took the MIDI or OSC message it was learning.
+    ControlLearned {
+        control: crate::session::ControlId,
+    },
+    /// Quick Assign linked a control and a parameter in the active map.
+    QuickAssigned {
+        control: crate::session::ControlId,
+        target: ControlTarget,
     },
     /// A plugin's parameter list or many of its values changed.
     ParamsChanged {
@@ -788,6 +798,15 @@ pub struct Engine {
     /// Snapshot recalls so far: a recall of the same snapshot again is
     /// news to a controller too.
     snapshot_recalls: u64,
+    /// Hardware controllers, the maps of what their controls drive, the
+    /// map in use, and the control that follows the parameter clicked last.
+    controllers: Vec<crate::controllers::Controller>,
+    controller_maps: Vec<crate::controllers::ControllerMap>,
+    active_map: Option<crate::session::ControllerMapId>,
+    touch_turn: Option<crate::session::ControlId>,
+    control_runtime: controller_runtime::ControlRuntime,
+    /// Values of the parameters controls drive, kept for feedback.
+    param_cache: HashMap<(SlotId, u32), f32>,
     cue_lists: Vec<CueList>,
     /// The list GO, the keyboard and MIDI controls act on.
     armed_list: Option<CueListId>,
@@ -845,6 +864,12 @@ impl Engine {
             osc_settings: Default::default(),
             osc_out: Vec::new(),
             snapshot_recalls: 0,
+            controllers: Vec::new(),
+            controller_maps: Vec::new(),
+            active_map: None,
+            touch_turn: None,
+            control_runtime: Default::default(),
+            param_cache: HashMap::new(),
             cue_lists: Vec::new(),
             armed_list: None,
             cue_state: HashMap::new(),
@@ -1040,6 +1065,7 @@ impl Engine {
 
         // Plugin main-thread work.
         let mut plugin_events = Vec::new();
+        let mut touched = Vec::new();
         let mut restart = Vec::new();
         for chain in &mut self.chains {
             for slot in &mut chain.slots {
@@ -1058,6 +1084,7 @@ impl Engine {
                                 id: param,
                                 value,
                             });
+                            touched.push((id, param));
                             self.modified = true;
                         }
                         PluginEvent::ParamsChanged => {
@@ -1086,6 +1113,12 @@ impl Engine {
         for slot in restart {
             let _ = self.restart_plugin(slot);
         }
+        // Parameters changed in plugins' editors: for Touch'n turn and
+        // Quick Assign. Then the hardware is shown where things are.
+        for (slot, param) in touched {
+            self.param_touched(slot, param);
+        }
+        self.controller_feedback();
 
         std::mem::take(&mut self.events)
     }
@@ -3487,6 +3520,10 @@ impl Engine {
             midi_routes: self.midi_routes.clone(),
             midi_port_labels: self.midi_port_labels.clone(),
             osc: self.osc_settings.clone(),
+            controllers: self.controllers.clone(),
+            controller_maps: self.controller_maps.clone(),
+            active_controller_map: self.active_map,
+            touch_and_turn: self.touch_turn,
             next_id: self.next_id,
         }
     }
@@ -3803,6 +3840,13 @@ impl Engine {
         self.midi_port_labels = session.midi_port_labels;
         self.osc_settings = session.osc;
         self.osc_out.clear();
+        self.controllers = session.controllers;
+        self.controller_maps = session.controller_maps;
+        self.active_map = session
+            .active_controller_map
+            .filter(|id| self.controller_maps.iter().any(|m| m.id == *id));
+        self.touch_turn = session.touch_and_turn;
+        self.control_runtime = Default::default();
         self.snapshots = session.snapshots;
         self.snapshot_folders = session.snapshot_folders;
         crate::snapshots::group_snapshots(&mut self.snapshots, &self.snapshot_folders);

@@ -19,7 +19,7 @@ use olh_core::{
     ChainId, Engine, EngineError, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat,
     SidechainSource, SlotId,
 };
-use olh_core::{Cue, CueAction, CueTarget, GroupMode, PatchChange};
+use olh_core::{ControlTarget, Cue, CueAction, CueTarget, GroupMode, PatchChange};
 use olh_plugins::scanner::{Rescan, RescanOptions, Worker};
 use olh_plugins::HostLoader;
 
@@ -99,6 +99,9 @@ pub struct App {
     /// This computer's network addresses, looked up while the OSC window
     /// is open.
     local_addresses: Vec<std::net::IpAddr>,
+    /// Plugins' parameter names, asked once and kept, for the controller
+    /// target menu.
+    param_names: std::collections::HashMap<SlotId, Vec<(u32, String)>>,
 }
 
 impl App {
@@ -162,6 +165,7 @@ impl App {
             presets: Default::default(),
             osc: Default::default(),
             local_addresses: Vec::new(),
+            param_names: Default::default(),
         };
 
         // Audio first, so that a session's plugins are activated as they load.
@@ -424,6 +428,47 @@ impl App {
         let _ = engine.move_snapshot(ballad, Some(song_2), 0);
         let _ = engine.move_snapshot(outro, Some(song_2), 1);
         let _ = engine.recall_snapshot(verse);
+        // A fader box: two faders on the vocal and keys, a button that
+        // mutes the main bus.
+        let faders = engine.add_controller(
+            "Fader box",
+            olh_core::controllers::ControllerKind::Midi {
+                input: None,
+                output: None,
+            },
+        );
+        let show_map = engine.add_controller_map("Show");
+        for (n, target) in [
+            (0u8, ControlTarget::ChainOutputGain { chain: vox }),
+            (1, ControlTarget::ChainOutputGain { chain: keys }),
+        ] {
+            if let Ok(id) = engine.add_control(faders, olh_core::controllers::ControlKind::Fader) {
+                if let Some(mut controller) = engine.controller(faders).cloned() {
+                    if let Some(control) = controller.controls.iter_mut().find(|c| c.id == id) {
+                        control.source = Some(olh_core::controllers::ControlSource::Cc {
+                            channel: 0,
+                            controller: n,
+                        });
+                    }
+                    let _ = engine.update_controller(controller);
+                }
+                let _ = engine.assign_control(show_map, id, target);
+            }
+        }
+        if let Ok(id) = engine.add_control(faders, olh_core::controllers::ControlKind::Button) {
+            if let Some(mut controller) = engine.controller(faders).cloned() {
+                if let Some(control) = controller.controls.iter_mut().find(|c| c.id == id) {
+                    control.name = "Main mute".into();
+                    control.source = Some(olh_core::controllers::ControlSource::Note {
+                        channel: 0,
+                        note: 36,
+                    });
+                    control.transform.toggle = true;
+                }
+                let _ = engine.update_controller(controller);
+            }
+            let _ = engine.assign_control(show_map, id, ControlTarget::ChainMute { chain: main });
+        }
         engine.add_snapshot_cue("Song 1 · verse", Some(verse));
         engine.add_snapshot_cue("Song 1 · chorus", Some(chorus));
         engine.add_snapshot_cue("Song 2 · verse", Some(verse));
@@ -833,6 +878,121 @@ impl App {
             Action::SetTriggersWhenArmed(list, armed) => {
                 done(self.engine.set_triggers_when_armed(list, armed))
             }
+            Action::AddController(kind) => {
+                let name = format!("{} {}", kind.label(), self.engine.controllers().len() + 1);
+                let id = self.engine.add_controller(name, kind);
+                self.state.selected_controller = Some(id);
+                self.state.selected_control = None;
+                Ok(None)
+            }
+            Action::LoadController => {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Controller", &[olh_core::controllers::CONTROLLER_EXTENSION])
+                    .pick_file()
+                else {
+                    return Ok(None);
+                };
+                let json = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+                let controller = olh_core::controllers::Controller::from_json(&json)
+                    .map_err(|e| format!("Not a controller: {e}"))?;
+                let name = controller.name.clone();
+                let id = self.engine.import_controller(controller);
+                self.state.selected_controller = Some(id);
+                Ok(Some(format!("Loaded the controller “{name}”")))
+            }
+            Action::SaveController(id) => {
+                let Some(controller) = self.engine.controller(id).cloned() else {
+                    return Ok(None);
+                };
+                let ext = olh_core::controllers::CONTROLLER_EXTENSION;
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Controller", &[ext])
+                    .set_file_name(format!("{}.{ext}", controller.name))
+                    .save_file()
+                else {
+                    return Ok(None);
+                };
+                let json = controller.to_json().map_err(|e| e.to_string())?;
+                std::fs::write(&path, json)
+                    .map_err(|e| format!("Could not save the controller: {e}"))?;
+                Ok(Some(format!("Saved the controller to {}", path.display())))
+            }
+            Action::UpdateController(controller) => done(self.engine.update_controller(controller)),
+            Action::RemoveController(id) => {
+                self.engine.remove_controller(id);
+                Ok(None)
+            }
+            Action::AddControl(controller, kind) => {
+                let id = self
+                    .engine
+                    .add_control(controller, kind)
+                    .map_err(|e| e.to_string())?;
+                self.state.selected_control = Some(id);
+                // Straight away it listens for the hardware.
+                self.engine.learn_control(Some(id));
+                Ok(Some("Move the control on the hardware".into()))
+            }
+            Action::LearnControl(control) => {
+                self.engine.learn_control(control);
+                Ok(control.map(|_| "Move the control on the hardware".to_string()))
+            }
+            Action::AddControllerMap => {
+                let name = format!("Map {}", self.engine.controller_maps().len() + 1);
+                let id = self.engine.add_controller_map(name);
+                self.engine.activate_controller_map(Some(id));
+                Ok(None)
+            }
+            Action::DuplicateControllerMap(id) => {
+                let copy = self
+                    .engine
+                    .duplicate_controller_map(id)
+                    .map_err(|e| e.to_string())?;
+                self.engine.activate_controller_map(Some(copy));
+                Ok(None)
+            }
+            Action::RenameControllerMap(id, name) => {
+                done(self.engine.rename_controller_map(id, name))
+            }
+            Action::RemoveControllerMap(id) => {
+                self.engine.remove_controller_map(id);
+                Ok(None)
+            }
+            Action::ActivateControllerMap(id) => {
+                self.engine.activate_controller_map(id);
+                Ok(None)
+            }
+            Action::AssignControl(map, control, target) => {
+                done(self.engine.assign_control(map, control, target))
+            }
+            Action::UpdateAssignment(map, index, assignment) => {
+                done(self.engine.update_assignment(map, index, assignment))
+            }
+            Action::RemoveAssignment(map, index) => done(self.engine.remove_assignment(map, index)),
+            Action::CopyAssignment(map, index) => self
+                .engine
+                .copy_assignment_to_same_kind(map, index)
+                .map(|n| {
+                    Some(match n {
+                        0 => "There is no other plugin of that kind".to_string(),
+                        1 => "It drives 1 more plugin".to_string(),
+                        n => format!("It drives {n} more plugins"),
+                    })
+                })
+                .map_err(|e| e.to_string()),
+            Action::SetTouchTurn(control) => {
+                self.engine.set_touch_and_turn(control);
+                Ok(None)
+            }
+            Action::SetQuickAssign(on) => {
+                self.engine.set_quick_assign(on);
+                Ok(Some(if on {
+                    "Quick Assign: move a control in a plugin and one on the hardware together"
+                        .into()
+                } else {
+                    "Quick Assign off".into()
+                }))
+            }
             Action::SetSettingsAcrossKinds(allow) => {
                 self.engine.set_allow_settings_across_kinds(allow);
                 self.settings.settings_across_kinds = allow;
@@ -1228,6 +1388,25 @@ impl App {
                     let target = windows::target_label(mapping.target, &self.engine);
                     self.info(format!("{} now controls {target}", mapping.trigger.label()));
                 }
+                EngineEvent::ControlLearned { control } => {
+                    if let Some((controller, control)) = self.engine.control(control) {
+                        let source = control
+                            .source
+                            .as_ref()
+                            .map(|s| s.describe())
+                            .unwrap_or_default();
+                        self.info(format!(
+                            "{} · {} is {source}",
+                            control.name, controller.name
+                        ));
+                    }
+                }
+                EngineEvent::QuickAssigned { control, target } => {
+                    let target = windows::target_label(target, &self.engine);
+                    if let Some((_, control)) = self.engine.control(control) {
+                        self.info(format!("Quick Assign: {} drives {target}", control.name));
+                    }
+                }
                 EngineEvent::ParamsChanged { slot } | EngineEvent::PluginRestarted { slot } => {
                     // Parameter lists can change with a preset or a restart.
                     if let Some(index) =
@@ -1302,6 +1481,9 @@ impl App {
     /// Things that only need doing about once a second.
     fn slow_poll(&mut self) {
         self.gather_presets();
+        if self.state.show_controllers {
+            self.gather_param_names();
+        }
         if self.state.show_osc {
             self.local_addresses = olh_audio::osc::local_addresses();
         }
@@ -1460,6 +1642,13 @@ impl App {
                 off: None,
                 mute: None,
                 midi_mute: None,
+            },
+            NewCue::ControllerMap => CueAction::ControllerMap {
+                map: self.engine.active_controller_map().or(self
+                    .engine
+                    .controller_maps()
+                    .first()
+                    .map(|m| m.id)),
             },
             NewCue::SendOsc => CueAction::SendOsc {
                 destination: self
@@ -1768,6 +1957,36 @@ impl App {
         Ok(Some(format!("Loaded the preset “{}”", file_stem(path))))
     }
 
+    /// Ask every plugin that has not been asked yet for its parameters'
+    /// names, for the controller target menu.
+    fn gather_param_names(&mut self) {
+        let wanted: Vec<SlotId> = self
+            .engine
+            .chains()
+            .iter()
+            .flat_map(|c| c.slots())
+            .filter(|s| s.is_loaded() && !self.param_names.contains_key(&s.id()))
+            .map(|s| s.id())
+            .collect();
+        for slot in wanted {
+            let names = self
+                .engine
+                .params(slot)
+                .map(|params| {
+                    params
+                        .into_iter()
+                        .filter(|p| !p.hidden)
+                        .map(|p| (p.id, p.name))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.param_names.insert(slot, names);
+        }
+        let engine = &self.engine;
+        self.param_names
+            .retain(|slot, _| engine.slot(*slot).is_some());
+    }
+
     /// Ask every plugin that has not been asked yet for its presets.
     fn gather_presets(&mut self) {
         let wanted: Vec<(SlotId, PluginDescriptor)> = self
@@ -2034,6 +2253,16 @@ impl App {
         if pressed(Key::U) {
             actions.push(Action::UpdateLastSnapshot);
         }
+        // Quick Assign, as LiveProfessor has it on ⌘A (with Shift here, so
+        // text fields keep Select All).
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                Key::A,
+            ))
+        }) {
+            actions.push(Action::SetQuickAssign(!self.engine.quick_assign()));
+        }
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
@@ -2152,6 +2381,11 @@ fn cue_info<'a>(
             })
             .collect(),
         params,
+        controller_maps: engine
+            .controller_maps()
+            .iter()
+            .map(|m| (m.id, m.name.clone()))
+            .collect(),
         osc_destinations: engine
             .osc_settings()
             .destinations
@@ -2183,7 +2417,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Some(message) = self.midi.try_recv() {
             self.learn_key(&message.data);
-            self.engine.handle_midi(&message.data);
+            self.engine.handle_midi_from(&message.port, &message.data);
         }
         self.run_osc(ctx);
         self.handle_engine_events();
@@ -2257,6 +2491,7 @@ impl eframe::App for App {
                 .and_then(|id| self.engine.snapshot(id))
                 .map(|s| (s.id, s.name.clone())),
             settings_across_kinds: self.engine.allow_settings_across_kinds(),
+            quick_assign: self.engine.quick_assign(),
         };
 
         // Every panel is ground with cards on it; the cards carry the edges.
@@ -2434,6 +2669,62 @@ impl eframe::App for App {
             .map(|m| (*m, windows::target_label(m.target, &self.engine)))
             .collect();
         windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+        if self.state.show_controllers {
+            let catalog = ui::controllers::TargetCatalog {
+                chains: self
+                    .engine
+                    .chains()
+                    .iter()
+                    .map(|c| (c.id(), c.name().to_string()))
+                    .collect(),
+                plugins: self
+                    .engine
+                    .chains()
+                    .iter()
+                    .flat_map(|c| {
+                        c.slots()
+                            .iter()
+                            .map(move |s| (s.id(), format!("{} · {}", s.name(), c.name())))
+                    })
+                    .map(|(slot, name)| ui::controllers::PluginTargets {
+                        slot,
+                        name,
+                        params: self.param_names.get(&slot).cloned().unwrap_or_default(),
+                    })
+                    .collect(),
+                snapshots: self
+                    .engine
+                    .snapshots()
+                    .iter()
+                    .map(|s| (s.id, s.name.clone()))
+                    .collect(),
+            };
+            let labels = self
+                .engine
+                .active_controller_map()
+                .and_then(|id| self.engine.controller_maps().iter().find(|m| m.id == id))
+                .map(|m| {
+                    m.assignments
+                        .iter()
+                        .map(|a| windows::target_label(a.target, &self.engine))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let outputs = self.midi_out.port_names();
+            let info = ui::controllers::ControllersInfo {
+                controllers: self.engine.controllers(),
+                maps: self.engine.controller_maps(),
+                active_map: self.engine.active_controller_map(),
+                learning: self.engine.control_learning(),
+                touch_turn: self.engine.touch_and_turn(),
+                quick_assign: self.engine.quick_assign(),
+                midi_inputs: &midi_ports,
+                midi_outputs: &outputs,
+                catalog: &catalog,
+                labels,
+            };
+            ui::controllers::controllers_window(&ctx, &info, &mut self.state, &mut actions);
+        }
         if self.state.show_osc {
             let status = self.osc.status();
             let clients = self.osc.clients().copied().collect();

@@ -137,6 +137,8 @@ fn param_row(
             }
         });
         if changed {
+            // Touched by hand: Touch'n turn and Quick Assign follow it.
+            engine.param_touched(slot, param.id);
             if let Err(err) = engine.set_param(slot, param.id, value) {
                 log::warn!("could not set {}: {err}", param.name);
             }

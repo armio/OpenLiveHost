@@ -22,7 +22,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::session::{
-    ChainId, CueId, CueListId, MidiRouteId, OscDestinationId, PluginSnapshotId, SlotId, SnapshotId,
+    ChainId, ControllerMapId, CueId, CueListId, MidiRouteId, OscDestinationId, PluginSnapshotId,
+    SlotId, SnapshotId,
 };
 
 /// One cue list.
@@ -189,6 +190,11 @@ pub enum CueAction {
         #[serde(default)]
         output: PatchChange,
     },
+    /// Make a controller map the one the controls follow, or none.
+    ControllerMap {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        map: Option<ControllerMapId>,
+    },
     /// Send an OSC message, written as text (`/eos/key go 1 0.5 "text"`),
     /// to one of the session's OSC destinations.
     SendOsc {
@@ -229,6 +235,7 @@ impl CueAction {
             CueAction::Tempo { .. } => "Tempo",
             CueAction::AudioRoute { .. } => "Audio patch",
             CueAction::SendOsc { .. } => "Send OSC",
+            CueAction::ControllerMap { .. } => "Controller map",
             CueAction::SendMidi { .. } => "Send MIDI",
             CueAction::Note => "Note",
         }

@@ -128,6 +128,21 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   parameters, snapshot recall, cues, tap tempo and stop all notes. MIDI
   assigned to a control plays no plugin. Controllers plugged in mid-session
   are picked up automatically.
+- **Hardware controllers** — *Setup → Controllers* defines each piece of
+  hardware once: a MIDI controller (its input, and an output for feedback),
+  a Mackie Control surface (its faders, V-pots, buttons and scribble strips
+  ready made), an OSC controller or Companion with a Stream Deck. Each
+  button, knob and fader is learned by moving it. **Controller maps** say
+  what the controls drive (gains, mutes, bypasses, a plugin's on/off and
+  mute, parameters, snapshots, cues, tap tempo); there can be as many as
+  needed, and snapshots and cues switch them, so the same hardware does
+  something else in every song. Transforms on a control and in a map:
+  reverse, toggle, relative encoders, input and output limits, a level
+  curve. Motor faders, lit buttons and OSC controls are shown where things
+  are. **Quick Assign** (⌘⇧A) links a plugin control and a hardware control
+  moved together; **Touch'n turn** makes a knob drive whichever parameter
+  was clicked last; a mapping can be copied to every plugin of the same
+  kind; a controller can be saved to a file for the next show.
 - **OSC control** — *Setup → OSC* listens on a UDP port (50055, as
   LiveProfessor) for the commands LiveProfessor documents: recall a snapshot
   by number or name, the next and previous, add and update; fire a cue by

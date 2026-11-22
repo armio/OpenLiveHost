@@ -26,6 +26,7 @@ use olh_core::{SnapshotFilter, SnapshotOptions};
 
 pub mod browser;
 pub mod chains;
+pub mod controllers;
 pub mod cues;
 pub mod drag;
 pub mod kit;
@@ -342,6 +343,12 @@ pub struct UiState {
     pub show_midi_routing: bool,
     pub show_cue_lists: bool,
     pub show_osc: bool,
+    pub show_controllers: bool,
+    /// The controller and control chosen in the Controllers window.
+    pub selected_controller: Option<olh_core::session::ControllerId>,
+    pub selected_control: Option<olh_core::session::ControlId>,
+    /// A controller map being renamed.
+    pub renaming_map: Option<(olh_core::session::ControllerMapId, String)>,
     /// The plugin application commands act on (from OSC): the one whose
     /// editor was opened last, or chosen by stepping.
     pub selected_slot: Option<SlotId>,
@@ -452,6 +459,36 @@ pub enum Action {
     RemoveOscDestination(olh_core::session::OscDestinationId),
     /// Cues of a list fire from their own triggers only while it is armed.
     SetTriggersWhenArmed(CueListId, bool),
+    AddController(olh_core::controllers::ControllerKind),
+    LoadController,
+    SaveController(olh_core::session::ControllerId),
+    UpdateController(olh_core::controllers::Controller),
+    RemoveController(olh_core::session::ControllerId),
+    AddControl(
+        olh_core::session::ControllerId,
+        olh_core::controllers::ControlKind,
+    ),
+    /// Give a control the next message that arrives, or stop waiting.
+    LearnControl(Option<olh_core::session::ControlId>),
+    AddControllerMap,
+    DuplicateControllerMap(olh_core::session::ControllerMapId),
+    RenameControllerMap(olh_core::session::ControllerMapId, String),
+    RemoveControllerMap(olh_core::session::ControllerMapId),
+    ActivateControllerMap(Option<olh_core::session::ControllerMapId>),
+    AssignControl(
+        olh_core::session::ControllerMapId,
+        olh_core::session::ControlId,
+        ControlTarget,
+    ),
+    UpdateAssignment(
+        olh_core::session::ControllerMapId,
+        usize,
+        olh_core::controllers::Assignment,
+    ),
+    RemoveAssignment(olh_core::session::ControllerMapId, usize),
+    CopyAssignment(olh_core::session::ControllerMapId, usize),
+    SetTouchTurn(Option<olh_core::session::ControlId>),
+    SetQuickAssign(bool),
     SetChainMidiMute(ChainId, bool),
     RestartPlugin(SlotId),
     /// Feed a plugin's sidechain from here, or from nothing.

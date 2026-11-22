@@ -75,6 +75,18 @@ id_type!(
     /// Identifies a place OSC is sent to, within a session.
     OscDestinationId
 );
+id_type!(
+    /// Identifies a hardware controller within a session.
+    ControllerId
+);
+id_type!(
+    /// Identifies a knob, fader or button of a controller.
+    ControlId
+);
+id_type!(
+    /// Identifies a controller map within a session.
+    ControllerMapId
+);
 
 /// Opaque binary data, serialized as base64.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -352,6 +364,9 @@ pub struct Snapshot {
     pub midi_routes: Option<Vec<MidiRoute>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tempo_bpm: Option<f64>,
+    /// The controller map in use, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_map: Option<ControllerMapId>,
 }
 
 /// An entry in the single cue list of sessions from before cue lists
@@ -430,6 +445,17 @@ pub struct Session {
     /// Which MIDI reaches which plugin, filtered and scaled on the way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_routes: Vec<MidiRoute>,
+    /// Hardware controllers and their controls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<crate::controllers::Controller>,
+    /// What the controls drive, map by map, and the map in use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controller_maps: Vec<crate::controllers::ControllerMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_controller_map: Option<ControllerMapId>,
+    /// The control that follows the parameter clicked last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_and_turn: Option<ControlId>,
     /// OSC control: on or off, its ports, and where send-OSC cues send to.
     #[serde(
         default,
@@ -466,6 +492,10 @@ impl Default for Session {
             midi_routes: Vec::new(),
             midi_port_labels: Default::default(),
             osc: Default::default(),
+            controllers: Vec::new(),
+            controller_maps: Vec::new(),
+            active_controller_map: None,
+            touch_and_turn: None,
             next_id: 1,
         }
     }
@@ -547,6 +577,15 @@ impl Session {
         }
         for destination in &self.osc.destinations {
             max = max.max(destination.id.0);
+        }
+        for controller in &self.controllers {
+            max = max.max(controller.id.0);
+            for control in &controller.controls {
+                max = max.max(control.id.0);
+            }
+        }
+        for map in &self.controller_maps {
+            max = max.max(map.id.0);
         }
         max
     }
@@ -657,6 +696,7 @@ mod tests {
                 chain_order: Some(vec![ChainId(1)]),
                 routes: Some(vec![]),
                 tempo_bpm: Some(96.0),
+                controller_map: None,
                 midi_routes: None,
                 chains: vec![ChainSnapshot {
                     chain: ChainId(1),
