@@ -167,7 +167,7 @@ mod macos {
 
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{NSBackingStoreType, NSWindow, NSWindowStyleMask};
+    use objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     use olh_core::{Engine, ParentWindow, SlotId};
 
@@ -328,7 +328,12 @@ mod macos {
 
         /// Returns false once the window should be torn down.
         pub fn update(&mut self, engine: &mut Engine, slot: SlotId) -> bool {
-            if !self.window.isVisible() && !self.window.isMiniaturized() {
+            // Hidden with the app (⌘H), a window is not visible either, but
+            // it was not closed: only a window gone while the app is shown
+            // was.
+            let app_hidden = MainThreadMarker::new()
+                .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isHidden());
+            if !app_hidden && !self.window.isVisible() && !self.window.isMiniaturized() {
                 // The user closed the window.
                 return false;
             }

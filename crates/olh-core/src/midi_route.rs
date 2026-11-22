@@ -714,7 +714,7 @@ impl MidiTransform {
             words.push(format!("as controller {controller}"));
         }
         if let Some(channel) = self.channel {
-            words.push(format!("on channel {}", channel + 1));
+            words.push(format!("on channel {}", u32::from(channel) + 1));
         }
         words
     }

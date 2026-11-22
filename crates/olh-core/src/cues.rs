@@ -323,6 +323,16 @@ impl Cue {
     }
 
     /// Every cue in it, itself first, depth first.
+    /// This cue and every cue inside it, to change.
+    pub fn walk_mut(&mut self, f: &mut impl FnMut(&mut Cue)) {
+        f(self);
+        if let CueAction::Group { cues, .. } = &mut self.action {
+            for cue in cues {
+                cue.walk_mut(f);
+            }
+        }
+    }
+
     pub fn walk(&self, f: &mut impl FnMut(&Cue)) {
         f(self);
         for child in self.children() {

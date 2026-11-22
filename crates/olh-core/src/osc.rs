@@ -157,8 +157,12 @@ fn pad(out: &mut Vec<u8>) {
     }
 }
 
+/// An OSC string: its bytes, then NUL, padded to four. OSC strings end at
+/// their first NUL, so one inside (a name from a session file, pasted text)
+/// is left out: written, it would cut the string short and misalign the
+/// rest of the packet, which the receiver would then throw away.
 fn write_string(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(s.as_bytes());
+    out.extend(s.bytes().filter(|&b| b != 0));
     out.push(0);
     pad(out);
 }
@@ -294,6 +298,9 @@ pub fn parse_message(text: &str) -> Result<OscMessage, String> {
     };
     if !address.starts_with('/') {
         return Err("an OSC address starts with /".into());
+    }
+    if text.contains('\0') {
+        return Err("an OSC message cannot hold a NUL character".into());
     }
     let mut args = Vec::new();
     let mut chars = rest.chars().peekable();
@@ -458,6 +465,25 @@ mod tests {
         assert_eq!(
             parse_message("/a 1.0").unwrap().args,
             vec![OscArg::Float(1.0)]
+        );
+    }
+
+    #[test]
+    fn a_nul_never_reaches_the_wire() {
+        // Typed, it is refused; from anywhere else, it is left out, so the
+        // packet still reads as what was meant.
+        assert!(parse_message("/eos\0/fader 1").is_err());
+        let named = OscMessage::new(
+            "/GlobalSnapshots/Name",
+            vec![OscArg::String("Ver\0se".into()), OscArg::Int(2)],
+        );
+        let decoded = decode(&named.encode()).unwrap();
+        assert_eq!(
+            decoded,
+            vec![OscMessage::new(
+                "/GlobalSnapshots/Name",
+                vec![OscArg::String("Verse".into()), OscArg::Int(2)],
+            )]
         );
     }
 

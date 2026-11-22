@@ -65,6 +65,11 @@ pub fn chain_gain(db: f32) -> f32 {
 
 /// Map the position of a gain control (0..=1) to decibels.
 pub fn position_to_gain_db(pos: f32) -> f32 {
+    // NaN fails every comparison below and would come out as full gain:
+    // the bottom of the travel instead.
+    if pos.is_nan() {
+        return GAIN_LAW[0].1;
+    }
     let pos = pos.clamp(0.0, 1.0);
     for pair in GAIN_LAW.windows(2) {
         let (p0, d0) = pair[0];

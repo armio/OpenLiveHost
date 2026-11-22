@@ -172,10 +172,16 @@ impl MidiTrigger {
             MidiTrigger::Cc {
                 channel,
                 controller,
-            } => format!("CC {controller} · ch {}", channel + 1),
-            MidiTrigger::Note { channel, note } => format!("Note {note} · ch {}", channel + 1),
+            } => format!("CC {controller} · ch {}", u16::from(channel) + 1),
+            MidiTrigger::Note { channel, note } => {
+                format!("Note {note} · ch {}", u16::from(channel) + 1)
+            }
             MidiTrigger::Program { channel, program } => {
-                format!("Program {} · ch {}", program + 1, channel + 1)
+                format!(
+                    "Program {} · ch {}",
+                    u16::from(program) + 1,
+                    u16::from(channel) + 1
+                )
             }
         }
     }

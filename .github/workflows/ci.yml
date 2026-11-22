@@ -34,6 +34,11 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      # A short bug hunt on every push: mutated OSC, MIDI, session and
+      # controller files against a playing show, with overflow checks on.
+      # Longer runs are in docs/BUGHUNT.md.
+      - name: Fuzz
+        run: OLH_FUZZ_ITERS=5000 cargo test -p olh-core --test fuzz -- --ignored
 
   macos:
     name: macOS · Audio Unit hosting
