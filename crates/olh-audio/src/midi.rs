@@ -6,6 +6,10 @@
 //! controls assigned with it ([`MidiInputs::try_recv`]), and, given the
 //! engine's [`olh_core::MidiInput`], straight to the audio thread for the
 //! MIDI routes, from the port's own thread.
+//!
+//! [`MidiOutputs`] does the reverse for the routes that send to output
+//! ports: a thread of its own sends what the audio thread queued for them,
+//! so the audio thread never calls into the MIDI system.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -141,5 +145,124 @@ impl MidiInputs {
     /// The most recent problem opening the MIDI system or a port.
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+}
+
+/// How often the thread that sends to the output ports looks for MIDI the
+/// routes queued: at most this late, which is well under what is heard.
+const OUTPUT_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// All open MIDI output ports, and the thread that sends the MIDI routed to
+/// them. Ports that appear later are picked up by
+/// [`MidiOutputs::refresh`].
+pub struct MidiOutputs {
+    connections: Arc<std::sync::Mutex<HashMap<String, midir::MidiOutputConnection>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    sender: Option<std::thread::JoinHandle<()>>,
+    last_error: Option<String>,
+}
+
+impl MidiOutputs {
+    /// Open every MIDI output port and start sending what the engine's
+    /// routes queue for them.
+    pub fn open(routes: olh_core::MidiOutput) -> Self {
+        let connections: Arc<std::sync::Mutex<HashMap<String, midir::MidiOutputConnection>>> =
+            Arc::default();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sender = {
+            let connections = connections.clone();
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("olh-midi-out".into())
+                .spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        {
+                            let mut connections =
+                                connections.lock().unwrap_or_else(|e| e.into_inner());
+                            routes.drain(|port, message| {
+                                if let Some(connection) = connections.get_mut(port) {
+                                    let _ = connection.send(message);
+                                }
+                            });
+                        }
+                        std::thread::sleep(OUTPUT_POLL);
+                    }
+                })
+                .ok()
+        };
+        let mut outputs = Self {
+            connections,
+            stop,
+            sender,
+            last_error: None,
+        };
+        outputs.refresh();
+        outputs
+    }
+
+    /// Connect to ports that appeared and drop ports that went away.
+    pub fn refresh(&mut self) {
+        let probe = match midir::MidiOutput::new(CLIENT_NAME) {
+            Ok(probe) => probe,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                return;
+            }
+        };
+        let ports = probe.ports();
+        let mut present = Vec::with_capacity(ports.len());
+        let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        for port in &ports {
+            let Ok(name) = probe.port_name(port) else {
+                continue;
+            };
+            present.push(name.clone());
+            if connections.contains_key(&name) {
+                continue;
+            }
+            let output = match midir::MidiOutput::new(CLIENT_NAME) {
+                Ok(output) => output,
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    continue;
+                }
+            };
+            match output.connect(port, "olh-out") {
+                Ok(connection) => {
+                    log::info!("MIDI output connected: {name}");
+                    connections.insert(name, connection);
+                }
+                Err(err) => self.last_error = Some(format!("{name}: {err}")),
+            }
+        }
+        connections.retain(|name, _| {
+            let keep = present.contains(name);
+            if !keep {
+                log::info!("MIDI output disconnected: {name}");
+            }
+            keep
+        });
+    }
+
+    /// Names of the connected output ports, sorted.
+    pub fn port_names(&self) -> Vec<String> {
+        let connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+        let mut names: Vec<String> = connections.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// The most recent problem opening the MIDI system or a port.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+}
+
+impl Drop for MidiOutputs {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.join();
+        }
     }
 }

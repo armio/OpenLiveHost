@@ -14,13 +14,13 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::graph::{
     AudioConfig, ChainShared, EngineShared, Graph, GraphChain, GraphMidiRoute, GraphSlot, History,
-    MidiRouteShared, MixSource, MixSourceKind, RtCommand, RtMessage, RtProcessor, SlotLayout,
-    SlotShared,
+    MidiRouteShared, MixSource, MixSourceKind, RouteTarget, RtCommand, RtMessage, RtProcessor,
+    SlotLayout, SlotShared,
 };
 use crate::layout::{self, Place, Shape, SlotCaps};
 use crate::load::{LoadHistory, LoadSample, MarkerKind};
 use crate::midi::{self, ControlTarget, MidiMapping, MidiMessage, MidiTrigger, TriggerValue};
-use crate::midi_route::{MidiDest, MidiInput, MidiRoute, MidiSource};
+use crate::midi_route::{MidiDest, MidiInput, MidiOutput, MidiRoute, MidiSource};
 use crate::parallel::Schedule;
 use crate::plugin::{
     chain_width_words, ActivateConfig, Event, EventKind, ParamInfo, PluginDescriptor, PluginError,
@@ -709,6 +709,7 @@ pub struct Engine {
     /// route exists.
     midi_route_cells: HashMap<MidiRouteId, Arc<MidiRouteShared>>,
     midi_input: MidiInput,
+    midi_output: MidiOutput,
     recall_mode: RecallMode,
     latency_compensation: bool,
     /// The histories the graph on the audio thread reads compensated routes
@@ -747,6 +748,7 @@ impl Engine {
             midi_routes: Vec::new(),
             midi_route_cells: HashMap::new(),
             midi_input: MidiInput::new(),
+            midi_output: MidiOutput::new(),
             recall_mode: RecallMode::default(),
             latency_compensation: true,
             histories: HashMap::new(),
@@ -795,6 +797,7 @@ impl Engine {
         let (load_tx, load_rx) = RingBuffer::new(4096);
         let graph = Box::new(self.build_graph());
         let midi_rx = self.midi_input.connect();
+        let midi_tx = self.midi_output.connect();
         self.link = Some(Link {
             commands: command_tx,
             messages: message_rx,
@@ -813,7 +816,7 @@ impl Engine {
             graph,
             command_rx,
             message_tx,
-            midi_rx,
+            (midi_rx, midi_tx),
             load_tx,
             self.shared.clone(),
             config,
@@ -838,6 +841,7 @@ impl Engine {
         // from here on the control thread holds the only references.
         self.link = None;
         self.midi_input.disconnect();
+        self.midi_output.disconnect();
         self.finish_retired(false);
         self.histories.clear();
         self.route_delays.clear();
@@ -2658,22 +2662,39 @@ impl Engine {
         let midi_routes = self
             .midi_routes
             .iter()
-            .filter(|route| route.enabled && self.takes_midi(route.to.slot()))
+            .filter(|route| route.enabled)
             .filter_map(|route| {
-                let dest = route.to.slot();
-                let &(chain, slot) = places.get(&dest)?;
+                let (target, muted, skip_port) = match &route.to {
+                    MidiDest::Plugin { slot: id } => {
+                        if !self.takes_midi(*id) {
+                            return None;
+                        }
+                        let &(chain, slot) = places.get(id)?;
+                        let target = RouteTarget::Plugin {
+                            id: *id,
+                            chain,
+                            slot,
+                        };
+                        (target, self.midi_muted(*id), None)
+                    }
+                    MidiDest::Port { name } => (
+                        RouteTarget::Port(self.midi_output.port_number(name)),
+                        false,
+                        (route.from == MidiSource::AllInputs)
+                            .then(|| self.midi_input.port_number(name)),
+                    ),
+                };
                 Some(GraphMidiRoute {
                     shared: self.midi_route_cells.get(&route.id)?.clone(),
                     port: match &route.from {
                         MidiSource::AllInputs => None,
                         MidiSource::Port { name } => Some(self.midi_input.port_number(name)),
                     },
+                    skip_port,
                     filter: route.filter,
                     transform: route.transform,
-                    muted: self.midi_muted(dest),
-                    dest,
-                    chain,
-                    slot,
+                    muted,
+                    target,
                 })
             })
             .collect();
@@ -3045,14 +3066,32 @@ impl Engine {
     /// A route can go to any plugin that takes MIDI, and to one that is not
     /// loaded (it is kept for when the plugin is back).
     fn validate_midi_route(&self, route: &MidiRoute) -> Result<(), EngineError> {
-        let id = route.to.slot();
-        let slot = self.slot(id).ok_or(EngineError::NoSuchSlot(id))?;
-        match slot.instance.as_ref() {
-            Some(instance) if !instance.accepts_midi() => {
-                Err(EngineError::NoMidiInput(slot.descriptor.name.clone()))
+        match &route.to {
+            MidiDest::Plugin { slot: id } => {
+                let slot = self.slot(*id).ok_or(EngineError::NoSuchSlot(*id))?;
+                match slot.instance.as_ref() {
+                    Some(instance) if !instance.accepts_midi() => {
+                        Err(EngineError::NoMidiInput(slot.descriptor.name.clone()))
+                    }
+                    _ => Ok(()),
+                }
             }
-            _ => Ok(()),
+            MidiDest::Port { name } if name.is_empty() => Err(EngineError::InvalidRoute(
+                "a MIDI route needs an output to send to".into(),
+            )),
+            MidiDest::Port { name } => match &route.from {
+                MidiSource::Port { name: from } if from == name => Err(EngineError::InvalidRoute(
+                    format!("{name} would get its own MIDI back, round and round"),
+                )),
+                _ => Ok(()),
+            },
         }
+    }
+
+    /// Where MIDI routed to the output ports leaves the engine, for the
+    /// thread that sends to them.
+    pub fn midi_output(&self) -> MidiOutput {
+        self.midi_output.clone()
     }
 
     /// Route MIDI from `from` to a plugin, letting everything through
@@ -3152,7 +3191,7 @@ impl Engine {
     fn drop_midi_routes_to(&mut self, slots: &[SlotId]) {
         let cells = &mut self.midi_route_cells;
         self.midi_routes.retain(|r| {
-            let keep = !slots.contains(&r.to.slot());
+            let keep = !r.to.slot().is_some_and(|slot| slots.contains(&slot));
             if !keep {
                 cells.remove(&r.id);
             }
@@ -3571,7 +3610,7 @@ impl Engine {
             .midi_routes
             .iter()
             .filter_map(|r| {
-                let slot = *slots.get(&r.to.slot())?;
+                let slot = *slots.get(&r.to.slot()?)?;
                 Some(MidiRoute {
                     to: MidiDest::Plugin { slot },
                     ..r.clone()

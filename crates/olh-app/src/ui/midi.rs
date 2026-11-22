@@ -19,11 +19,13 @@ use super::{theme, windows, Action, SlotView, UiState};
 /// What the window needs to know about a route.
 pub struct RouteView {
     pub route: MidiRoute,
-    /// The plugin it plays, and the chain that plugin is on.
-    pub plugin: String,
-    pub chain: String,
-    /// Its plugin is in the session but not loaded, so the route rests.
-    pub resting: bool,
+    /// Where it sends MIDI: the plugin's name or the output's, and the
+    /// plugin's chain or *MIDI output*.
+    pub to: String,
+    pub place: String,
+    /// Why it cannot play now, if it cannot: its plugin is not loaded, or
+    /// its output is not connected.
+    pub resting: Option<String>,
     /// Its plugin, or that plugin's chain, is MIDI muted.
     pub muted: bool,
     /// MIDI got through a moment ago.
@@ -50,11 +52,13 @@ pub struct MidiInfo<'a> {
     pub targets: &'a [MidiTarget],
     /// The MIDI inputs connected now.
     pub ports: &'a [String],
+    /// The MIDI outputs connected now.
+    pub outputs: &'a [String],
 }
 
 /// `Keys → Piano`
-pub fn route_title(route: &MidiRoute, plugin: &str) -> String {
-    format!("{} → {plugin}", route.from.label())
+pub fn route_title(route: &MidiRoute, to: &str) -> String {
+    format!("{} → {to}", route.from.label())
 }
 
 /// What a route holds back and changes, in a few words.
@@ -182,20 +186,33 @@ fn route_list(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &m
     }));
     ui.add_space(2.0);
     let add = Pill::new("Add route")
-        .enabled(!info.targets.is_empty())
+        .enabled(!info.targets.is_empty() || !info.outputs.is_empty())
         .show(ui)
         .on_disabled_hover_text(
-            "Add an instrument, or a plugin that takes MIDI, to a chain first: only those \
-             can be played",
+            "Add an instrument, or a plugin that takes MIDI, to a chain first, or connect a \
+             MIDI output: a route plays one of those",
         );
     kit::menu(&add, |ui| {
-        ui.label(kit::caption("Play from all MIDI inputs"));
+        if !info.targets.is_empty() {
+            ui.label(kit::caption("Play from all MIDI inputs"));
+        }
         for target in info.targets {
             if ui
                 .button(format!("{} · {}", target.plugin, target.chain))
                 .clicked()
             {
-                actions.push(Action::AddMidiRoute(MidiSource::AllInputs, target.slot));
+                let to = MidiDest::Plugin { slot: target.slot };
+                actions.push(Action::AddMidiRoute(MidiSource::AllInputs, to));
+                ui.close();
+            }
+        }
+        if !info.outputs.is_empty() {
+            ui.label(kit::caption("Send all MIDI inputs to an output"));
+        }
+        for name in info.outputs {
+            if ui.button(name).clicked() {
+                let to = MidiDest::Port { name: name.clone() };
+                actions.push(Action::AddMidiRoute(MidiSource::AllInputs, to));
                 ui.close();
             }
         }
@@ -208,14 +225,14 @@ fn route_list(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &m
             ui.spacing_mut().item_spacing.y = 4.0;
             for view in info.routes {
                 let selected = state.selected_midi_route == Some(view.route.id);
-                let quiet = !view.route.enabled || view.resting;
-                let title = route_title(&view.route, &view.plugin);
+                let quiet = !view.route.enabled || view.resting.is_some();
+                let title = route_title(&view.route, &view.to);
                 let frame = kit::row_frame(selected, quiet).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.set_min_height(theme::ROW_HEIGHT);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     kit::text_row(ui, |ui| {
-                        let light = if view.active && view.route.enabled && !view.resting {
+                        let light = if view.active && view.route.enabled && view.resting.is_none() {
                             Led::On
                         } else {
                             Led::Off
@@ -228,12 +245,12 @@ fn route_list(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &m
                         };
                         ui.add(Label::new(text).truncate().selectable(false));
                     });
-                    let word = if view.resting {
-                        "Plugin not loaded".to_string()
+                    let word = if let Some(why) = &view.resting {
+                        why.clone()
                     } else if !view.route.enabled {
                         "Off".to_string()
                     } else if view.muted {
-                        format!("{} is MIDI muted", view.plugin)
+                        format!("{} is MIDI muted", view.to)
                     } else {
                         route_summary(&view.route)
                     };
@@ -294,19 +311,18 @@ fn editor(
                  notes it was playing stop",
             );
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(kit::heading(route_title(&route, &view.plugin))).truncate());
+                ui.add(Label::new(kit::heading(route_title(&route, &view.to))).truncate());
             });
         },
     );
-    if view.resting {
+    if let Some(why) = &view.resting {
         kit::notice(ui, Tone::Caution, |ui| {
             kit::text_row(ui, |ui| {
                 kit::led(ui, Led::Caution);
-                ui.label(kit::strong(format!("{} is not loaded", view.plugin)));
+                ui.label(kit::strong(why));
             });
             ui.label(
-                RichText::new("The route plays it again once it can be loaded.")
-                    .color(theme::INK_SOFT),
+                RichText::new("The route plays again as soon as it can.").color(theme::INK_SOFT),
             );
         });
         ui.add_space(theme::GAP);
@@ -316,11 +332,14 @@ fn editor(
         source_picker(ui, &mut route, info.ports);
     });
     kit::section(ui, "To", |ui| {
-        let label = format!("{} · {}", view.plugin, view.chain);
+        let label = format!("{} · {}", view.to, view.place);
         let pick = Pill::new(&label).show(ui);
         kit::menu(&pick, |ui| {
+            if !info.targets.is_empty() {
+                ui.label(kit::caption("Plugins"));
+            }
             for target in info.targets {
-                let here = route.to.slot() == target.slot;
+                let here = route.to.slot() == Some(target.slot);
                 if ui
                     .add(Button::selectable(
                         here,
@@ -329,6 +348,28 @@ fn editor(
                     .clicked()
                 {
                     route.to = MidiDest::Plugin { slot: target.slot };
+                    ui.close();
+                }
+            }
+            // The outputs connected, and this route's if it is not.
+            let mut outputs: Vec<String> = info.outputs.to_vec();
+            if let Some(name) = route.to.port() {
+                if !outputs.iter().any(|o| o == name) {
+                    outputs.push(name.to_string());
+                }
+            }
+            if !outputs.is_empty() {
+                ui.label(kit::caption("MIDI outputs"));
+            }
+            for name in outputs {
+                let here = route.to.port() == Some(name.as_str());
+                let text = if info.outputs.contains(&name) {
+                    name.clone()
+                } else {
+                    format!("{name} · not connected")
+                };
+                if ui.add(Button::selectable(here, text)).clicked() {
+                    route.to = MidiDest::Port { name };
                     ui.close();
                 }
             }

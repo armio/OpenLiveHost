@@ -40,8 +40,8 @@ pub use load::{CoreKind, CoreProbe, LoadHistory, LoadMarker, LoadPoint, LoadSumm
 pub use midi::{ControlTarget, MidiMapping, MidiMessage, MidiTrigger};
 pub use midi_route::{note_name, parse_note};
 pub use midi_route::{
-    Channels, Controllers, Kinds, MessageKind, MidiDest, MidiFilter, MidiInput, MidiPortInput,
-    MidiRoute, MidiSource, MidiTransform, ValueRange,
+    Channels, Controllers, Kinds, MessageKind, MidiDest, MidiFilter, MidiInput, MidiOutput,
+    MidiPortInput, MidiRoute, MidiSource, MidiTransform, ValueRange,
 };
 pub use parallel::{HelperSetup, MAX_HELPERS};
 pub use plugin::{

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use olh_audio::StreamRequest;
 use olh_core::layout::{self, Shape, SlotCaps};
-use olh_core::midi_route::{MidiRoute, MidiSource};
+use olh_core::midi_route::{MidiDest, MidiRoute, MidiSource};
 use olh_core::session::{CueId, Dest, MidiRouteId, RecallMode, SnapshotId, Source};
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
@@ -385,7 +385,7 @@ pub enum Action {
     /// Open the MIDI routing window; with a plugin, on its first route, or
     /// a new one from every input if it has none.
     ShowMidiRouting(Option<SlotId>),
-    AddMidiRoute(MidiSource, SlotId),
+    AddMidiRoute(MidiSource, MidiDest),
     UpdateMidiRoute(MidiRoute),
     RemoveMidiRoute(MidiRouteId),
     MoveMidiRoute(MidiRouteId, usize),

@@ -683,3 +683,97 @@ fn midi_mute_starts_nothing_new_and_lets_held_notes_ring() {
     rig.engine.handle_midi(&[0x90, 20, 100]);
     assert!(rig.engine.chain(rig.chain).unwrap().midi_mute());
 }
+
+fn out_port(name: &str) -> MidiDest {
+    MidiDest::Port { name: name.into() }
+}
+
+/// What the routes sent to the output ports, by port.
+fn sent(engine: &Engine) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    engine
+        .midi_output()
+        .drain(|port, msg| out.push((port.to_string(), msg.to_vec())));
+    out
+}
+
+#[test]
+fn routes_send_to_midi_outputs_filtered_and_changed() {
+    let mut rig = Rig::new();
+    // MIDI thru from the keyboard to a hardware synth, an octave up, on
+    // channel 3.
+    let id = rig
+        .engine
+        .add_midi_route(port("Keys"), out_port("Synth"))
+        .unwrap();
+    let mut route = rig.engine.midi_route(id).unwrap().clone();
+    route.transform.transpose = 12;
+    route.transform.channel = Some(2);
+    rig.engine.update_midi_route(route).unwrap();
+    let mut rt = rig.start();
+    let keys = rig.engine.midi_input().port("Keys");
+    keys.send(&[0x90, 60, 100]);
+    keys.send(&[0xC0, 5]);
+    block(&mut rt);
+    assert_eq!(
+        sent(&rig.engine),
+        [
+            ("Synth".to_string(), vec![0x92, 72, 100]),
+            ("Synth".to_string(), vec![0xC2, 5]),
+        ]
+    );
+    assert_eq!(rig.engine.midi_route_activity(id), 2);
+
+    // Removed with the key down: the synth is told to stop the note.
+    rig.engine.remove_midi_route(id).unwrap();
+    block(&mut rt);
+    assert_eq!(
+        sent(&rig.engine),
+        [("Synth".to_string(), vec![0x82, 72, 0])]
+    );
+
+    // Stop all notes reaches outputs too.
+    rig.engine
+        .add_midi_route(port("Keys"), out_port("Synth"))
+        .unwrap();
+    block(&mut rt);
+    rig.engine.stop_all_notes();
+    block(&mut rt);
+    let stopped = sent(&rig.engine);
+    assert_eq!(stopped.len(), 32);
+    assert!(stopped.contains(&("Synth".to_string(), vec![0xB5, 123, 0])));
+
+    // Nothing is queued while audio is stopped.
+    drop(rt);
+    rig.engine.stop().unwrap();
+    assert!(sent(&rig.engine).is_empty());
+}
+
+#[test]
+fn midi_never_goes_round_in_a_loop() {
+    let mut rig = Rig::new();
+    // An input routed to the output of the same name is refused...
+    assert!(matches!(
+        rig.engine
+            .add_midi_route(port("IAC Bus 1"), out_port("IAC Bus 1")),
+        Err(EngineError::InvalidRoute(_))
+    ));
+    assert!(rig
+        .engine
+        .add_midi_route(port("Keys"), out_port(""))
+        .is_err());
+    // ...and every input to an output takes nothing from the input of the
+    // same name, which would bring it back.
+    rig.engine
+        .add_midi_route(MidiSource::AllInputs, out_port("IAC Bus 1"))
+        .unwrap();
+    let mut rt = rig.start();
+    let input = rig.engine.midi_input();
+    input.port("IAC Bus 1").send(&[0x90, 60, 100]);
+    input.port("Keys").send(&[0x90, 62, 100]);
+    block(&mut rt);
+    assert_eq!(
+        sent(&rig.engine),
+        [("IAC Bus 1".to_string(), vec![0x90, 62, 100])]
+    );
+}
