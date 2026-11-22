@@ -424,6 +424,34 @@ start (`raise_open_file_limit`), since a show loads plugins too.
 
 The engine, sessions, snapshots and the interface need no changes.
 
+## Cue lists
+
+A cue list (`cues::CueList`) is plain data: cues, most of them groups of
+cues, each with a pre-wait, a fade and a post-wait. Two pure functions do
+the thinking, and are tested on their own:
+
+- `cues::steps` lays a list out as what GO goes through: every cue at the
+  top, except that a group set to *step into* gives way to its own steps.
+- `cues::schedule` says when each cue a step fires goes off: a cue's
+  pre-wait counts from when the cue before it let the group go on, which is
+  at once, or, if that cue has a post-wait, once its pre-wait, fade and
+  post-wait are over.
+
+The engine keeps, for each list, the step GO fires next and the one fired
+last, and runs what a step fires (`engine/cue_runtime.rs`): what is due at
+once happens there and then, the rest waits in a queue, and fades move a
+little further each time `Engine::idle` runs, on the control thread. The
+gains and parameters a fade sets glide between those steps on the audio
+thread as any change does. A snapshot that fades moves its parameters and
+gains; what only a plugin's full state holds cannot move gradually, and
+bypasses, mutes and MIDI change at once. The clock is replaceable
+(`Engine::set_clock`), so the tests step through minutes of waits in no
+time.
+
+The single cue list of format 2 sessions is read and turned into a list of
+groups, each recalling its snapshot; a group keeps the old cue's id, so a
+MIDI control that fired it still does.
+
 ## The load timeline
 
 The audio thread times every block it processes. `LoadMeter` (in
