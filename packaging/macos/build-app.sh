@@ -13,8 +13,8 @@
 # which is all it needs to run here. With one it is signed for any Mac,
 # with the hardened runtime that notarization requires, and the exceptions
 # a plugin host needs (OpenLiveHost.entitlements); macOS then also keeps
-# the microphone permission from one build to the next. notarize.sh takes
-# it from there.
+# the microphone permission from one build to the next. make-dmg.sh packs
+# the app in a disk image; notarize.sh notarizes a signed one and packs it.
 set -euo pipefail
 
 usage() {

@@ -68,22 +68,8 @@ notarize "$work/OpenLiveHost.zip"
 xcrun stapler staple "$app"
 spctl --assess --type execute --verbose=2 "$app"
 
-# Then the disk image it is handed out in.
-mkdir -p target/dist "$work/image"
-ditto "$app" "$work/image/OpenLiveHost.app"
-ln -s /Applications "$work/image/Applications"
-dmg=target/dist/OpenLiveHost-$version.dmg
-rm -f "$dmg"
-# hdiutil now and then finds the volume busy on a fresh machine: try again.
-for attempt in 1 2 3; do
-    if hdiutil create -volname "OpenLiveHost $version" -srcfolder "$work/image" \
-        -fs HFS+ -format UDZO -ov "$dmg"; then
-        break
-    fi
-    [[ $attempt == 3 ]] && exit 1
-    sleep 5
-done
-codesign --force --timestamp --sign "$identity" "$dmg"
+# Then the disk image it is handed out in, signed.
+dmg=$(packaging/macos/make-dmg.sh "$app" "$identity" | tail -n 1)
 notarize "$dmg"
 xcrun stapler staple "$dmg"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"

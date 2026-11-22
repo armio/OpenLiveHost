@@ -1,25 +1,74 @@
 # Releasing OpenLiveHost
 
-A release is one app for Apple silicon and Intel Macs, signed with the
-Developer ID, notarized by Apple, in a disk image. It opens like any other
-app on any Mac running macOS 11 or later, wherever it was downloaded from.
-The [Release workflow](../.github/workflows/release.yml) makes it; it needs
-the Developer ID certificate and a way to reach Apple's notary service,
-stored once as GitHub secrets.
+A release is one app for Apple silicon and Intel Macs (macOS 11 or later)
+in a disk image. The [Release workflow](../.github/workflows/release.yml)
+makes it; nothing has to be set up first.
 
-## Once: the secrets
+The app is not signed by a registered Apple developer, so the first time
+someone opens it, macOS stops it and they open it once with *Open Anyway*.
+The release notes walk them through it (`packaging/macos/release-notes.md`).
+With a Developer ID it can be signed and notarized instead, and then it
+opens like any other app: see the last section.
 
-Set these in the repository on GitHub, under *Settings → Secrets and
-variables → Actions → New repository secret*, or with `gh secret set` as
-shown. They are only ever read by the Release workflow, and never leave
-GitHub.
+## A release
+
+1. Set the new version in `Cargo.toml` (`[workspace.package] version`) and
+   merge that to `main`.
+2. Tag it with the same version and push the tag:
+
+   ```bash
+   git tag v0.2.0
+   ```
+
+   ```bash
+   git push origin v0.2.0
+   ```
+
+3. In 15–20 minutes the workflow drafts a GitHub release with the disk
+   image. Write what is new under *What's new* (the install steps are
+   already there) and press *Publish*.
+
+The workflow refuses a tag that does not match the version in `Cargo.toml`,
+so the app never says one version and the download another.
+
+To get a disk image without making a release, use *Actions → Release → Run
+workflow*: it is kept with the run, under *Artifacts*, for 30 days.
+
+## Who can download it
+
+While the repository is private, a release can only be downloaded by people
+with access to it. To hand the app out, either make the repository public,
+or send people the disk image any way you like (a link, AirDrop, a USB
+stick); the first-time steps in the release notes are the same.
+
+OpenLiveHost is GPL-licensed: whoever gets the app may also have its source.
+
+## Opening it the first time
+
+macOS keeps apps from unregistered developers closed until the user says
+otherwise, once per app:
+
+- **macOS 15 Sequoia and later:** after the warning, *System Settings →
+  Privacy & Security → Security → Open Anyway*, confirm, *Open Anyway*.
+- **macOS 14 Sonoma and earlier:** Control-click the app → *Open* → *Open*.
+- **Either:** `xattr -dr com.apple.quarantine /Applications/OpenLiveHost.app`
+  in Terminal.
+
+An app built on the Mac it runs on (`packaging/macos/build-app.sh`) is not
+stopped: only downloaded files are checked.
+
+## Optional: signed and notarized
+
+With an Apple Developer ID the workflow signs the app, has Apple notarize
+it, and the download opens like any other app. It switches over by itself
+once these GitHub secrets exist (*Settings → Secrets and variables →
+Actions*), and back if they are removed.
 
 ### The Developer ID certificate
 
-1. **Make the certificate**, if you have not already: in Xcode, *Settings →
-   Accounts*, pick the team, *Manage Certificates…*, then *+* → **Developer ID
-   Application**. (Only the team's Account Holder can.) The certificate and
-   its private key land in your login keychain.
+1. **Make the certificate**: in Xcode, *Settings → Accounts*, pick the team,
+   *Manage Certificates…*, then *+* → **Developer ID Application**. (Only the
+   team's Account Holder can.)
 2. **Export it**: in Keychain Access, *login → My Certificates*, right-click
    **Developer ID Application: …** (with its key under it) → *Export…*, as a
    `.p12` file, with a password.
@@ -58,81 +107,20 @@ and download its `.p8` file, then:
 | `APPLE_API_KEY_ID` | The key's ID |
 | `APPLE_API_ISSUER_ID` | The issuer ID shown above the keys |
 
-### Try it
+### What changes
 
-*Actions → Release → Run workflow*. It takes 20–30 minutes (two builds,
-two rounds with the notary service); the disk image is kept with the run,
-under *Artifacts*.
+The app is then signed under the *hardened runtime* that notarization
+requires. Its defaults suit an app that runs only its own code; a plugin
+host runs everyone's, so `packaging/macos/OpenLiveHost.entitlements` makes
+the exceptions DAWs make: loading plugins signed by others
+(`disable-library-validation`), plugins that compile code as they run
+(`allow-jit`, `allow-unsigned-executable-memory`), and audio input
+(`device.audio-input`, without which inputs stay silent whatever the user
+answers). The release notes switch to `release-notes-notarized.md`, which
+has no first-time steps.
 
-## Each time: a release
-
-1. Set the new version in `Cargo.toml` (`[workspace.package] version`) and
-   merge that to `main`.
-2. Tag it with the same version and push the tag:
-
-   ```bash
-   git tag v0.2.0
-   ```
-
-   ```bash
-   git push origin v0.2.0
-   ```
-
-3. The workflow drafts a GitHub release with the disk image. Write what is
-   new under *What's new* (the install steps are already there, from
-   `packaging/macos/release-notes.md`) and press *Publish*.
-
-The workflow refuses a tag that does not match the version in `Cargo.toml`,
-so the app never says one version and the download another.
-
-## Who can download it
-
-While the repository is private, a release can only be downloaded by people
-with access to it. To hand the app out, either make the repository public,
-or send people the disk image any way you like (a link, AirDrop, a USB
-stick): it is notarized, so it opens on any Mac however it arrives.
-
-OpenLiveHost is GPL-licensed: whoever gets the app may also have its source.
-
-## On your own Mac
-
-`build-app.sh` can sign with your Developer ID too, when the certificate is
-in your keychain. macOS then keeps the microphone permission from one build
-to the next:
-
-```bash
-packaging/macos/build-app.sh --developer-id --install
-```
-
-To notarize a build of your own, save the notary credentials in your
-keychain once (it asks for the app-specific password):
-
-```bash
-xcrun notarytool store-credentials openlivehost --apple-id YOUR_APPLE_ID --team-id YOUR_TEAM_ID
-```
-
-then build and notarize:
-
-```bash
-packaging/macos/build-app.sh --universal --developer-id
-```
-
-```bash
-NOTARY_PROFILE=openlivehost packaging/macos/notarize.sh target/universal-apple-darwin/release/OpenLiveHost.app "$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)"
-```
-
-The disk image is written to `target/dist/`.
-
-## What the signature allows
-
-Apple requires a notarized app to run under the *hardened runtime*, whose
-defaults suit an app that runs only its own code. A plugin host runs
-everyone's, so `packaging/macos/OpenLiveHost.entitlements` makes the
-exceptions DAWs make:
-
-- **Loading plugins signed by others** (`disable-library-validation`):
-  otherwise only code signed with this Developer ID could load.
-- **Plugins that compile code as they run** (`allow-jit`,
-  `allow-unsigned-executable-memory`): scripting, some synthesizers.
-- **Audio input** (`device.audio-input`): without it, inputs stay silent
-  whatever the user answers when asked about the microphone.
+On your own Mac, with the certificate in your keychain,
+`packaging/macos/build-app.sh --developer-id --install` signs a build the
+same way (macOS then keeps the microphone permission from one build to the
+next), and `packaging/macos/notarize.sh` notarizes one; see the comments at
+the top of each.

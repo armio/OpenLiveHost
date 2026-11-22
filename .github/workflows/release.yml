@@ -1,16 +1,18 @@
 name: Release
 
-# OpenLiveHost for any Mac: one app for Apple silicon and Intel, signed with
-# the Developer ID, notarized by Apple, in a disk image.
+# OpenLiveHost for any Mac: one app for Apple silicon and Intel, in a disk
+# image.
 #
 # - A tag vX.Y.Z (matching the version in Cargo.toml) builds it and drafts a
 #   GitHub release with the disk image, to look over and publish.
 # - "Run workflow" builds it without a release; the disk image is kept with
 #   the run.
-# - A pull request that changes the packaging checks the universal build
-#   (signed and notarized too, when the secrets are there).
+# - A pull request that changes the packaging builds it too, as a check.
 #
-# The secrets it needs are described in docs/RELEASING.md.
+# The app is not signed by a developer, so people open it once with Open
+# Anyway (the release notes say how). If Developer ID secrets are ever added
+# (docs/RELEASING.md), it is signed and notarized instead and opens like any
+# other app.
 
 on:
   push:
@@ -34,7 +36,7 @@ env:
 
 jobs:
   macos:
-    name: macOS · signed and notarized app
+    name: macOS · release build
     runs-on: macos-latest
     timeout-minutes: 120
     env:
@@ -85,16 +87,6 @@ jobs:
           echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
 
-      - name: Without the secrets, only a check
-        if: env.SIGN_IDENTITY == ''
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            echo "::notice::No Developer ID secrets: checking the universal build, signed for this runner only."
-          else
-            echo "::error::The Developer ID secrets are not set: see docs/RELEASING.md."
-            exit 1
-          fi
-
       - name: Build the app for Apple silicon and Intel
         run: |
           if [ -n "${SIGN_IDENTITY:-}" ]; then
@@ -132,22 +124,29 @@ jobs:
           fi
           packaging/macos/notarize.sh target/universal-apple-darwin/release/OpenLiveHost.app "$SIGN_IDENTITY"
 
+      - name: Make the disk image
+        if: env.SIGN_IDENTITY == ''
+        run: packaging/macos/make-dmg.sh target/universal-apple-darwin/release/OpenLiveHost.app
+
       - name: Keep the disk image
-        if: env.SIGN_IDENTITY != ''
         uses: actions/upload-artifact@v4
         with:
           name: OpenLiveHost-macOS
           path: target/dist/*.dmg
           if-no-files-found: error
+          retention-days: 30
 
       - name: Draft the release
-        if: startsWith(github.ref, 'refs/tags/') && env.SIGN_IDENTITY != ''
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          notes=packaging/macos/release-notes.md
+          if [ -n "${SIGN_IDENTITY:-}" ]; then
+            notes=packaging/macos/release-notes-notarized.md
+          fi
           gh release create "$GITHUB_REF_NAME" target/dist/*.dmg --draft \
-            --title "OpenLiveHost ${GITHUB_REF_NAME#v}" \
-            --notes-file packaging/macos/release-notes.md
+            --title "OpenLiveHost ${GITHUB_REF_NAME#v}" --notes-file "$notes"
 
       - name: Forget the certificate
         if: always() && env.KEYCHAIN != ''

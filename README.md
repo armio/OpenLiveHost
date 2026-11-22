@@ -122,8 +122,10 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
 
 **Downloading it.** Each release on the
 [Releases page](https://github.com/armio/OpenLiveHost/releases) has a disk
-image: open it and drag OpenLiveHost to Applications. It is signed and
-notarized, for macOS 11 or later on Apple silicon and Intel Macs.
+image for macOS 11 or later, on Apple silicon and Intel Macs: open it and
+drag OpenLiveHost to Applications. It is not signed by a registered Apple
+developer, so the first time, macOS stops it and you open it once with
+*Open Anyway* (the release notes say where).
 [docs/RELEASING.md](docs/RELEASING.md) says how a release is made.
 
 **Building it.** You need a Mac and the Rust toolchain
