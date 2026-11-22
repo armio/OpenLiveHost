@@ -27,6 +27,8 @@ pub struct TopBarInfo<'a> {
     pub snapshot: Option<(olh_core::SnapshotId, String)>,
     /// Settings of one kind of plugin may be put on another.
     pub settings_across_kinds: bool,
+    /// Quick Assign is on.
+    pub quick_assign: bool,
 }
 
 /// The state of the audio device, as a light and a word.
@@ -98,6 +100,17 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                         midi_light(ui, info, state);
                     }
                     snapshot_block(ui, info, state);
+                    if info.quick_assign {
+                        // Hard to miss while it is on: every touch maps.
+                        if Pill::new("Quick Assign")
+                            .kind(kit::Kind::Caution)
+                            .show(ui)
+                            .on_hover_text("Press to stop linking controls (⌘⇧A)")
+                            .clicked()
+                        {
+                            actions.push(Action::SetQuickAssign(false));
+                        }
+                    }
                     tempo(ui, info, actions);
                 });
             });
@@ -220,6 +233,14 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
                 .clicked()
             {
                 state.show_midi_routing = true;
+                ui.close();
+            }
+            if ui
+                .button("Controllers…")
+                .on_hover_text("Hardware controllers, and the maps of what their controls drive")
+                .clicked()
+            {
+                state.show_controllers = true;
                 ui.close();
             }
             if ui

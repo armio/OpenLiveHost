@@ -696,6 +696,7 @@ mod tests {
                 chain_order: Some(vec![ChainId(1)]),
                 routes: Some(vec![]),
                 tempo_bpm: Some(96.0),
+                controller_map: None,
                 midi_routes: None,
                 chains: vec![ChainSnapshot {
                     chain: ChainId(1),

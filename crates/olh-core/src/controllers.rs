@@ -116,12 +116,25 @@ impl ControlKind {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlSource {
-    Cc { channel: u8, controller: u8 },
-    Note { channel: u8, note: u8 },
+    Cc {
+        channel: u8,
+        controller: u8,
+    },
+    Note {
+        channel: u8,
+        note: u8,
+    },
     /// Pitch bend: the faders of a Mackie Control surface.
-    PitchBend { channel: u8 },
-    Program { channel: u8, program: u8 },
-    Osc { address: String },
+    PitchBend {
+        channel: u8,
+    },
+    Program {
+        channel: u8,
+        program: u8,
+    },
+    Osc {
+        address: String,
+    },
 }
 
 /// How a control's value arrived.
@@ -176,7 +189,11 @@ pub const RELATIVE_STEP: f32 = 1.0 / 100.0;
 impl ControlSource {
     /// Does `message` come from this control, and where does it put it?
     /// A relative encoder's value is read as steps.
-    pub fn read_midi(&self, message: &MidiMessage, relative: Option<Relative>) -> Option<ControlInput> {
+    pub fn read_midi(
+        &self,
+        message: &MidiMessage,
+        relative: Option<Relative>,
+    ) -> Option<ControlInput> {
         match (self, *message) {
             (
                 ControlSource::Cc {
@@ -199,11 +216,9 @@ impl ControlSource {
                     note: n,
                     velocity,
                 },
-            ) if *channel == c && *note == n => Some(ControlInput::Absolute(if velocity > 0 {
-                1.0
-            } else {
-                0.0
-            })),
+            ) if *channel == c && *note == n => {
+                Some(ControlInput::Absolute(if velocity > 0 { 1.0 } else { 0.0 }))
+            }
             (
                 ControlSource::Note { channel, note },
                 MidiMessage::NoteOff {
@@ -303,7 +318,11 @@ impl ControlSource {
                 controller,
             } => format!("CC {controller} · ch {}", channel + 1),
             ControlSource::Note { channel, note } => {
-                format!("Note {} · ch {}", crate::midi_route::note_name(*note), channel + 1)
+                format!(
+                    "Note {} · ch {}",
+                    crate::midi_route::note_name(*note),
+                    channel + 1
+                )
             }
             ControlSource::PitchBend { channel } => format!("Pitch bend · ch {}", channel + 1),
             ControlSource::Program { channel, program } => {
@@ -573,7 +592,13 @@ pub fn mcu_scribble(text: &str) -> Vec<u8> {
     let mut out = vec![0xF0, 0x00, 0x00, 0x66, 0x14, 0x12, 0x00];
     let mut chars: Vec<u8> = text
         .chars()
-        .map(|c| if c.is_ascii() && !c.is_ascii_control() { c as u8 } else { b'?' })
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c as u8
+            } else {
+                b'?'
+            }
+        })
         .take(56)
         .collect();
     chars.resize(56, b' ');
@@ -692,13 +717,19 @@ mod tests {
             Some(ControlInput::Absolute(1.0))
         );
         assert_eq!(fader.midi_feedback(1.0), Some(vec![0xE2, 0x7F, 0x7F]));
-        let button = ControlSource::Note { channel: 0, note: 16 };
+        let button = ControlSource::Note {
+            channel: 0,
+            note: 16,
+        };
         let off = MidiMessage::NoteOff {
             channel: 0,
             note: 16,
             velocity: 0,
         };
-        assert_eq!(button.read_midi(&off, None), Some(ControlInput::Absolute(0.0)));
+        assert_eq!(
+            button.read_midi(&off, None),
+            Some(ControlInput::Absolute(0.0))
+        );
         assert_eq!(button.midi_feedback(1.0), Some(vec![0x90, 16, 127]));
         let osc = ControlSource::Osc {
             address: "/fader/1".into(),
@@ -717,8 +748,10 @@ mod tests {
             ControlId(n)
         });
         assert_eq!(controls.len(), 8 * 7 + 1 + 9);
-        assert!(controls.iter().any(|c| c.name == "Fader 1"
-            && c.source == Some(ControlSource::PitchBend { channel: 0 })));
+        assert!(controls
+            .iter()
+            .any(|c| c.name == "Fader 1"
+                && c.source == Some(ControlSource::PitchBend { channel: 0 })));
         let vpot = controls.iter().find(|c| c.name == "V-pot 3").unwrap();
         assert_eq!(vpot.transform.relative, Some(Relative::SignedBit));
         let strip = mcu_scribble("Vox    Keys");

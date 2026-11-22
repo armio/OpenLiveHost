@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use eframe::egui::{self, Align, Button, Label, Layout, RichText, ScrollArea, Sense, Ui, Window};
 use olh_core::cues::{self, MuteSwitch, RouteSwitch};
 use olh_core::session::{
-    CueId, CueListId, MidiRouteId, OscDestinationId, PluginSnapshotId, SnapshotId,
+    ControllerMapId, CueId, CueListId, MidiRouteId, OscDestinationId, PluginSnapshotId, SnapshotId,
 };
 use olh_core::{ChainId, Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, SlotId};
 
@@ -26,13 +26,14 @@ pub enum NewCue {
     MidiRoutes,
     Tempo,
     AudioRoute,
+    ControllerMap,
     SendOsc,
     SendMidi,
     Note,
 }
 
 impl NewCue {
-    pub const ALL: [NewCue; 12] = [
+    pub const ALL: [NewCue; 13] = [
         NewCue::Group,
         NewCue::Snapshot,
         NewCue::PluginSnapshot,
@@ -42,6 +43,7 @@ impl NewCue {
         NewCue::MidiRoutes,
         NewCue::Tempo,
         NewCue::AudioRoute,
+        NewCue::ControllerMap,
         NewCue::SendOsc,
         NewCue::SendMidi,
         NewCue::Note,
@@ -58,6 +60,7 @@ impl NewCue {
             NewCue::MidiRoutes => "MIDI routes",
             NewCue::Tempo => "Tempo",
             NewCue::AudioRoute => "Audio patch",
+            NewCue::ControllerMap => "Controller map",
             NewCue::SendOsc => "Send OSC",
             NewCue::SendMidi => "Send MIDI",
             NewCue::Note => "Note",
@@ -84,6 +87,7 @@ pub struct CueInfo<'a> {
     pub routes: Vec<(MidiRouteId, String)>,
     /// Where send-OSC cues can send to.
     pub osc_destinations: Vec<(OscDestinationId, String)>,
+    pub controller_maps: Vec<(ControllerMapId, String)>,
     pub outputs: &'a [String],
 }
 
@@ -165,6 +169,12 @@ pub fn cue_detail(cue: &Cue, info: &CueInfo<'_>) -> String {
         CueAction::Tempo { bpm } => format!("Tempo {bpm:.1} bpm"),
         CueAction::AudioRoute { chain, .. } => format!("Patches {}", info.chain_name(*chain)),
         CueAction::SendMidi { port, .. } => format!("Sends MIDI to {port}"),
+        CueAction::ControllerMap { map } => {
+            match map.and_then(|id| info.controller_maps.iter().find(|(m, _)| *m == id)) {
+                Some((_, name)) => format!("Controls follow {name}"),
+                None => "Controls follow no map".to_string(),
+            }
+        }
         CueAction::SendOsc {
             destination,
             message,
@@ -1066,6 +1076,37 @@ fn cue_editor(
             patch_editor(ui, "Input", input);
             patch_editor(ui, "Output", output);
         }
+        CueAction::ControllerMap { map } => {
+            ui.horizontal(|ui| {
+                label(ui, "Controls follow");
+                let current = map
+                    .and_then(|id| info.controller_maps.iter().find(|(m, _)| *m == id))
+                    .map_or("No map".to_string(), |(_, n)| n.clone());
+                let pick = Pill::new(&current).show(ui);
+                kit::menu(&pick, |ui| {
+                    if ui
+                        .add(Button::selectable(map.is_none(), "No map"))
+                        .clicked()
+                    {
+                        *map = None;
+                        ui.close();
+                    }
+                    for (id, name) in &info.controller_maps {
+                        if ui
+                            .add(Button::selectable(*map == Some(*id), name))
+                            .clicked()
+                        {
+                            *map = Some(*id);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.label(kit::hint(
+                "The same hardware drives something else from here on: maps are made in \
+                 Setup → Controllers.",
+            ));
+        }
         CueAction::SendOsc {
             destination,
             message,
@@ -1209,6 +1250,7 @@ mod tests {
             params: &[],
             routes: Vec::new(),
             osc_destinations: Vec::new(),
+            controller_maps: Vec::new(),
             outputs: &[],
         };
         let plugin = Cue::new(

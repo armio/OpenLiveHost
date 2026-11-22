@@ -35,8 +35,8 @@ use crate::session::{
 use crate::snapshots::{SnapshotFilter, SnapshotFolder, SnapshotOptions};
 use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, AtomicF32};
 
-mod cue_runtime;
 mod controller_runtime;
+mod cue_runtime;
 mod plugin_runtime;
 mod remote_runtime;
 mod snapshot_runtime;

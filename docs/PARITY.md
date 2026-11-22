@@ -85,7 +85,8 @@ further
 - [x] Cue types: global snapshot (with fade), gain (with fade), processing state, tempo change (with fade), MIDI mute, MIDI patch (routes on and off), send MIDI, audio route, note
 - [x] Plugin snapshot cues (phase 5)
 - [x] OSC send cues (phase 6)
-- [ ] Cue types that come with later phases: controller map (7), audio cue, stop and fade (9), view set and workspace (12)
+- [x] Controller map cues (phase 7)
+- [ ] Cue types that come with later phases: audio cue, stop and fade (9), view set and workspace (12)
 - [x] Keyboard control: fire next and previous, step up and down, go to top, stop all
 - [x] MIDI controls for the same, and for firing any cue
 - [ ] Dragging cues between lists, an edit lock, the cue list as a full-window view
@@ -93,7 +94,8 @@ further
 ### Phase 4 · Snapshots
 
 - [x] A recall filter on every snapshot (bypass and mute, plugin settings, plugin full state, gains, audio routing, MIDI routes, MIDI mute, chain names, order, tempo), and per chain and plugin; a default filter for new snapshots
-- [ ] Filter items that come with later phases: controller map (7), view set and workspace (12)
+- [x] Controller map in snapshots (phase 7)
+- [ ] Filter items that come with later phases: view set and workspace (12)
 - [x] Snapshots store routing, MIDI routes, chain names and order, and tempo too
 - [x] What happens to plugins added after a snapshot: left as they are or bypassed; filtered in old snapshots or not
 - [x] Fades between snapshots (parameters, gains, tempo), from cues, keeping to the filter
@@ -119,12 +121,13 @@ further
 
 ### Phase 7 · Hardware controllers
 
-- [ ] Controllers defined once (buttons, knobs, faders with their MIDI or OSC messages) and saved as files
-- [ ] Controller maps: as many as needed, switched by snapshots and cues
-- [ ] Quick Assign (move a plugin control and a hardware control together) and Touch'n turn (a knob follows the last parameter clicked)
-- [ ] Transformations: reverse, toggle, relative encoders, input and output limits, logarithmic curve
-- [ ] Feedback to controllers (motor faders, lit buttons); Mackie Control
-- [ ] Copy a plugin's mapping to every plugin of the same kind
+- [x] Controllers defined once (buttons, knobs, faders with their MIDI or OSC messages, learned) and saved as files
+- [x] Controller maps: as many as needed, switched by snapshots (a filter part) and cues
+- [x] Quick Assign (move a plugin control and a hardware control together) and Touch'n turn (a knob follows the last parameter clicked)
+- [x] Transformations, on the control and in the map: reverse, toggle, relative encoders (three encodings), input and output limits, logarithmic curve
+- [x] Feedback to controllers (motor faders, lit buttons, OSC controls); Mackie Control with its controls ready made and scribble strips
+- [x] Copy a plugin's mapping to every plugin of the same kind
+- [ ] Companion's generic buttons and rotaries with names and feedback, OSC ping for controllers that need one; OSC controllers on ports of their own
 
 ### Phase 8 · Tempo and transport
 

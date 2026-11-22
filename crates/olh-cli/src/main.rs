@@ -436,7 +436,7 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         // Units rely on.
         olh_plugins::run_main_loop(0.02);
         while let Some(message) = midi.try_recv() {
-            engine.handle_midi(&message.data);
+            engine.handle_midi_from(&message.port, &message.data);
         }
         for event in osc.poll(&mut engine) {
             match event {

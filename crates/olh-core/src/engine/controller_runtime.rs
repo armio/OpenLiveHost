@@ -58,7 +58,11 @@ impl Engine {
     }
 
     /// A new controller. A Mackie Control surface comes with its controls.
-    pub fn add_controller(&mut self, name: impl Into<String>, kind: ControllerKind) -> ControllerId {
+    pub fn add_controller(
+        &mut self,
+        name: impl Into<String>,
+        kind: ControllerKind,
+    ) -> ControllerId {
         let id = ControllerId(self.alloc_id());
         let controls = if matches!(kind, ControllerKind::Mcu { .. }) {
             let mut ids = Vec::new();
@@ -66,8 +70,7 @@ impl Engine {
                 ids.push(ControlId(self.alloc_id()));
             }
             let mut ids = ids.into_iter();
-            let controls = controllers::mcu_controls(|| ids.next().expect("enough ids"));
-            controls
+            controllers::mcu_controls(|| ids.next().expect("enough ids"))
         } else {
             Vec::new()
         };
@@ -171,12 +174,16 @@ impl Engine {
         for controller in &mut self.controllers {
             if let Some(control) = controller.controls.iter_mut().find(|c| c.id == id) {
                 // A note learned for a knob or fader is still a button's.
-                if matches!(source, ControlSource::Note { .. } | ControlSource::Program { .. }) {
+                if matches!(
+                    source,
+                    ControlSource::Note { .. } | ControlSource::Program { .. }
+                ) {
                     control.kind = ControlKind::Button;
                 }
                 control.source = Some(source);
                 self.modified = true;
-                self.events.push(EngineEvent::ControlLearned { control: id });
+                self.events
+                    .push(EngineEvent::ControlLearned { control: id });
                 return;
             }
         }
@@ -321,7 +328,11 @@ impl Engine {
         Ok(())
     }
 
-    pub fn remove_assignment(&mut self, map: ControllerMapId, index: usize) -> Result<(), EngineError> {
+    pub fn remove_assignment(
+        &mut self,
+        map: ControllerMapId,
+        index: usize,
+    ) -> Result<(), EngineError> {
         let map = self.map_mut(map)?;
         if index < map.assignments.len() {
             map.assignments.remove(index);
@@ -526,7 +537,13 @@ impl Engine {
         let assignments: Vec<Assignment> = self
             .active_map
             .and_then(|map| self.controller_maps.iter().find(|m| m.id == map))
-            .map(|m| m.assignments.iter().filter(|a| a.control == id).cloned().collect())
+            .map(|m| {
+                m.assignments
+                    .iter()
+                    .filter(|a| a.control == id)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
 
         if control.kind == ControlKind::Button {
@@ -616,7 +633,11 @@ impl Engine {
             if !down {
                 return;
             }
-            let state = self.control_runtime.toggled.entry(control.id).or_insert_with(|| false);
+            let state = self
+                .control_runtime
+                .toggled
+                .entry(control.id)
+                .or_insert_with(|| false);
             *state = !*state;
             *state
         } else {
@@ -659,11 +680,20 @@ impl Engine {
     fn feedback_value(&self, control: &Control, assignment: &Assignment) -> Option<f32> {
         let value = self.control_value(assignment.target)?;
         if control.kind == ControlKind::Button {
-            let on = (value >= 0.5 * (assignment.transform.output_min + assignment.transform.output_max))
+            let on = (value
+                >= 0.5 * (assignment.transform.output_min + assignment.transform.output_max))
                 != assignment.transform.reverse;
-            return Some(if on != control.transform.reverse { 1.0 } else { 0.0 });
+            return Some(if on != control.transform.reverse {
+                1.0
+            } else {
+                0.0
+            });
         }
-        Some(control.transform.unshape(assignment.transform.unshape(value)))
+        Some(
+            control
+                .transform
+                .unshape(assignment.transform.unshape(value)),
+        )
     }
 
     // --- feedback ----------------------------------------------------------------

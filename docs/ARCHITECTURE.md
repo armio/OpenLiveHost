@@ -548,6 +548,33 @@ buffer is split and each part is timed against its own share.) The peaks are
 the worst buffer since the figures were last read; holding them long enough
 to be seen is the interface's job (`ui/processing.rs`).
 
+## Hardware controllers
+
+A controller (`controllers::Controller`) is the hardware: its kind (MIDI,
+Mackie Control, OSC, Companion), where its messages come from and where
+feedback goes, and its controls, each a button, knob or fader with the
+message it sends. A map (`controllers::ControllerMap`) is what the controls
+drive, as assignments of a control to a `ControlTarget`, the same targets
+MIDI learn uses. One map is active; snapshots store it and cues switch it.
+
+A control's value goes through the control's transform and then the
+assignment's (`controllers::Transform`): input limits, reverse, a curve,
+output limits for knobs and faders; reverse, toggle and output limits for
+buttons. A relative encoder's steps move a target from where it is. Buttons
+switch switches (momentarily, or toggling) and fire actions on the press.
+
+Feedback is worked out once per `idle`: for each control, where the first
+thing it drives is, back through both transforms, sent only when it
+changed (a control just moved is not sent back where it was moved to, so a
+motor fader does not fight the hand). Parameter values come from a cache
+refreshed there, as asking a plugin needs it mutable. A Mackie surface's
+scribble strips name what its eight faders drive.
+
+Quick Assign pairs the last control moved with the last parameter changed
+by hand (in a plugin's editor or the parameter window) when they are less
+than two seconds apart; Touch'n turn sends a knob's moves to the
+parameter changed by hand last.
+
 ## OSC
 
 OSC is in three layers. `olh_core::osc` reads and writes packets
