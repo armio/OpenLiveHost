@@ -997,6 +997,10 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
         ControlTarget::CueGoToTop => "cue list to the top".to_string(),
         ControlTarget::StopAllCues => "stop all cues".to_string(),
         ControlTarget::TapTempo => "tap tempo".to_string(),
+        ControlTarget::TransportPlay => "start and stop the transport".to_string(),
+        ControlTarget::TransportStop => "stop the transport".to_string(),
+        ControlTarget::ReturnToZero => "return to zero".to_string(),
+        ControlTarget::ClockSync => "follow the MIDI clock on and off".to_string(),
         ControlTarget::StopAllNotes => "stop all notes".to_string(),
     }
 }
@@ -1062,6 +1066,9 @@ pub fn mappings_window(
                         ("GO", ControlTarget::NextCue),
                         ("Back", ControlTarget::PreviousCue),
                         ("Tap tempo", ControlTarget::TapTempo),
+                        ("Play/stop", ControlTarget::TransportPlay),
+                        ("Return to zero", ControlTarget::ReturnToZero),
+                        ("Clock sync", ControlTarget::ClockSync),
                         ("Stop all notes", ControlTarget::StopAllNotes),
                     ] {
                         if Pill::new(label).show(ui).clicked() {

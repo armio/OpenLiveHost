@@ -1163,6 +1163,26 @@ impl App {
                 self.engine.tap_tempo();
                 Ok(None)
             }
+            Action::TogglePlay => {
+                self.engine.toggle_transport();
+                Ok(None)
+            }
+            Action::ReturnToZero => {
+                self.engine.return_to_zero();
+                Ok(None)
+            }
+            Action::SetTimeSignature(signature) => {
+                self.engine.set_time_signature(signature);
+                Ok(None)
+            }
+            Action::SetMidiClock(settings) => {
+                self.engine.set_midi_clock(settings);
+                Ok(None)
+            }
+            Action::SetTapSettings(settings) => {
+                self.engine.set_tap_settings(settings);
+                Ok(None)
+            }
 
             Action::Learn(target) => {
                 self.engine.start_midi_learn(target);
@@ -1686,6 +1706,7 @@ impl App {
             NewCue::MidiRoutes => CueAction::MidiRoutes { routes: Vec::new() },
             NewCue::Tempo => CueAction::Tempo {
                 bpm: self.engine.tempo(),
+                time_signature: None,
             },
             NewCue::AudioRoute => CueAction::AudioRoute {
                 chain: need_chain()?,
@@ -2263,6 +2284,12 @@ impl App {
         }) {
             actions.push(Action::SetQuickAssign(!self.engine.quick_assign()));
         }
+        // Space plays and stops, unless a field is being typed in.
+        if ctx.memory(|m| m.focused().is_none())
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space))
+        {
+            actions.push(Action::TogglePlay);
+        }
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
@@ -2416,6 +2443,11 @@ fn file_stem(path: &Path) -> String {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Some(message) = self.midi.try_recv() {
+            if olh_core::midi::is_transport_message(&message.data) {
+                self.engine
+                    .handle_midi_realtime(&message.port, &message.data, message.stamp);
+                continue;
+            }
             self.learn_key(&message.data);
             self.engine.handle_midi_from(&message.port, &message.data);
         }
@@ -2492,6 +2524,11 @@ impl eframe::App for App {
                 .map(|s| (s.id, s.name.clone())),
             settings_across_kinds: self.engine.allow_settings_across_kinds(),
             quick_assign: self.engine.quick_assign(),
+            playing: self.engine.is_playing(),
+            position: self.engine.position_text(),
+            time_signature: self.engine.time_signature(),
+            clock_sync: self.engine.midi_clock().sync,
+            clock_arriving: self.engine.clock_arriving(),
         };
 
         // Every panel is ground with cards on it; the cards carry the edges.
@@ -2724,6 +2761,20 @@ impl eframe::App for App {
                 labels,
             };
             ui::controllers::controllers_window(&ctx, &info, &mut self.state, &mut actions);
+        }
+        if self.state.show_transport {
+            let inputs = self.midi.port_names();
+            let info = ui::transport::TransportInfo {
+                clock: self.engine.midi_clock(),
+                arriving: self.engine.clock_arriving(),
+                tap: self.engine.tap_settings(),
+                time_signature: self.engine.time_signature(),
+                playing: self.engine.is_playing(),
+                position: self.engine.position_text(),
+                tempo: self.engine.tempo(),
+                inputs: &inputs,
+            };
+            ui::transport::transport_window(&ctx, &info, &mut self.state, &mut actions);
         }
         if self.state.show_osc {
             let status = self.osc.status();

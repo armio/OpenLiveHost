@@ -45,9 +45,19 @@ const PARAM_IS_BYPASS: i32 = 65536;
 /// The parameter that chooses among the plugin's programs.
 const PARAM_IS_PROGRAM_CHANGE: i32 = 32768;
 
-/// `ProcessContext` flags: tempo and time signature fields are valid.
-const CONTEXT_TEMPO_VALID: u32 = 1024;
-const CONTEXT_TIME_SIG_VALID: u32 = 8192;
+/// `ProcessContext` flags: the transport plays; the musical position, bar
+/// start, tempo, time signature and continuous time fields are valid.
+const CONTEXT_PLAYING: u32 = 1 << 1;
+const CONTEXT_PROJECT_TIME_MUSIC_VALID: u32 = 1 << 9;
+const CONTEXT_TEMPO_VALID: u32 = 1 << 10;
+const CONTEXT_BAR_POSITION_VALID: u32 = 1 << 11;
+const CONTEXT_TIME_SIG_VALID: u32 = 1 << 13;
+const CONTEXT_CONT_TIME_VALID: u32 = 1 << 17;
+const CONTEXT_ALWAYS: u32 = CONTEXT_PROJECT_TIME_MUSIC_VALID
+    | CONTEXT_TEMPO_VALID
+    | CONTEXT_BAR_POSITION_VALID
+    | CONTEXT_TIME_SIG_VALID
+    | CONTEXT_CONT_TIME_VALID;
 
 /// Format tag of the combined state blob.
 const STATE_MAGIC: &[u8; 4] = b"OLV3";
@@ -1048,7 +1058,7 @@ impl Vst3Processor {
         // SAFETY: `ProcessContext` is plain data, valid when zeroed.
         let mut context: ProcessContext = unsafe { std::mem::zeroed() };
         context.sampleRate = config.sample_rate;
-        context.state = CONTEXT_TEMPO_VALID | CONTEXT_TIME_SIG_VALID;
+        context.state = CONTEXT_ALWAYS;
 
         Self {
             processor,
@@ -1190,8 +1200,15 @@ impl PluginProcessor for Vst3Processor {
         self.context.tempo = transport.tempo_bpm;
         self.context.timeSigNumerator = transport.time_sig_num as i32;
         self.context.timeSigDenominator = transport.time_sig_den as i32;
-        self.context.projectTimeSamples = transport.sample_pos as i64;
+        self.context.projectTimeSamples = transport.song_samples as i64;
         self.context.continousTimeSamples = transport.sample_pos as i64;
+        self.context.projectTimeMusic = transport.beats;
+        self.context.barPositionMusic = transport.bar_start;
+        self.context.state = if transport.playing {
+            CONTEXT_ALWAYS | CONTEXT_PLAYING
+        } else {
+            CONTEXT_ALWAYS
+        };
 
         let as_ptr = |changes: &ComWrapper<ParamChanges>| {
             changes

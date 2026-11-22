@@ -333,6 +333,15 @@ pub struct Transport {
     pub sample_pos: u64,
     pub time_sig_num: u16,
     pub time_sig_den: u16,
+    /// Whether the transport is playing (for drum machines, arpeggiators
+    /// and loopers that start and stop with it).
+    pub playing: bool,
+    /// Samples played since the transport was last at zero.
+    pub song_samples: u64,
+    /// Where the transport is, in quarter notes from zero.
+    pub beats: f64,
+    /// Where the current bar started, in quarter notes from zero.
+    pub bar_start: f64,
 }
 
 impl Default for Transport {
@@ -343,7 +352,18 @@ impl Default for Transport {
             sample_pos: 0,
             time_sig_num: 4,
             time_sig_den: 4,
+            playing: false,
+            song_samples: 0,
+            beats: 0.0,
+            bar_start: 0.0,
         }
+    }
+}
+
+impl Transport {
+    /// The length of a bar in quarter notes.
+    pub fn bar_length(num: u16, den: u16) -> f64 {
+        num.max(1) as f64 * 4.0 / den.max(1) as f64
     }
 }
 

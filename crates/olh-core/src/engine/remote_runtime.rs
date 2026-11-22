@@ -81,7 +81,7 @@ impl Engine {
     }
 
     /// What a controller shows: the snapshots, the one recalled, the next
-    /// and the active cue, the tempo.
+    /// and the active cue, the tempo, whether the transport plays.
     pub fn show_state(&self) -> ShowState {
         let armed = self.armed_cue_list();
         let title = |id: Option<CueId>| id.and_then(|id| self.cue(id)).map(|(_, c)| c.title());
@@ -95,6 +95,7 @@ impl Engine {
             next_cue: armed.and_then(|list| title(self.next_cue(list))),
             active_cue: armed.and_then(|list| title(self.last_fired_cue(list))),
             tempo: self.tempo(),
+            playing: self.is_playing(),
         }
     }
 
@@ -265,6 +266,22 @@ impl Engine {
             EngineCommand::Tempo(bpm) => {
                 self.set_tempo(*bpm);
                 None
+            }
+            EngineCommand::StartStopTransport => {
+                self.toggle_transport();
+                None
+            }
+            EngineCommand::ReturnToZero => {
+                self.return_to_zero();
+                None
+            }
+            EngineCommand::ClockSyncOnOff => {
+                self.toggle_clock_sync();
+                Some(if self.midi_clock().sync {
+                    "Following the MIDI clock".into()
+                } else {
+                    "Not following the MIDI clock".into()
+                })
             }
             EngineCommand::StopAllNotes => {
                 self.stop_all_notes();

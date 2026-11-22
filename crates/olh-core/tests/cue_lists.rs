@@ -129,7 +129,15 @@ fn gains_and_the_tempo_fade() {
     );
     rig.add(
         Some(step),
-        timed(cue(CueAction::Tempo { bpm: 140.0 }), 0.0, 2.0, 0.0),
+        timed(
+            cue(CueAction::Tempo {
+                bpm: 140.0,
+                time_signature: None,
+            }),
+            0.0,
+            2.0,
+            0.0,
+        ),
     );
     rig.engine.go().unwrap();
     rig.wait(1.0);

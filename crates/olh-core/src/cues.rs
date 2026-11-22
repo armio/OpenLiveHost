@@ -180,8 +180,12 @@ pub enum CueAction {
         #[serde(default)]
         routes: Vec<RouteSwitch>,
     },
-    /// Set the tempo, with a fade.
-    Tempo { bpm: f64 },
+    /// Set the tempo, with a fade, and the time signature.
+    Tempo {
+        bpm: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_signature: Option<crate::transport::TimeSignature>,
+    },
     /// Patch a chain's input and output.
     AudioRoute {
         chain: ChainId,

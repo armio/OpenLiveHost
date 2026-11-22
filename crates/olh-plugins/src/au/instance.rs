@@ -5,7 +5,7 @@ use std::any::Any;
 use std::ffi::{c_void, CStr};
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,18 @@ pub(super) struct Shared {
     tempo: AtomicF64,
     /// Position in quarter notes, for tempo-synced plugins.
     beat: AtomicF64,
+    /// Where the current bar started, in quarter notes.
+    bar_start: AtomicF64,
+    /// Samples to the next beat from the start of the block.
+    to_next_beat: AtomicU32,
+    /// The time signature, numerator above denominator in 16 bits each.
+    time_sig: AtomicU32,
+    playing: AtomicBool,
+    /// Whether the unit has been told the transport plays, to say when it
+    /// changed.
+    reported_playing: AtomicBool,
+    /// Samples played since the transport was at zero.
+    song_sample: AtomicF64,
 }
 
 struct AuParam {
@@ -174,6 +186,12 @@ fn instantiate_with(
         latency_dirty: AtomicBool::new(false),
         tempo: AtomicF64::new(120.0),
         beat: AtomicF64::new(0.0),
+        bar_start: AtomicF64::new(0.0),
+        to_next_beat: AtomicU32::new(0),
+        time_sig: AtomicU32::new((4 << 16) | 4),
+        playing: AtomicBool::new(false),
+        reported_playing: AtomicBool::new(false),
+        song_sample: AtomicF64::new(0.0),
     });
 
     let mut instance = AuInstance {
@@ -365,17 +383,18 @@ unsafe extern "C-unwind" fn host_musical_time(
         return -1;
     }
     let shared = &*(user_data as *const Shared);
+    let sig = shared.time_sig.load(Ordering::Relaxed);
     if !out_offset_to_next_beat.is_null() {
-        *out_offset_to_next_beat = 0;
+        *out_offset_to_next_beat = shared.to_next_beat.load(Ordering::Relaxed);
     }
     if !out_time_sig_numerator.is_null() {
-        *out_time_sig_numerator = 4.0;
+        *out_time_sig_numerator = (sig >> 16) as f32;
     }
     if !out_time_sig_denominator.is_null() {
-        *out_time_sig_denominator = 4;
+        *out_time_sig_denominator = sig & 0xFFFF;
     }
     if !out_current_measure_downbeat.is_null() {
-        *out_current_measure_downbeat = (shared.beat.get() / 4.0).floor() * 4.0;
+        *out_current_measure_downbeat = shared.bar_start.get();
     }
     0
 }
@@ -392,15 +411,17 @@ unsafe extern "C-unwind" fn host_transport_state(
     if user_data.is_null() {
         return -1;
     }
-    // A live host has no timeline: report "stopped" with a valid tempo.
+    let shared = &*(user_data as *const Shared);
+    let playing = shared.playing.load(Ordering::Relaxed);
     if !out_is_playing.is_null() {
-        *out_is_playing = 0;
+        *out_is_playing = playing as u8;
     }
     if !out_transport_state_changed.is_null() {
-        *out_transport_state_changed = 0;
+        let was = shared.reported_playing.swap(playing, Ordering::Relaxed);
+        *out_transport_state_changed = (was != playing) as u8;
     }
     if !out_current_sample_in_timeline.is_null() {
-        *out_current_sample_in_timeline = 0.0;
+        *out_current_sample_in_timeline = shared.song_sample.get();
     }
     if !out_is_cycling.is_null() {
         *out_is_cycling = 0;
@@ -1709,10 +1730,21 @@ impl PluginProcessor for AuProcessor {
         }
 
         let transport = ctx.transport;
-        self.shared.tempo.set(transport.tempo_bpm);
-        self.shared
-            .beat
-            .set(transport.sample_pos as f64 / transport.sample_rate * transport.tempo_bpm / 60.0);
+        let shared = &self.shared;
+        shared.tempo.set(transport.tempo_bpm);
+        shared.beat.set(transport.beats);
+        shared.bar_start.set(transport.bar_start);
+        let samples_per_beat = transport.sample_rate * 60.0 / transport.tempo_bpm.max(1.0);
+        let to_next = (transport.beats.ceil() - transport.beats) * samples_per_beat;
+        shared
+            .to_next_beat
+            .store(to_next.round() as u32, Ordering::Relaxed);
+        shared.time_sig.store(
+            ((transport.time_sig_num as u32) << 16) | transport.time_sig_den as u32,
+            Ordering::Relaxed,
+        );
+        shared.playing.store(transport.playing, Ordering::Relaxed);
+        shared.song_sample.set(transport.song_samples as f64);
 
         self.ports.load(ctx.audio);
         if let Some(key) = self.key.as_mut() {

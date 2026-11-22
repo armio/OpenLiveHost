@@ -42,7 +42,9 @@ further
 | | MIDI routes to plugins: split, layer, filter, transpose, scale, rechannel | ✅ |
 | | MIDI outputs and MIDI thru; MIDI from plugins; MIDI mute; named devices | ✅ |
 | | Stop all notes (MIDI panic) | ✅ |
-| Tempo | Tap tempo; tempo passed to plugins | ✅ |
+| Tempo | Tap tempo (how many taps, wait for them); tempo passed to plugins | ✅ |
+| | Transport (play, stop, return to zero, position) and time signature, passed to plugins | ✅ |
+| | Follow a MIDI clock: source, offset, averaging, tempo only | ✅ |
 | Show | Processing time in milliseconds, dropouts counted | ✅ |
 | | Chains processed on several performance cores, Audio Workgroups | ✅ |
 | | Opens the last session on start (hold Shift for an empty one) | ✅ |
@@ -117,7 +119,8 @@ further
 - [x] Feedback: snapshots added, removed, renamed, moved, cleared, recalled and named; next and active cue; tempo; DSP meter
 - [x] Per-cue OSC triggers, with "triggers only when armed" (for MIDI triggers too); the send-OSC cue and OSC destinations
 - [x] Works with Bitfocus Companion and Stream Deck, and from QLab: the same addresses and port; `olh run` answers too
-- [ ] Commands for features that come later: view sets and workspaces (12), transport (8), controller maps and Quick Assign (7)
+- [x] Transport commands (start/stop, return to zero, MIDI clock sync on/off) and `/Transport/Tempo` (8)
+- [ ] Commands for features that come later: view sets and workspaces (12)
 
 ### Phase 7 · Hardware controllers
 
@@ -131,10 +134,11 @@ further
 
 ### Phase 8 · Tempo and transport
 
-- [ ] Transport: play, stop, return to zero, a time display; time signature
-- [ ] MIDI clock in: source, offset, averaging, ignoring transport messages
-- [ ] Tap tempo options: how many taps, wait for them before applying
-- [ ] Tempo in snapshots and tempo cues with fades
+- [x] Transport: play, stop, return to zero, a time display (bar, beat, sixteenth); time signature. Plugins are told the position, the bar, whether it plays (VST3 process context; Audio Unit beat, musical time and transport callbacks)
+- [x] MIDI clock in: source, offset, averaging, ignoring transport messages; start, stop, continue and song position; drift put right
+- [x] Tap tempo options: how many taps, wait for them before applying
+- [x] Tempo and time signature in snapshots, and in tempo cues with fades
+- [x] MIDI learn, controller maps and OSC for start/stop, stop, return to zero and clock sync; Space plays and stops
 
 ### Phase 9 · Audio cues
 

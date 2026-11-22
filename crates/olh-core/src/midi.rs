@@ -247,6 +247,13 @@ pub enum ControlTarget {
     TapTempo,
     /// Stop every note the MIDI routes are playing.
     StopAllNotes,
+    /// Start the transport, or stop it if it plays.
+    TransportPlay,
+    TransportStop,
+    /// The transport back to the start.
+    ReturnToZero,
+    /// Follow the MIDI clock, or not.
+    ClockSync,
 }
 
 /// A controller assignment.
@@ -283,6 +290,39 @@ pub fn message_len(status: u8) -> usize {
         0xC0 | 0xD0 => 2,
         _ => 3,
     }
+}
+
+/// The messages a beat clock is made of, out of what a port delivered in
+/// one go: its ticks, start, continue and stop (one byte each), and song
+/// positions (three). Everything else is left out.
+pub fn transport_messages(bytes: &[u8], mut f: impl FnMut(&[u8])) {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0xF8 | 0xFA | 0xFB | 0xFC => f(&bytes[i..i + 1]),
+            0xF2 => {
+                if let Some(message) = bytes.get(i..i + 3) {
+                    if message[1] < 0x80 && message[2] < 0x80 {
+                        f(message);
+                    }
+                }
+                i += 2;
+            }
+            // SysEx says nothing about the clock.
+            0xF0 => {
+                while i + 1 < bytes.len() && bytes[i + 1] != 0xF7 {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Whether a message is one [`transport_messages`] gives.
+pub fn is_transport_message(message: &[u8]) -> bool {
+    matches!(message.first(), Some(0xF8 | 0xFA | 0xFB | 0xFC | 0xF2))
 }
 
 /// Split what a MIDI port delivered in one go into its channel messages,
