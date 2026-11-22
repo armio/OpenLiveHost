@@ -103,7 +103,7 @@ jobs:
             packaging/macos/build-app.sh --universal
           fi
           app=target/universal-apple-darwin/release/OpenLiveHost.app
-          lipo -verify_arch "$app/Contents/MacOS/openlivehost" arm64 x86_64
+          lipo "$app/Contents/MacOS/openlivehost" -verify_arch arm64 x86_64
           # The Intel half, where Rosetta is installed.
           if arch -x86_64 /usr/bin/true 2> /dev/null; then
             arch -x86_64 "$app/Contents/MacOS/openlivehost" --version
