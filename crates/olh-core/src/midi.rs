@@ -219,6 +219,11 @@ pub enum ControlTarget {
     RecallSnapshot {
         snapshot: SnapshotId,
     },
+    /// The snapshot after the one recalled last.
+    NextSnapshot,
+    PreviousSnapshot,
+    /// Store what is set now in the snapshot recalled last.
+    UpdateSnapshot,
     GoCue {
         cue: CueId,
     },

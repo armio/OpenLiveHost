@@ -12,6 +12,7 @@
 //! * [`load`] — the recorded timeline of DSP load
 //! * [`midi_route`] — MIDI from the inputs to plugins, filtered and scaled
 //! * [`session`] — the serializable show file model
+//! * [`snapshots`] — what a snapshot recalls, and snapshot folders
 //! * [`builtin`] — utility plugins (trim, alignment delay, test tone)
 //!
 //! This crate has no audio device, GUI or plugin-format dependencies and is
@@ -30,6 +31,7 @@ pub mod midi_route;
 pub mod parallel;
 pub mod plugin;
 pub mod session;
+pub mod snapshots;
 pub mod util;
 
 pub use buffer::AudioBuffer;
@@ -54,5 +56,9 @@ pub use plugin::{
 };
 pub use session::{
     ChainId, CueId, CueListId, Dest, MidiRouteId, RecallMode, Route, Session, SessionError, SlotId,
-    Snapshot, SnapshotId, Source,
+    Snapshot, SnapshotFolderId, SnapshotId, Source,
+};
+pub use snapshots::{
+    NewPluginFilter, SnapshotFilter, SnapshotFolder, SnapshotItem, SnapshotOptions, SnapshotPart,
+    UnknownPlugins,
 };
