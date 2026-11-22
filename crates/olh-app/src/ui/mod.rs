@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use olh_audio::StreamRequest;
 use olh_core::layout::{self, Shape, SlotCaps};
 use olh_core::midi_route::{MidiDest, MidiRoute, MidiSource};
-use olh_core::session::{CueId, Dest, MidiRouteId, RecallMode, SnapshotId, Source};
+use olh_core::session::{CueId, CueListId, Dest, MidiRouteId, RecallMode, SnapshotId, Source};
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
     PluginFormat, SidechainPatch, SidechainSource, SlotId, Widths,
@@ -22,6 +22,7 @@ use olh_core::{
 
 pub mod browser;
 pub mod chains;
+pub mod cues;
 pub mod drag;
 pub mod kit;
 pub mod midi;
@@ -294,6 +295,10 @@ pub struct UiState {
     pub show_routing: bool,
     pub show_mappings: bool,
     pub show_midi_routing: bool,
+    pub show_cue_lists: bool,
+    /// The cue list and the cue chosen in the Cue lists window.
+    pub selected_cue_list: Option<CueListId>,
+    pub selected_cue: Option<CueId>,
     /// The MIDI route being edited.
     pub selected_midi_route: Option<MidiRouteId>,
     /// A list of controllers being typed for a route, before it is tidied.
@@ -372,12 +377,33 @@ pub enum Action {
     DeleteSnapshot(SnapshotId),
     SetRecallMode(RecallMode),
 
+    /// Add a cue recalling a snapshot to the armed list.
     AddCue(String, Option<SnapshotId>),
     RemoveCue(CueId),
-    MoveCue(CueId, usize),
-    GoCue(usize),
+    /// Move a cue to the top of a list or into a group, at an index.
+    MoveCue(CueId, CueListId, Option<CueId>, usize),
+    CopyCue(CueId, CueListId, Option<CueId>, usize),
+    /// Fire a cue.
+    GoCue(CueId),
+    /// GO: fire the armed list's next step.
     NextCue,
+    /// Back: fire the step before the one fired last.
     PreviousCue,
+    SetNextCue(CueId),
+    /// Move what GO fires next by steps, without firing.
+    StepCue(isize),
+    GoToTop,
+    StopAllCues,
+    /// Open the Cue lists window, on a cue.
+    ShowCueLists(Option<CueId>),
+    AddCueList,
+    RenameCueList(CueListId, String),
+    SetCueListNumber(CueListId, u32),
+    RemoveCueList(CueListId),
+    ArmCueList(CueListId),
+    /// Add a cue of this kind to a list, where the window's choice says.
+    NewCue(CueListId, cues::NewCue),
+    UpdateCue(olh_core::Cue),
 
     SetTempo(f64),
     TapTempo,

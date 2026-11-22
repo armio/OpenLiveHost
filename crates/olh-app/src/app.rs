@@ -1,6 +1,7 @@
 //! The application: owns the engine, the audio stream, MIDI and the UI
 //! state, and wires them together once per frame.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,20 +11,24 @@ use olh_audio::midi::{MidiInputs, MidiOutputs};
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
 use olh_core::midi_route::{note_name, MidiDest, MidiSource, ValueRange};
-use olh_core::session::{Dest, MidiRouteId, Route, Session, Source, SESSION_EXTENSION};
+use olh_core::session::{
+    CueId, CueListId, Dest, MidiRouteId, Route, Session, Source, SESSION_EXTENSION,
+};
 use olh_core::{
     ChainId, Engine, EngineError, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat,
     SidechainSource, SlotId,
 };
+use olh_core::{Cue, CueAction, CueTarget, GroupMode, PatchChange};
 use olh_plugins::scanner::{Rescan, RescanOptions, Worker};
 use olh_plugins::HostLoader;
 
 use crate::audio::AudioManager;
 use crate::editor_window::EditorWindows;
 use crate::settings::AppSettings;
+use crate::ui::cues::{cue_detail, CueInfo, NewCue};
 use crate::ui::kit::{self, Confirmation};
 use crate::ui::midi::{self as midi_ui, KeyEnd, MidiInfo, MidiTarget, RouteView};
-use crate::ui::snapshots::ShowInfo;
+use crate::ui::snapshots::{ShowCue, ShowInfo};
 use crate::ui::top_bar::TopBarInfo;
 use crate::ui::{
     self, questions, theme, windows, Action, ChainView, HardwareView, ParamWindow, SlotView,
@@ -384,9 +389,9 @@ impl App {
         let _ = engine.set_chain_output_gain_db(verb, -4.0);
         let chorus = engine.capture_snapshot("Chorus");
         let _ = engine.recall_snapshot(verse);
-        engine.add_cue("Song 1 · verse", Some(verse));
-        engine.add_cue("Song 1 · chorus", Some(chorus));
-        engine.add_cue("Song 2 · verse", Some(verse));
+        engine.add_snapshot_cue("Song 1 · verse", Some(verse));
+        engine.add_snapshot_cue("Song 1 · chorus", Some(chorus));
+        engine.add_snapshot_cue("Song 2 · verse", Some(verse));
         engine.clear_modified();
 
         self.state.selected_chain = Some(vox);
@@ -436,13 +441,35 @@ impl App {
             }
             Action::DeleteSnapshot(id) => {
                 let snapshot = self.engine.snapshots().iter().find(|s| s.id == *id)?;
-                let cues = self
-                    .engine
-                    .cues()
-                    .iter()
-                    .filter(|cue| cue.snapshot == Some(*id))
-                    .count();
+                let mut cues = 0;
+                for list in self.engine.cue_lists() {
+                    for cue in &list.cues {
+                        cue.walk(&mut |c| {
+                            if c.action
+                                == (CueAction::Snapshot {
+                                    snapshot: Some(*id),
+                                })
+                            {
+                                cues += 1;
+                            }
+                        });
+                    }
+                }
                 Some(questions::delete_snapshot(&snapshot.name, cues))
+            }
+            Action::RemoveCue(id) => {
+                let (_, cue) = self.engine.cue(*id)?;
+                let mut inside = 0;
+                cue.walk(&mut |_| inside += 1);
+                Some(questions::remove_cue(&cue.title(), inside - 1))
+            }
+            Action::RemoveCueList(id) => {
+                let list = self.engine.cue_list(*id)?;
+                let mut count = 0;
+                for cue in &list.cues {
+                    cue.walk(&mut |_| count += 1);
+                }
+                Some(questions::remove_cue_list(&list.name, count))
             }
             _ => None,
         }
@@ -646,14 +673,59 @@ impl App {
             }
 
             Action::AddCue(name, snapshot) => {
-                self.engine.add_cue(name, snapshot);
+                self.engine.add_snapshot_cue(name, snapshot);
                 Ok(None)
             }
             Action::RemoveCue(id) => done(self.engine.remove_cue(id)),
-            Action::MoveCue(id, index) => done(self.engine.move_cue(id, index)),
-            Action::GoCue(index) => done(self.engine.go_cue(index)),
-            Action::NextCue => done(self.engine.next_cue()),
-            Action::PreviousCue => done(self.engine.previous_cue()),
+            Action::MoveCue(id, list, parent, index) => {
+                done(self.engine.move_cue(id, list, parent, index))
+            }
+            Action::CopyCue(id, list, parent, index) => {
+                let copy = self.engine.copy_cue(id, list, parent, index);
+                copy.map(|copy| {
+                    self.state.selected_cue = Some(copy);
+                    None
+                })
+                .map_err(|e| e.to_string())
+            }
+            Action::GoCue(id) => done(self.engine.fire_cue(id)),
+            Action::NextCue => done(self.engine.go()),
+            Action::PreviousCue => done(self.engine.go_back()),
+            Action::SetNextCue(id) => done(self.engine.set_next_cue(id)),
+            Action::StepCue(by) => {
+                self.engine.step_cue(by);
+                Ok(None)
+            }
+            Action::GoToTop => {
+                self.engine.go_to_top();
+                Ok(None)
+            }
+            Action::StopAllCues => {
+                self.engine.stop_all_cues();
+                Ok(Some("Stopped all cues".to_string()))
+            }
+            Action::ShowCueLists(cue) => {
+                self.state.show_cue_lists = true;
+                if cue.is_some() {
+                    self.state.selected_cue = cue;
+                }
+                Ok(None)
+            }
+            Action::AddCueList => {
+                let number = self.engine.cue_lists().len() + 1;
+                let id = self.engine.add_cue_list(format!("List {number}"));
+                self.state.selected_cue_list = Some(id);
+                self.state.selected_cue = None;
+                Ok(None)
+            }
+            Action::RenameCueList(id, name) => done(self.engine.rename_cue_list(id, name)),
+            Action::SetCueListNumber(id, number) => {
+                done(self.engine.set_cue_list_number(id, number))
+            }
+            Action::RemoveCueList(id) => done(self.engine.remove_cue_list(id)),
+            Action::ArmCueList(id) => done(self.engine.arm_cue_list(id)),
+            Action::NewCue(list, kind) => self.new_cue(list, kind),
+            Action::UpdateCue(cue) => done(self.engine.update_cue(cue)),
 
             Action::SetTempo(bpm) => {
                 self.engine.set_tempo(bpm);
@@ -1072,6 +1144,110 @@ impl App {
         views
     }
 
+    /// Add a cue of a kind, with what it acts on filled in, where the Cue
+    /// lists window's choice says: into the chosen group, after the chosen
+    /// cue, or at the end; a cue that is not a group, at the top of a list,
+    /// goes into a group of its own.
+    fn new_cue(&mut self, list: CueListId, kind: NewCue) -> Result<Option<String>, String> {
+        let first_chain = self.engine.chains().first().map(|c| c.id());
+        let need_chain = || first_chain.ok_or("Add a chain first: this cue acts on one");
+        let action = match kind {
+            NewCue::Group => CueAction::Group {
+                mode: GroupMode::FireAll,
+                cues: Vec::new(),
+            },
+            NewCue::Snapshot => CueAction::Snapshot {
+                snapshot: self.engine.last_recalled_snapshot().or(self
+                    .engine
+                    .snapshots()
+                    .first()
+                    .map(|s| s.id)),
+            },
+            NewCue::Gain => CueAction::Gain {
+                chain: need_chain()?,
+                input_gain_db: None,
+                output_gain_db: Some(0.0),
+                mute: None,
+            },
+            NewCue::State => CueAction::State {
+                target: CueTarget::Chain {
+                    chain: need_chain()?,
+                },
+                bypass: None,
+                mute: None,
+                midi_mute: None,
+            },
+            NewCue::MidiMute => CueAction::MidiMute {
+                targets: Vec::new(),
+            },
+            NewCue::MidiRoutes => CueAction::MidiRoutes { routes: Vec::new() },
+            NewCue::Tempo => CueAction::Tempo {
+                bpm: self.engine.tempo(),
+            },
+            NewCue::AudioRoute => CueAction::AudioRoute {
+                chain: need_chain()?,
+                input: PatchChange::Unchanged,
+                output: PatchChange::Unchanged,
+            },
+            NewCue::SendMidi => CueAction::SendMidi {
+                port: self
+                    .midi_out
+                    .port_names()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default(),
+                messages: String::new(),
+            },
+            NewCue::Note => CueAction::Note,
+        };
+        let name = if kind == NewCue::Note { "Note" } else { "" };
+        let cue = Cue::new(CueId(0), name, action);
+
+        let cues = self
+            .engine
+            .cue_list(list)
+            .map(|l| l.cues.clone())
+            .unwrap_or_default();
+        let chosen = self
+            .state
+            .selected_cue
+            .filter(|id| olh_core::cues::find(&cues, *id).is_some());
+        let (parent, index) = match chosen {
+            Some(id) if olh_core::cues::find(&cues, id).is_some_and(|c| c.action.is_group()) => {
+                (Some(id), None)
+            }
+            Some(id) => match olh_core::cues::position(&cues, id) {
+                Some((parent, index)) => (parent, Some(index + 1)),
+                None => (None, None),
+            },
+            None => (None, None),
+        };
+        let added = if parent.is_none() && kind != NewCue::Group {
+            let group = Cue::new(
+                CueId(0),
+                "",
+                CueAction::Group {
+                    mode: GroupMode::FireAll,
+                    cues: Vec::new(),
+                },
+            );
+            let group = self
+                .engine
+                .add_cue(list, None, index, group)
+                .map_err(|e| e.to_string())?;
+            self.engine.add_cue(list, Some(group), None, cue)
+        } else {
+            self.engine.add_cue(list, parent, index, cue)
+        };
+        let id = added.map_err(|e| e.to_string())?;
+        self.state.selected_cue = Some(id);
+        Ok(None)
+    }
+
+    fn cue_info<'a>(&'a self, outputs: &'a [String]) -> CueInfo<'a> {
+        cue_info(&self.engine, outputs)
+    }
+
     fn select_midi_route(&mut self, id: MidiRouteId) {
         self.state.selected_midi_route = Some(id);
         self.state.controllers_draft = None;
@@ -1093,29 +1269,12 @@ impl App {
         Ok(Some(message))
     }
 
-    /// The name of where a route takes MIDI from.
     fn midi_route_from(&self, from: &MidiSource) -> String {
-        match from {
-            MidiSource::Plugin { slot } => self
-                .engine
-                .slot(*slot)
-                .map(|s| s.descriptor().name.clone())
-                .unwrap_or_else(|| "a plugin that is gone".to_string()),
-            MidiSource::Port { name } => self.engine.midi_port_label(name).to_string(),
-            other => other.label().to_string(),
-        }
+        route_from_name(&self.engine, from)
     }
 
-    /// The name of where a route sends MIDI: its plugin's or its output's.
     fn midi_route_to(&self, to: &MidiDest) -> String {
-        match to {
-            MidiDest::Plugin { slot } => self
-                .engine
-                .slot(*slot)
-                .map(|s| s.descriptor().name.clone())
-                .unwrap_or_else(|| "a plugin that is gone".to_string()),
-            MidiDest::Port { name } => self.engine.midi_port_label(name).to_string(),
-        }
+        route_to_name(&self.engine, to)
     }
 
     /// Set the end of a key zone being learned from a key just played.
@@ -1259,6 +1418,31 @@ impl App {
         if pressed(Key::N) {
             actions.push(Action::NewSession);
         }
+        // Cue lists, as LiveProfessor has them: ⌥↑ and ⌥↓ step, ⌘⎋ stops
+        // everything; ⌥↩ is GO and ⌥← is Back, ⌥ Home goes to the top.
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Escape))
+        }) {
+            actions.push(Action::StopAllCues);
+        }
+        let option = |key: Key| {
+            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, key)))
+        };
+        if option(Key::Enter) {
+            actions.push(Action::NextCue);
+        }
+        if option(Key::ArrowLeft) {
+            actions.push(Action::PreviousCue);
+        }
+        if option(Key::ArrowUp) {
+            actions.push(Action::StepCue(-1));
+        }
+        if option(Key::ArrowDown) {
+            actions.push(Action::StepCue(1));
+        }
+        if option(Key::Home) {
+            actions.push(Action::GoToTop);
+        }
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
@@ -1294,6 +1478,84 @@ fn reveal(path: &Path) -> std::io::Result<()> {
         open
     };
     command.spawn().map(drop)
+}
+
+/// The name of where a route takes MIDI from.
+fn route_from_name(engine: &Engine, from: &MidiSource) -> String {
+    match from {
+        MidiSource::Plugin { slot } => engine
+            .slot(*slot)
+            .map(|s| s.descriptor().name.clone())
+            .unwrap_or_else(|| "a plugin that is gone".to_string()),
+        MidiSource::Port { name } => engine.midi_port_label(name).to_string(),
+        other => other.label().to_string(),
+    }
+}
+
+/// The name of where a route sends MIDI: its plugin's or its output's.
+fn route_to_name(engine: &Engine, to: &MidiDest) -> String {
+    match to {
+        MidiDest::Plugin { slot } => engine
+            .slot(*slot)
+            .map(|s| s.descriptor().name.clone())
+            .unwrap_or_else(|| "a plugin that is gone".to_string()),
+        MidiDest::Port { name } => engine.midi_port_label(name).to_string(),
+    }
+}
+
+/// What the Cue lists window, and the show column, need to know.
+fn cue_info<'a>(engine: &'a Engine, outputs: &'a [String]) -> CueInfo<'a> {
+    let mut running = HashSet::new();
+    for list in engine.cue_lists() {
+        for cue in &list.cues {
+            cue.walk(&mut |c| {
+                if engine.cue_is_running(c.id) {
+                    running.insert(c.id);
+                }
+            });
+        }
+    }
+    CueInfo {
+        lists: engine.cue_lists(),
+        armed: engine.armed_cue_list(),
+        places: engine
+            .cue_lists()
+            .iter()
+            .map(|l| (l.id, engine.next_cue(l.id), engine.last_fired_cue(l.id)))
+            .collect(),
+        running,
+        chains: engine
+            .chains()
+            .iter()
+            .map(|c| (c.id(), c.name().to_string()))
+            .collect(),
+        plugins: engine
+            .chains()
+            .iter()
+            .flat_map(|c| {
+                c.slots()
+                    .iter()
+                    .map(move |s| (s.id(), format!("{} · {}", s.descriptor().name, c.name())))
+            })
+            .collect(),
+        snapshots: engine
+            .snapshots()
+            .iter()
+            .map(|s| (s.id, s.name.clone()))
+            .collect(),
+        routes: engine
+            .midi_routes()
+            .iter()
+            .map(|r| {
+                let title = midi_ui::route_title(
+                    &route_from_name(engine, &r.from),
+                    &route_to_name(engine, &r.to),
+                );
+                (r.id, title)
+            })
+            .collect(),
+        outputs,
+    }
 }
 
 fn file_stem(path: &Path) -> String {
@@ -1472,10 +1734,31 @@ impl eframe::App for App {
             .default_size(260.0)
             .min_size(232.0)
             .show(ui, |ui| {
+                let outputs = self.midi_out.port_names();
+                let info = self.cue_info(&outputs);
+                let armed = self.engine.armed_cue_list();
+                let list = armed.and_then(|id| self.engine.cue_list(id));
+                let cues: Vec<ShowCue> = armed
+                    .map(|id| self.engine.cue_steps(id))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|step| {
+                        let (_, cue) = self.engine.cue(step.cue)?;
+                        Some(ShowCue {
+                            id: cue.id,
+                            title: cue.title(),
+                            depth: step.depth,
+                            detail: cue_detail(cue, &info),
+                            running: info.running.contains(&cue.id),
+                        })
+                    })
+                    .collect();
                 let show = ShowInfo {
                     snapshots: self.engine.snapshots(),
-                    cues: self.engine.cues(),
-                    current_cue: self.engine.current_cue(),
+                    cue_list: list.map(|l| l.name.as_str()),
+                    cues: &cues,
+                    next_cue: armed.and_then(|id| self.engine.next_cue(id)),
+                    last_cue: armed.and_then(|id| self.engine.last_fired_cue(id)),
                     last_recalled: self.engine.last_recalled_snapshot(),
                     recall_mode: self.engine.recall_mode(),
                 };
@@ -1525,6 +1808,11 @@ impl eframe::App for App {
             .map(|m| (*m, windows::target_label(m.target, &self.engine)))
             .collect();
         windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+        if self.state.show_cue_lists {
+            let outputs = self.midi_out.port_names();
+            let info = cue_info(&self.engine, &outputs);
+            ui::cues::cue_lists_window(&ctx, &info, &mut self.state, &mut actions);
+        }
         if self.state.show_midi_routing {
             let routes = self.midi_route_views(now);
             let targets = self.midi_targets();

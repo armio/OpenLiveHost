@@ -224,6 +224,13 @@ pub enum ControlTarget {
     },
     NextCue,
     PreviousCue,
+    /// Move what GO fires next up or down a step, without firing.
+    CueStepUp,
+    CueStepDown,
+    /// GO fires the first step next.
+    CueGoToTop,
+    /// Stop every wait and fade cues have going.
+    StopAllCues,
     TapTempo,
     /// Stop every note the MIDI routes are playing.
     StopAllNotes,

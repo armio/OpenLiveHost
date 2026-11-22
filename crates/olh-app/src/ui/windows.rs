@@ -979,14 +979,16 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
         }
         ControlTarget::GoCue { cue } => {
             let name = engine
-                .cues()
-                .iter()
-                .find(|c| c.id == cue)
-                .map_or("(removed)", |c| c.name.as_str());
+                .cue(cue)
+                .map_or("(removed)".to_string(), |(_, c)| c.title());
             format!("fire cue “{name}”")
         }
-        ControlTarget::NextCue => "next cue".to_string(),
-        ControlTarget::PreviousCue => "previous cue".to_string(),
+        ControlTarget::NextCue => "GO".to_string(),
+        ControlTarget::PreviousCue => "Back".to_string(),
+        ControlTarget::CueStepUp => "cue step up".to_string(),
+        ControlTarget::CueStepDown => "cue step down".to_string(),
+        ControlTarget::CueGoToTop => "cue list to the top".to_string(),
+        ControlTarget::StopAllCues => "stop all cues".to_string(),
         ControlTarget::TapTempo => "tap tempo".to_string(),
         ControlTarget::StopAllNotes => "stop all notes".to_string(),
     }
@@ -1050,8 +1052,8 @@ pub fn mappings_window(
                 );
                 ui.horizontal_wrapped(|ui| {
                     for (label, target) in [
-                        ("Next cue", ControlTarget::NextCue),
-                        ("Previous cue", ControlTarget::PreviousCue),
+                        ("GO", ControlTarget::NextCue),
+                        ("Back", ControlTarget::PreviousCue),
                         ("Tap tempo", ControlTarget::TapTempo),
                         ("Stop all notes", ControlTarget::StopAllNotes),
                     ] {

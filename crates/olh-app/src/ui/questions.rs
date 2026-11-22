@@ -63,6 +63,31 @@ pub fn remove_midi_route(title: &str) -> Confirmation {
     }
 }
 
+/// Before a cue is removed. `cues` is how many cues are inside it.
+pub fn remove_cue(title: &str, cues: usize) -> Confirmation {
+    Confirmation {
+        title: format!("Remove {title}?"),
+        body: match cues {
+            0 => "Its settings are lost. This cannot be undone.".to_string(),
+            1 => "It and the cue inside it are removed. This cannot be undone.".to_string(),
+            n => format!("It and the {n} cues inside it are removed. This cannot be undone."),
+        },
+        confirm: "Remove cue".to_string(),
+    }
+}
+
+/// Before a cue list is removed.
+pub fn remove_cue_list(name: &str, cues: usize) -> Confirmation {
+    Confirmation {
+        title: format!("Remove the cue list {name}?"),
+        body: format!(
+            "It and its {} are removed. This cannot be undone.",
+            count(cues, "cue", "cues")
+        ),
+        confirm: "Remove list".to_string(),
+    }
+}
+
 /// Before a snapshot is deleted. `cues` is how many cues recall it.
 pub fn delete_snapshot(name: &str, cues: usize) -> Confirmation {
     let consequence = if cues == 0 {
@@ -154,6 +179,8 @@ mod tests {
             remove_plugin("A", "B"),
             delete_snapshot("A", 2),
             remove_midi_route("Keys → Piano"),
+            remove_cue("Verse", 2),
+            remove_cue_list("Show", 0),
         ] {
             assert!(question.title.ends_with('?'));
             assert!(!question.title.to_lowercase().contains("are you sure"));

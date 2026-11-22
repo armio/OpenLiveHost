@@ -8,6 +8,7 @@
 //! * [`graph`] — the audio-thread [`RtProcessor`] the engine feeds
 //! * [`parallel`] — chains processed on several cores at once
 //! * [`layout`] — how wide the signal is at each plugin of a chain
+//! * [`cues`] — cue lists: groups, waits, fades and stepping
 //! * [`load`] — the recorded timeline of DSP load
 //! * [`midi_route`] — MIDI from the inputs to plugins, filtered and scaled
 //! * [`session`] — the serializable show file model
@@ -18,6 +19,7 @@
 
 pub mod buffer;
 pub mod builtin;
+pub mod cues;
 pub mod delay;
 pub mod engine;
 pub mod graph;
@@ -31,6 +33,7 @@ pub mod session;
 pub mod util;
 
 pub use buffer::AudioBuffer;
+pub use cues::{Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, Step};
 pub use engine::{
     Chain, ChainMeters, ChainTiming, Engine, EngineError, EngineEvent, EngineStats, HardwarePatch,
     PluginMeters, SidechainPatch, SidechainSource, Slot, Timing, MAX_CHAIN_CHANNELS,
@@ -50,6 +53,6 @@ pub use plugin::{
     PortBuffers, ProcessContext, Transport, Widths, MAX_WIDTH,
 };
 pub use session::{
-    ChainId, Cue, CueId, Dest, MidiRouteId, RecallMode, Route, Session, SessionError, SlotId,
+    ChainId, CueId, CueListId, Dest, MidiRouteId, RecallMode, Route, Session, SessionError, SlotId,
     Snapshot, SnapshotId, Source,
 };

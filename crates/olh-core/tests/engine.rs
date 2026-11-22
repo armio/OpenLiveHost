@@ -1006,45 +1006,60 @@ fn cue_list_steps_through_snapshots() {
     let quiet = engine.capture_snapshot("Quiet");
     engine.set_chain_output_gain_db(chain, 0.0).unwrap();
     let loud = engine.capture_snapshot("Loud");
-    engine.add_cue("Intro", Some(quiet));
-    let second = engine.add_cue("Song", Some(loud));
-    engine.add_cue("Note only", None);
+    // Snapshots added to the cue list make a list of their own, armed.
+    let intro = engine.add_snapshot_cue("Intro", Some(quiet));
+    let second = engine.add_snapshot_cue("Song", Some(loud));
+    let note = engine.add_snapshot_cue("Note only", None);
+    let list = engine.armed_cue_list().unwrap();
+    assert_eq!(engine.cue_lists().len(), 1);
 
-    assert_eq!(engine.current_cue(), None);
-    assert_eq!(engine.last_recalled_snapshot(), None);
-    engine.previous_cue().unwrap();
-    assert_eq!(engine.current_cue(), None);
-    engine.next_cue().unwrap();
-    assert_eq!(engine.current_cue(), Some(0));
+    assert_eq!(engine.next_cue(list), Some(intro));
+    assert_eq!(engine.last_fired_cue(list), None);
+    engine.go_back().unwrap();
+    assert_eq!(engine.last_fired_cue(list), None);
+    engine.go().unwrap();
+    assert_eq!(engine.last_fired_cue(list), Some(intro));
     assert_eq!(engine.chain(chain).unwrap().output_gain_db(), -10.0);
     // The engine remembers what was recalled last, however it was recalled.
     assert_eq!(engine.last_recalled_snapshot(), Some(quiet));
-    engine.next_cue().unwrap();
+    engine.go().unwrap();
     assert_eq!(engine.chain(chain).unwrap().output_gain_db(), 0.0);
     assert_eq!(engine.last_recalled_snapshot(), Some(loud));
     engine.recall_snapshot(quiet).unwrap();
     assert_eq!(engine.last_recalled_snapshot(), Some(quiet));
-    engine.recall_snapshot(loud).unwrap();
-    engine.next_cue().unwrap();
-    engine.next_cue().unwrap();
-    assert_eq!(engine.current_cue(), Some(2), "stays on the last cue");
-    engine.previous_cue().unwrap();
-    assert_eq!(engine.current_cue(), Some(1));
+    engine.go().unwrap();
+    assert_eq!(engine.last_fired_cue(list), Some(note));
+    // At the end, GO does nothing.
+    assert_eq!(engine.next_cue(list), None);
+    engine.go().unwrap();
+    assert_eq!(
+        engine.last_fired_cue(list),
+        Some(note),
+        "stays on the last cue"
+    );
+    engine.go_back().unwrap();
+    assert_eq!(engine.last_fired_cue(list), Some(second));
 
-    // Reordering keeps track of the current cue.
-    engine.move_cue(second, 0).unwrap();
-    assert_eq!(engine.current_cue(), Some(0));
+    // Moving and removing keep track of where the list is.
+    engine.move_cue(second, list, None, 0).unwrap();
+    assert_eq!(engine.cue_steps(list)[0].cue, second);
+    // GO still fires the step after the one fired, wherever it went.
+    assert_eq!(engine.next_cue(list), Some(note));
     engine.remove_cue(second).unwrap();
-    assert_eq!(engine.current_cue(), None);
-    assert_eq!(engine.cues().len(), 2);
+    assert_eq!(engine.last_fired_cue(list), None);
+    assert_eq!(engine.cue_steps(list).len(), 2);
 
     // Deleting a snapshot leaves its cues in place, without a recall.
     engine.recall_snapshot(quiet).unwrap();
     engine.delete_snapshot(quiet).unwrap();
-    assert_eq!(engine.cues()[0].snapshot, None);
+    let group = &engine.cue(intro).unwrap().1;
+    assert_eq!(
+        group.children()[0].action,
+        olh_core::CueAction::Snapshot { snapshot: None }
+    );
     assert_eq!(engine.last_recalled_snapshot(), None, "it is gone");
-    engine.go_cue(0).unwrap();
-    assert!(engine.go_cue(9).is_err());
+    engine.fire_cue(intro).unwrap();
+    assert!(engine.fire_cue(olh_core::CueId(9999)).is_err());
 }
 
 #[test]
@@ -1153,7 +1168,7 @@ fn sessions_round_trip_and_keep_missing_plugins() {
     engine.set_bypass(probe_slot, true).unwrap();
     engine.set_chain_output_gain_db(chain, -3.0).unwrap();
     let snap = engine.capture_snapshot("Scene");
-    engine.add_cue("Cue", Some(snap));
+    engine.add_snapshot_cue("Cue", Some(snap));
     engine.set_mapping(
         MidiTrigger::Cc {
             channel: 0,
@@ -1193,7 +1208,7 @@ fn sessions_round_trip_and_keep_missing_plugins() {
     assert_eq!(resaved.chains, session.chains);
     assert_eq!(resaved.routes, session.routes);
     assert_eq!(resaved.snapshots, session.snapshots);
-    assert_eq!(resaved.cues, session.cues);
+    assert_eq!(resaved.cue_lists, session.cue_lists);
     assert_eq!(resaved.midi_mappings, session.midi_mappings);
 
     // New ids never collide with loaded ones.
@@ -1451,8 +1466,8 @@ fn dsp_load_is_recorded_on_a_timeline_with_markers() {
     // The engine marks what it knows about; the application adds the rest.
     let snapshot = engine.capture_snapshot("Verse");
     engine.recall_snapshot(snapshot).unwrap();
-    engine.add_cue("Song 1", Some(snapshot));
-    engine.go_cue(0).unwrap();
+    let cue = engine.add_snapshot_cue("Song 1", Some(snapshot));
+    engine.fire_cue(cue).unwrap();
     engine.mark_load(MarkerKind::Dropout, "2 dropouts");
     let markers: Vec<(MarkerKind, String)> = engine
         .load_history()
@@ -1464,7 +1479,7 @@ fn dsp_load_is_recorded_on_a_timeline_with_markers() {
     assert!(markers[0].1.contains("48000 Hz"), "{markers:?}");
     assert_eq!(markers[1], (MarkerKind::Snapshot, "Snapshot: Verse".into()));
     // A cue that recalls a snapshot is one event, not two.
-    assert_eq!(markers[2], (MarkerKind::Cue, "Cue 1: Song 1".into()));
+    assert_eq!(markers[2], (MarkerKind::Cue, "Cue Song 1".into()));
     assert_eq!(markers[3], (MarkerKind::Dropout, "2 dropouts".into()));
     assert_eq!(
         engine

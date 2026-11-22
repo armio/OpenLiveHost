@@ -4,27 +4,35 @@
 use eframe::egui::{
     self, Align, Button, Label, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
 };
-use olh_core::session::{Cue, RecallMode, Snapshot, SnapshotId};
+use olh_core::session::{CueId, RecallMode, Snapshot, SnapshotId};
 use olh_core::ControlTarget;
 
 use super::kit::{self, Icon, Kind, Led, Pill};
 use super::{theme, Action, UiState};
 
+/// A step of the armed cue list, as the show column lists it.
+pub struct ShowCue {
+    pub id: CueId,
+    pub title: String,
+    /// How deep inside groups stepped into it is.
+    pub depth: usize,
+    /// What it does, in a few words.
+    pub detail: String,
+    /// Still waiting to finish something, or fading.
+    pub running: bool,
+}
+
 pub struct ShowInfo<'a> {
     pub snapshots: &'a [Snapshot],
-    pub cues: &'a [Cue],
-    /// The cue that fired last.
-    pub current_cue: Option<usize>,
+    /// The armed cue list: its name and steps, the one GO fires next and
+    /// the one fired last.
+    pub cue_list: Option<&'a str>,
+    pub cues: &'a [ShowCue],
+    pub next_cue: Option<CueId>,
+    pub last_cue: Option<CueId>,
     /// The snapshot recalled last, from the list, a cue or a MIDI control.
     pub last_recalled: Option<SnapshotId>,
     pub recall_mode: RecallMode,
-}
-
-/// The cue GO fires next: the one after the current cue, the first if none
-/// has fired, and nothing at the end of the list.
-pub fn next_cue(current: Option<usize>, count: usize) -> Option<usize> {
-    let next = current.map_or(0, |index| index + 1);
-    (next < count).then_some(next)
 }
 
 /// Height of a card's heading: its name, and the button for its menu.
@@ -114,21 +122,53 @@ pub fn show_panel(
 }
 
 fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
-    let next = next_cue(info.current_cue, info.cues.len());
-    let place = info
-        .current_cue
-        .map(|current| format!("{} of {}", current + 1, info.cues.len()));
+    let index_of = |id: Option<CueId>| id.and_then(|id| info.cues.iter().position(|c| c.id == id));
+    let next = index_of(info.next_cue);
+    let last = index_of(info.last_cue);
+    let place = match (info.cue_list, last) {
+        (Some(list), Some(index)) => Some(format!("{list} · {} of {}", index + 1, info.cues.len())),
+        (Some(list), None) => Some(list.to_string()),
+        (None, _) => None,
+    };
     let more = kit::card_heading(ui, "Cues", place.as_deref(), Some("Cue list actions"));
     if let Some(more) = more {
         kit::menu(&more, |ui| {
-            if ui.button("MIDI learn: next cue").clicked() {
-                actions.push(Action::Learn(ControlTarget::NextCue));
+            if ui.button("Cue lists…").clicked() {
+                actions.push(Action::ShowCueLists(None));
                 ui.close();
             }
-            if ui.button("MIDI learn: previous cue").clicked() {
-                actions.push(Action::Learn(ControlTarget::PreviousCue));
+            if ui
+                .add_enabled(!info.cues.is_empty(), Button::new("Go to top"))
+                .clicked()
+            {
+                actions.push(Action::GoToTop);
                 ui.close();
             }
+            if ui
+                .button("Stop all cues")
+                .on_hover_text("Stop every wait and fade the cues have going, where it is")
+                .clicked()
+            {
+                actions.push(Action::StopAllCues);
+                ui.close();
+            }
+            ui.separator();
+            ui.menu_button("MIDI learn", |ui| {
+                kit::menu_spacing(ui);
+                for (label, target) in [
+                    ("GO", ControlTarget::NextCue),
+                    ("Back", ControlTarget::PreviousCue),
+                    ("Step up", ControlTarget::CueStepUp),
+                    ("Step down", ControlTarget::CueStepDown),
+                    ("Go to top", ControlTarget::CueGoToTop),
+                    ("Stop all cues", ControlTarget::StopAllCues),
+                ] {
+                    if ui.button(label).clicked() {
+                        actions.push(Action::Learn(target));
+                        ui.close();
+                    }
+                }
+            });
         });
     }
 
@@ -136,7 +176,7 @@ fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
         let back_width = 76.0;
         let go_width = ui.available_width() - back_width - ui.spacing().item_spacing.x;
         // The one lit control on screen. It says what it is about to do.
-        let detail = next.map(|index| format!("{} · {}", index + 1, info.cues[index].name));
+        let detail = next.map(|index| info.cues[index].title.clone());
         let mut go = Pill::new("GO")
             .kind(Kind::Signal)
             .height(GO_HEIGHT)
@@ -149,7 +189,7 @@ fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
         let go = go
             .show(ui)
             .on_hover_text(match (next, info.cues.is_empty()) {
-                (Some(_), _) => "Fire the next cue",
+                (Some(_), _) => "Fire the next cue (⌥↩)",
                 (None, true) => "There are no cues to fire yet",
                 (None, false) => "The last cue has fired",
             });
@@ -159,9 +199,9 @@ fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
         if Pill::new("Back")
             .height(GO_HEIGHT)
             .min_width(back_width)
-            .enabled(info.current_cue.is_some_and(|index| index > 0))
+            .enabled(last.is_some_and(|index| index > 0))
             .show(ui)
-            .on_hover_text("Fire the previous cue")
+            .on_hover_text("Fire the cue before the one fired last (⌥←)")
             .clicked()
         {
             actions.push(Action::PreviousCue);
@@ -177,39 +217,29 @@ fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
                 kit::empty_state(
                     ui,
                     "No cues yet",
-                    "Add a snapshot to the cue list from its menu to build the \
-                     running order.",
+                    "Add a snapshot to the cue list from its menu, or build cues in \
+                     Cue lists (the menu above).",
                 );
             }
             for (index, cue) in info.cues.iter().enumerate() {
-                cue_row(ui, info, index, cue, next == Some(index), actions);
+                cue_row(ui, cue, last == Some(index), next == Some(index), actions);
             }
         });
 }
 
-fn cue_row(
-    ui: &mut Ui,
-    info: &ShowInfo<'_>,
-    index: usize,
-    cue: &Cue,
-    is_next: bool,
-    actions: &mut Vec<Action>,
-) {
-    let is_current = info.current_cue == Some(index);
-    let snapshot_name = cue
-        .snapshot
-        .and_then(|id| info.snapshots.iter().find(|s| s.id == id))
-        .map(|s| s.name.as_str());
-    let frame = kit::row_frame(is_current, !is_current).inner_margin(Margin {
-        left: 8,
+fn cue_row(ui: &mut Ui, cue: &ShowCue, is_last: bool, is_next: bool, actions: &mut Vec<Action>) {
+    let frame = kit::row_frame(is_last, !is_last).inner_margin(Margin {
+        left: 8 + 12 * cue.depth.min(4) as i8,
         ..Margin::ZERO
     });
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.set_height(ROW);
             ui.spacing_mut().item_spacing.x = 4.0;
-            // Lit: this cue is on. A ring: GO fires this one next.
-            let light = if is_current {
+            // Lit: fired last. A ring: GO fires it next. Pulsing: running.
+            let light = if cue.running {
+                Some(Led::Pending)
+            } else if is_last {
                 Some(Led::On)
             } else if is_next {
                 Some(Led::Off)
@@ -218,57 +248,44 @@ fn cue_row(
             };
             match light {
                 Some(light) => {
-                    kit::led(ui, light).on_hover_text(if is_current {
-                        "The cue that fired last"
-                    } else {
-                        "GO fires this cue next"
+                    kit::led(ui, light).on_hover_text(match light {
+                        Led::Pending => "Running: waiting or fading",
+                        Led::On => "The cue fired last",
+                        _ => "GO fires this cue next",
                     });
                 }
                 None => {
                     ui.add_space(14.0);
                 }
             }
-            ui.add_sized(
-                [18.0, 18.0],
-                Label::new(
-                    RichText::new(format!("{}", index + 1))
-                        .font(theme::mono(theme::SIZE_SMALL))
-                        .color(theme::INK_FAINT),
-                ),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let more = kit::icon_button(ui, Icon::More, "Cue actions");
                 kit::menu(&more, |ui| {
                     if ui.button("Fire now").clicked() {
-                        actions.push(Action::GoCue(index));
-                        ui.close();
-                    }
-                    if ui.add_enabled(index > 0, Button::new("Move up")).clicked() {
-                        actions.push(Action::MoveCue(cue.id, index - 1));
+                        actions.push(Action::GoCue(cue.id));
                         ui.close();
                     }
                     if ui
-                        .add_enabled(index + 1 < info.cues.len(), Button::new("Move down"))
+                        .add_enabled(!is_next, Button::new("Set as next"))
                         .clicked()
                     {
-                        actions.push(Action::MoveCue(cue.id, index + 1));
+                        actions.push(Action::SetNextCue(cue.id));
+                        ui.close();
+                    }
+                    if ui.button("Edit…").clicked() {
+                        actions.push(Action::ShowCueLists(Some(cue.id)));
                         ui.close();
                     }
                     if ui.button("MIDI learn: fire").clicked() {
                         actions.push(Action::Learn(ControlTarget::GoCue { cue: cue.id }));
                         ui.close();
                     }
-                    ui.separator();
-                    if ui.button("Remove from cue list").clicked() {
-                        actions.push(Action::RemoveCue(cue.id));
-                        ui.close();
-                    }
                 });
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = if is_current {
-                        kit::strong(&cue.name)
+                    let text = if is_last {
+                        kit::strong(&cue.title)
                     } else {
-                        RichText::new(&cue.name).color(theme::INK_SOFT)
+                        RichText::new(&cue.title).color(theme::INK_SOFT)
                     };
                     let row = ui.add(
                         Label::new(text)
@@ -277,12 +294,9 @@ fn cue_row(
                             .sense(Sense::click()),
                     );
                     if row.double_clicked() {
-                        actions.push(Action::GoCue(index));
+                        actions.push(Action::GoCue(cue.id));
                     }
-                    row.on_hover_text(match snapshot_name {
-                        Some(name) => format!("Recalls {name} · Fire now is in the menu"),
-                        None => "Recalls nothing: its snapshot was deleted".to_string(),
-                    });
+                    row.on_hover_text(format!("{} · Fire now is in the menu", cue.detail));
                 });
             });
         });
@@ -592,17 +606,5 @@ mod tests {
         assert_eq!(used + gap + snapshots, 700.0);
         // Never below their least: then the column scrolls instead.
         assert_eq!(snapshots_share(300.0, 200.0, gap), SNAPSHOTS_MIN);
-    }
-
-    #[test]
-    fn go_fires_the_cue_after_the_current_one() {
-        // Nothing fired yet: the first cue.
-        assert_eq!(next_cue(None, 3), Some(0));
-        assert_eq!(next_cue(Some(0), 3), Some(1));
-        assert_eq!(next_cue(Some(1), 3), Some(2));
-        // At the end of the list there is nothing left to fire.
-        assert_eq!(next_cue(Some(2), 3), None);
-        // And an empty list has nothing at all.
-        assert_eq!(next_cue(None, 0), None);
     }
 }

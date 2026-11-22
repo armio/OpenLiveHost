@@ -1000,6 +1000,8 @@ struct OutHub {
     /// runs. Only the thread that sends to the ports takes this lock.
     rx: Mutex<Option<Consumer<MidiPacket>>>,
     ports: Mutex<Vec<String>>,
+    /// Messages from the control thread (a cue sending MIDI), SysEx too.
+    direct: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 /// Where MIDI routed to the output ports leaves the engine. Cheap to clone
@@ -1017,6 +1019,7 @@ impl MidiOutput {
             hub: Arc::new(OutHub {
                 rx: Mutex::new(None),
                 ports: Mutex::new(Vec::new()),
+                direct: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -1044,9 +1047,24 @@ impl MidiOutput {
         *self.hub.rx.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Take what the routes sent to the output ports since the last call,
-    /// in order: `f` gets the name of the port and the message.
+    /// Send a message to an output port from the control thread (a cue
+    /// sending MIDI): any message, SysEx too. Sent with what the routes
+    /// send next.
+    pub(crate) fn send_now(&self, port: &str, message: &[u8]) {
+        let mut direct = self.hub.direct.lock().unwrap_or_else(|e| e.into_inner());
+        if direct.len() < MIDI_QUEUE_CAPACITY {
+            direct.push((port.to_string(), message.to_vec()));
+        }
+    }
+
+    /// Take what the routes and cues sent to the output ports since the
+    /// last call, in order: `f` gets the name of the port and the message.
     pub fn drain(&self, mut f: impl FnMut(&str, &[u8])) {
+        let direct =
+            std::mem::take(&mut *self.hub.direct.lock().unwrap_or_else(|e| e.into_inner()));
+        for (port, message) in &direct {
+            f(port, message);
+        }
         let mut rx = self.hub.rx.lock().unwrap_or_else(|e| e.into_inner());
         let Some(rx) = rx.as_mut() else {
             return;
