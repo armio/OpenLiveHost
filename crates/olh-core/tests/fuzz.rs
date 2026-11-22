@@ -284,6 +284,7 @@ struct Show {
     rt: RtProcessor,
     now: Rc<Cell<Instant>>,
     vox: ChainId,
+    keys: ChainId,
 }
 
 fn config() -> AudioConfig {
@@ -346,6 +347,31 @@ impl Show {
             .assign_control(map, button, ControlTarget::ChainMute { chain: vox })
             .unwrap();
 
+        // A tablet over OSC: a fader on the keys, a button on GO.
+        let tablet = engine.add_controller(
+            "Tablet",
+            ControllerKind::Osc {
+                host: "127.0.0.1".into(),
+                port: 9000,
+            },
+        );
+        let tablet_fader = engine.add_control(tablet, ControlKind::Fader).unwrap();
+        engine.learn_control(Some(tablet_fader));
+        engine.handle_osc_control(&OscMessage::new("/1/fader1", vec![OscArg::Float(0.0)]));
+        engine
+            .assign_control(
+                map,
+                tablet_fader,
+                ControlTarget::ChainOutputGain { chain: keys },
+            )
+            .unwrap();
+        let tablet_go = engine.add_control(tablet, ControlKind::Button).unwrap();
+        engine.learn_control(Some(tablet_go));
+        engine.handle_osc_control(&OscMessage::new("/1/go", vec![OscArg::Float(1.0)]));
+        engine
+            .assign_control(map, tablet_go, ControlTarget::NextCue)
+            .unwrap();
+
         let verse = engine.capture_snapshot("Verse");
         engine.set_chain_output_gain_db(keys, -12.0).unwrap();
         let chorus = engine.capture_snapshot("Chorus");
@@ -399,6 +425,7 @@ impl Show {
             rt,
             now,
             vox,
+            keys,
         };
         show.run(4).expect("the show plays cleanly before fuzzing");
         show
@@ -529,6 +556,8 @@ fn osc_seeds() -> Vec<Vec<u8>> {
         m("/Init", vec![]),
         m("/StatusPoll", vec![]),
         m("/RefreshGlobalSnapshots", vec![]),
+        m("/1/fader1", vec![OscArg::Float(0.25)]),
+        m("/1/go", vec![OscArg::Float(1.0)]),
         m(
             "/fader/1",
             vec![
@@ -585,6 +614,16 @@ fn fuzz_osc() {
                 Err(_) => return Ok(()),
             };
             reached.set(reached.get() + 1);
+            // A packet whose only fader values are NaN or infinite says
+            // nothing about where the fader is: its gain must not move.
+            let fader_values: Vec<f64> = messages
+                .iter()
+                .filter(|m| m.is("/1/fader1"))
+                .map(|m| m.number().unwrap_or(1.0))
+                .collect();
+            let only_garbage =
+                !fader_values.is_empty() && fader_values.iter().all(|v| !v.is_finite());
+            let keys_before = show.engine.chain(show.keys).unwrap().output_gain_db();
             for message in &messages {
                 // What it asks for, as the app and `olh run` do.
                 if let Remote::Engine(command) = remote::parse(message) {
@@ -601,6 +640,20 @@ fn fuzz_osc() {
                 if again.len() != 1 || again[0].address != message.address {
                     return Err("a decoded message re-encoded reads differently".into());
                 }
+            }
+            let keys_after = show.engine.chain(show.keys).unwrap().output_gain_db();
+            if !keys_after.is_finite() {
+                return Err(format!("a chain gain is not finite ({keys_after})"));
+            }
+            // (Cues fired by the same packet may move it: only judge a
+            // packet of fader messages alone.)
+            if only_garbage
+                && messages.iter().all(|m| m.is("/1/fader1"))
+                && keys_after != keys_before
+            {
+                return Err(format!(
+                    "a NaN or infinite OSC fader value moved a gain ({keys_before} to {keys_after} dB)"
+                ));
             }
             show.run(2)
         });

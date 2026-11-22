@@ -458,6 +458,12 @@ impl Slot {
 
     fn send(&mut self, event: Event) {
         let Some(tx) = self.param_tx.as_mut() else {
+            // Restarting: kept for its next processor, which gets it as
+            // soon as it runs (a recall that also connects a sidechain
+            // restarts the plugin it sets).
+            if self.restarting {
+                self.backlog(event);
+            }
             return;
         };
         if self.pending.is_empty() {
@@ -466,8 +472,13 @@ impl Slot {
             }
             return;
         }
-        // The queue is backed up. Coalesce repeated moves of one parameter so
-        // a controller sweep cannot grow the backlog without bound.
+        self.backlog(event);
+    }
+
+    /// Queue an event behind those already waiting. Repeated moves of one
+    /// parameter are coalesced so a controller sweep cannot grow the
+    /// backlog without bound.
+    fn backlog(&mut self, event: Event) {
         if let (EventKind::Param { id, .. }, true) = (event.kind, self.pending.len() <= 512) {
             if let Some(slot) = self
                 .pending
@@ -484,7 +495,10 @@ impl Slot {
 
     fn flush(&mut self) {
         let Some(tx) = self.param_tx.as_mut() else {
-            self.pending.clear();
+            // Kept while it restarts; gone with a plugin switched off.
+            if !self.restarting {
+                self.pending.clear();
+            }
             return;
         };
         while let Some(event) = self.pending.pop_front() {
@@ -533,7 +547,9 @@ impl Slot {
                 );
                 self.shared = Some(shared);
                 self.param_tx = Some(tx);
-                self.pending.clear();
+                // Changes that waited while it was restarting are its
+                // first: the values its editor already shows.
+                self.flush();
                 self.error = None;
                 self.place = Some(place);
             }
@@ -2180,7 +2196,7 @@ impl Engine {
         slot.place = None;
         if let Some(shared) = slot.shared.take() {
             slot.param_tx = None;
-            slot.pending.clear();
+            // What has not been delivered yet waits for the next processor.
             slot.restarting = true;
             retired.push(Retired {
                 shared,
@@ -2225,7 +2241,8 @@ impl Engine {
                 i += 1;
                 continue;
             };
-            let entry = self.retired.swap_remove(i);
+            let mut entry = self.retired.swap_remove(i);
+            let undelivered = SlotShared::take_undelivered(&mut entry.shared);
             match entry.instance {
                 Some(mut instance) => {
                     if let Some(processor) = processor {
@@ -2241,6 +2258,11 @@ impl Engine {
                     let slot = &mut chain.slots[si];
                     if let (Some(processor), Some(instance)) = (processor, slot.instance.as_mut()) {
                         instance.deactivate(processor);
+                    }
+                    // Changes the old processor never took go first, then
+                    // those sent while it restarted.
+                    for event in undelivered.into_iter().rev() {
+                        slot.pending.push_front(event);
                     }
                     slot.restarting = false;
                     if let (true, Some(config)) = (reactivate, self.config) {

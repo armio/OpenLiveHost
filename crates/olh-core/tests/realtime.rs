@@ -2,11 +2,12 @@
 //! even when a plugin can take only a few in one block.
 
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use olh_core::builtin::BuiltinLoader;
 use olh_core::plugin::{
-    ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginFormat,
+    ActivateConfig, EventKind, ParamInfo, PluginDescriptor, PluginError, PluginEvent, PluginFormat,
     PluginInstance, PluginLoader, PluginProcessor, ProcessContext,
 };
 use olh_core::{AudioConfig, Engine};
@@ -17,6 +18,7 @@ const PER_BLOCK: usize = 4;
 struct Narrow {
     descriptor: PluginDescriptor,
     seen: Arc<Mutex<Vec<Vec<u32>>>>,
+    restart: Arc<AtomicBool>,
 }
 
 struct NarrowProcessor {
@@ -51,6 +53,11 @@ impl PluginInstance for Narrow {
     fn load_state(&mut self, _: &[u8]) -> Result<(), PluginError> {
         Ok(())
     }
+    fn idle(&mut self, events: &mut Vec<PluginEvent>) {
+        if self.restart.swap(false, Ordering::SeqCst) {
+            events.push(PluginEvent::RestartRequested);
+        }
+    }
 }
 
 impl PluginProcessor for NarrowProcessor {
@@ -75,7 +82,7 @@ impl PluginProcessor for NarrowProcessor {
     }
 }
 
-struct Loader(Arc<Mutex<Vec<Vec<u32>>>>);
+struct Loader(Arc<Mutex<Vec<Vec<u32>>>>, Arc<AtomicBool>);
 
 impl PluginLoader for Loader {
     fn instantiate(
@@ -86,6 +93,7 @@ impl PluginLoader for Loader {
             return Ok(Box::new(Narrow {
                 descriptor: descriptor.clone(),
                 seen: self.0.clone(),
+                restart: self.1.clone(),
             }));
         }
         BuiltinLoader.instantiate(descriptor)
@@ -98,20 +106,9 @@ impl PluginLoader for Loader {
 #[test]
 fn parameter_changes_beyond_a_plugins_limit_wait_instead_of_being_lost() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let mut engine = Engine::new(Box::new(Loader(seen.clone())));
+    let mut engine = Engine::new(Box::new(Loader(seen.clone(), Arc::default())));
     let chain = engine.add_chain("Synth", 2);
-    let descriptor = PluginDescriptor {
-        format: PluginFormat::Clap,
-        id: "test.narrow".into(),
-        name: "Narrow".into(),
-        vendor: String::new(),
-        version: String::new(),
-        category: String::new(),
-        path: Default::default(),
-        is_instrument: false,
-        widths: None,
-        widens: None,
-    };
+    let descriptor = narrow();
     let slot = engine.add_plugin(chain, None, &descriptor).unwrap();
     let mut rt = engine
         .start(AudioConfig {
@@ -135,5 +132,57 @@ fn parameter_changes_beyond_a_plugins_limit_wait_instead_of_being_lost() {
     );
     let mut all: Vec<u32> = blocks.into_iter().flatten().collect();
     all.sort();
+    assert_eq!(all, (0..PARAMS).collect::<Vec<_>>());
+}
+
+fn narrow() -> PluginDescriptor {
+    PluginDescriptor {
+        format: PluginFormat::Clap,
+        id: "test.narrow".into(),
+        name: "Narrow".into(),
+        vendor: String::new(),
+        version: String::new(),
+        category: String::new(),
+        path: Default::default(),
+        is_instrument: false,
+        widths: None,
+        widens: None,
+    }
+}
+
+/// A plugin restarts (a sidechain connected by the same snapshot recall,
+/// or the plugin asks to) while parameter changes are still on their way
+/// to it: they reach it after the restart, rather than being lost while
+/// its editor shows them.
+#[test]
+fn parameter_changes_survive_a_plugin_restart() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let restart = Arc::new(AtomicBool::new(false));
+    let mut engine = Engine::new(Box::new(Loader(seen.clone(), restart.clone())));
+    let chain = engine.add_chain("Synth", 2);
+    let slot = engine.add_plugin(chain, None, &narrow()).unwrap();
+    let mut rt = engine
+        .start(AudioConfig {
+            sample_rate: 48_000.0,
+            max_block: 64,
+            inputs: 2,
+            outputs: 2,
+        })
+        .unwrap();
+    for id in 0..PARAMS {
+        engine.set_param(slot, id, 0.5).unwrap();
+    }
+    // It restarts before the audio thread has taken them.
+    restart.store(true, Ordering::SeqCst);
+    engine.idle();
+    for _ in 0..40 {
+        rt.begin_block(64);
+        rt.process_block();
+        engine.idle();
+    }
+    assert!(engine.slot(slot).unwrap().is_active());
+    let mut all: Vec<u32> = seen.lock().unwrap().iter().flatten().copied().collect();
+    all.sort();
+    all.dedup();
     assert_eq!(all, (0..PARAMS).collect::<Vec<_>>());
 }

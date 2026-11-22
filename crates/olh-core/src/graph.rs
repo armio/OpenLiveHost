@@ -252,6 +252,21 @@ impl SlotShared {
         Arc::get_mut(this).map(|shared| shared.rt.get_mut().processor.take())
     }
 
+    /// The parameter changes the audio thread had not taken yet, once it
+    /// has let go of the slot (empty before): for the slot's next
+    /// processor, so a restart does not lose them.
+    pub fn take_undelivered(this: &mut Arc<Self>) -> Vec<Event> {
+        let Some(shared) = Arc::get_mut(this) else {
+            return Vec::new();
+        };
+        let rt = shared.rt.get_mut();
+        let mut out = Vec::new();
+        while let Ok(event) = rt.params.pop() {
+            out.push(event);
+        }
+        out
+    }
+
     /// # Safety
     /// Must only be called by the thread processing this slot's chain in
     /// `block.graph` (see module documentation), and `key_sources` must be
