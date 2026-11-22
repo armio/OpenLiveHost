@@ -48,9 +48,11 @@ impl Engine {
         }
     }
 
-    /// Put the transport at a position, in quarter notes from zero.
+    /// Put the transport at a position, in quarter notes from zero (at
+    /// most [`MAX_BEATS`](crate::transport::MAX_BEATS)).
     pub fn seek(&mut self, beats: f64) {
-        let beats = beats.max(0.0);
+        // `max` also turns NaN into 0.
+        let beats = beats.max(0.0).min(crate::transport::MAX_BEATS);
         self.shared.seek.set(beats);
         // Without audio nothing takes it: show it there anyway.
         if self.link.is_none() {

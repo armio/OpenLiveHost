@@ -5,6 +5,11 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+/// The furthest the transport goes, in beats: weeks of music at any tempo.
+/// Positions are kept below it so that counting samples from it can never
+/// overflow.
+pub const MAX_BEATS: f64 = 10_000_000.0;
+
 /// A time signature: `numerator / denominator`.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeSignature {
@@ -53,9 +58,9 @@ impl TimeSignature {
         let sixteenth = ((in_bar - beat * beat_length) / 0.25).floor();
         format!(
             "{}.{}.{}",
-            bars as u64 + 1,
-            beat as u64 + 1,
-            sixteenth as u64 + 1
+            (bars as u64).saturating_add(1),
+            (beat as u64).saturating_add(1),
+            (sixteenth as u64).saturating_add(1)
         )
     }
 }

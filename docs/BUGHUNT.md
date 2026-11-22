@@ -157,6 +157,8 @@ a failing test before it was fixed.
 | BH-021 | S2 | VST3 took 256 MIDI events a block and dropped the newest, note-offs included (stuck notes). Now 1024, as many as the host sends. | review |
 | BH-022 | S3 | A NUL inside an OSC string corrupted the whole packet. | fuzz |
 | BH-023 | S3 | Additions on channel numbers and ids from a file overflowed (a panic in debug builds). | fuzz (debug build) |
+| BH-038 | S2 | A transport position beyond any show (seek to 10¹⁸ beats) overflowed the song-sample count on the audio thread: a panic in debug builds, a position jumping back to zero in release builds. Positions are held below ten million beats, and the count saturates. | fuzz (agent commands, debug build) |
+| BH-039 | S3 | Stepping the next cue by a huge number of steps, and showing a position near the largest number, overflowed. | fuzz (agent commands, debug build) |
 
 ### Open
 

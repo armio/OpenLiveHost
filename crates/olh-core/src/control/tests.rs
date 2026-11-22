@@ -592,3 +592,52 @@ fn the_guide_for_agents_lists_every_command() {
         "docs/AGENTS.md does not list: {missing:?}"
     );
 }
+
+/// Found by fuzzing agent commands (debug builds): numbers far past
+/// anything a show uses overflowed the position and the cue stepping, one
+/// of them on the audio thread.
+#[test]
+fn absurd_positions_and_steps_are_held_in_range() {
+    let (mut engine, mut host) = show();
+    run(
+        &mut engine,
+        &mut host,
+        json!({"command": "add_cue", "cue": {"type": "note"}}),
+    );
+    run(
+        &mut engine,
+        &mut host,
+        json!({"command": "add_cue", "cue": {"type": "note"}}),
+    );
+    let mut rt = engine
+        .start(AudioConfig {
+            sample_rate: 48_000.0,
+            max_block: 64,
+            inputs: 2,
+            outputs: 2,
+        })
+        .unwrap();
+    run(&mut engine, &mut host, json!({"command": "play"}));
+    for beats in [1e300, 9.223_372_036_854_776e18, f64::MAX] {
+        run(
+            &mut engine,
+            &mut host,
+            json!({"command": "seek", "beats": beats}),
+        );
+        for _ in 0..4 {
+            rt.begin_block(64);
+            rt.process_block();
+        }
+        let transport = run(&mut engine, &mut host, json!({"command": "get_transport"}));
+        assert!(transport["beats"].as_f64().unwrap() <= crate::transport::MAX_BEATS + 1.0);
+    }
+    for by in [isize::MAX, isize::MIN, 1] {
+        run(
+            &mut engine,
+            &mut host,
+            json!({"command": "step_cue", "by": by}),
+        );
+    }
+    let text = crate::transport::TimeSignature::default().position_text(f64::MAX);
+    assert!(!text.is_empty());
+}
