@@ -453,9 +453,15 @@ by `make_icon.py`, which also writes the window icon the executable embeds).
 The plist says what the app needs from macOS: why it uses the microphone
 (without that, macOS stops an app that opens an input), that it is a music
 app, and that only one copy runs, since two would fight over the audio
-interface. The bundle is signed ad hoc, for the Mac it was built on, and
-without the hardened runtime: library validation would refuse plugins
-signed by their own makers.
+interface. Built locally, the bundle is signed ad hoc, for the Mac it was
+built on, without the hardened runtime. A release (the Release workflow)
+is one binary for both architectures (`--universal`, joined with `lipo`),
+signed the same way, in a disk image (`make-dmg.sh`); people open it once
+with *Open Anyway*. With Developer ID secrets the workflow signs it with
+the Developer ID instead (`--sign`), under the hardened runtime with a
+plugin host's exceptions (`OpenLiveHost.entitlements`: other makers' code,
+JIT, audio input), and `notarize.sh` notarizes and staples the app, then
+the disk image. See [RELEASING.md](RELEASING.md).
 
 An app opened from the Finder has no terminal, so the log is also written
 to `~/Library/Logs/OpenLiveHost/OpenLiveHost.log` (`logging.rs`), each record
