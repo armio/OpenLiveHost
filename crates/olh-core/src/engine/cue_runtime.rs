@@ -9,11 +9,12 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use super::snapshot_runtime::{GainMove, SnapshotMoves};
 use super::{Engine, EngineError, EngineEvent};
 use crate::cues::{self, Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, Step};
 use crate::load::MarkerKind;
 use crate::midi::ControlTarget;
-use crate::session::{ChainId, CueId, CueListId, SlotId, SnapshotId};
+use crate::session::{ChainId, CueId, CueListId, SnapshotId};
 
 /// Where a list has got to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,17 +53,8 @@ enum FadeKind {
     },
     Snapshot {
         snapshot: SnapshotId,
-        gains: Vec<GainFade>,
-        params: Vec<(SlotId, u32, f64, f64)>,
+        moves: SnapshotMoves,
     },
-}
-
-/// A chain's input gain (when the snapshot has one) and output gain, from
-/// and to.
-struct GainFade {
-    chain: ChainId,
-    input: Option<(f32, f32)>,
-    output: (f32, f32),
 }
 
 /// The waits and fades going on.
@@ -557,12 +549,15 @@ impl Engine {
                 }
             }
             FadeKind::Tempo { from, to } => self.set_tempo(lerp(*from, *to, t)),
-            FadeKind::Snapshot { gains, params, .. } => {
-                for GainFade {
+            FadeKind::Snapshot { moves, .. } => {
+                if let Some((from, to)) = moves.tempo {
+                    self.set_tempo(lerp(from, to, t));
+                }
+                for GainMove {
                     chain,
                     input,
                     output: (from, to),
-                } in gains
+                } in &moves.gains
                 {
                     if let Some((a, b)) = input {
                         let _ = self
@@ -571,7 +566,7 @@ impl Engine {
                     let _ = self
                         .set_chain_output_gain_db(*chain, lerp(*from as f64, *to as f64, t) as f32);
                 }
-                for (slot, param, from, to) in params {
+                for (slot, param, from, to) in &moves.params {
                     let _ = self.set_param(*slot, *param, lerp(*from, *to, t));
                 }
             }
@@ -733,6 +728,10 @@ impl Engine {
     /// Start moving to a snapshot over `length`: what can fade (gains and
     /// parameters) glides there, what cannot (bypasses, mutes, MIDI) is set
     /// at once.
+    /// Recall a snapshot as its filter says, moving its gains, parameters
+    /// and tempo there over `length`; everything that cannot move
+    /// gradually (bypass, mutes, routing, a plugin's full state, which is
+    /// not loaded) changes at once.
     fn start_snapshot_fade(
         &mut self,
         step: CueId,
@@ -740,69 +739,15 @@ impl Engine {
         now: Instant,
         length: Duration,
     ) {
-        let Some(target) = self.snapshots.iter().find(|s| s.id == snapshot).cloned() else {
+        let Some(target) = self.snapshot(snapshot).cloned() else {
             return;
         };
-        let mut gains = Vec::new();
-        let mut params = Vec::new();
-        for cs in &target.chains {
-            let Ok(ci) = self.chain_index(cs.chain) else {
-                continue;
-            };
-            let chain = &self.chains[ci];
-            if !chain.snapshot_safe {
-                gains.push(GainFade {
-                    chain: cs.chain,
-                    input: cs.input_gain_db.map(|to| (chain.input_gain_db, to)),
-                    output: (chain.output_gain_db, cs.output_gain_db),
-                });
-                let _ = self.set_chain_mute(cs.chain, cs.mute);
-                if let Some(bypass) = cs.bypass {
-                    let _ = self.set_chain_bypass(cs.chain, bypass);
-                }
-                if let Some(mute) = cs.midi_mute {
-                    let _ = self.set_chain_midi_mute(cs.chain, mute);
-                }
-            }
-            for ss in &cs.slots {
-                let Ok((ci, si)) = self.slot_pos(ss.slot) else {
-                    continue;
-                };
-                if self.chains[ci].snapshot_safe || self.chains[ci].slots[si].snapshot_safe {
-                    continue;
-                }
-                let _ = self.set_bypass(ss.slot, ss.bypass);
-                if let Some(mute) = ss.midi_mute {
-                    let _ = self.set_slot_midi_mute(ss.slot, mute);
-                }
-                for &crate::session::ParamValue(param, to) in &ss.params {
-                    let from = self.param_value(ss.slot, param).unwrap_or(to);
-                    if (from - to).abs() > 1e-7 {
-                        params.push((ss.slot, param, from, to));
-                    }
-                }
-            }
-        }
-        if let Some(routes) = target.midi_routes {
-            self.begin_batch();
-            for route in routes {
-                if self.midi_route(route.id).is_some() {
-                    let _ = self.update_midi_route(route);
-                }
-            }
-            self.end_batch();
-        }
-        // A fade moves parameters, whatever the recall mode: a plugin's
-        // full state cannot move gradually.
+        let moves = self.apply_snapshot(&target, true);
         self.player.fades.push(Fade {
             step,
             start: now,
             length,
-            kind: FadeKind::Snapshot {
-                snapshot,
-                gains,
-                params,
-            },
+            kind: FadeKind::Snapshot { snapshot, moves },
         });
     }
 }

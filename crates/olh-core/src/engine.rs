@@ -28,13 +28,14 @@ use crate::plugin::{
     PluginEvent, PluginInstance, PluginLoader, Widths,
 };
 use crate::session::{
-    Blob, ChainId, ChainSnapshot, ChainState, CueId, CueListId, Dest, MidiRouteId, ParamValue,
-    RecallMode, Route, Session, SlotId, SlotSnapshot, SlotState, Snapshot, SnapshotId, Source,
-    SESSION_VERSION,
+    Blob, ChainId, ChainState, CueId, CueListId, Dest, MidiRouteId, RecallMode, Route, Session,
+    SlotId, SlotState, Snapshot, SnapshotFolderId, SnapshotId, Source, SESSION_VERSION,
 };
+use crate::snapshots::{SnapshotFilter, SnapshotFolder, SnapshotOptions};
 use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, AtomicF32};
 
 mod cue_runtime;
+mod snapshot_runtime;
 pub use cue_runtime::Clock;
 
 /// Widest chain the engine supports.
@@ -52,6 +53,8 @@ pub enum EngineError {
     NoSuchSlot(SlotId),
     #[error("snapshot {0} does not exist")]
     NoSuchSnapshot(SnapshotId),
+    #[error("snapshot folder {0} does not exist")]
+    NoSuchSnapshotFolder(SnapshotFolderId),
     #[error("cue does not exist")]
     NoSuchCue,
     #[error("cue list {0} does not exist")]
@@ -709,6 +712,10 @@ pub struct Engine {
     chains: Vec<Chain>,
     routes: Vec<Route>,
     snapshots: Vec<Snapshot>,
+    snapshot_folders: Vec<SnapshotFolder>,
+    /// The filter new snapshots start with.
+    default_snapshot_filter: SnapshotFilter,
+    snapshot_options: SnapshotOptions,
     cue_lists: Vec<CueList>,
     /// The list GO, the keyboard and MIDI controls act on.
     armed_list: Option<CueListId>,
@@ -759,6 +766,9 @@ impl Engine {
             chains: Vec::new(),
             routes: Vec::new(),
             snapshots: Vec::new(),
+            snapshot_folders: Vec::new(),
+            default_snapshot_filter: SnapshotFilter::default(),
+            snapshot_options: SnapshotOptions::default(),
             cue_lists: Vec::new(),
             armed_list: None,
             cue_state: HashMap::new(),
@@ -1228,6 +1238,7 @@ impl Engine {
             | ControlTarget::Param { slot, .. } => !slot_ids.contains(&slot),
             _ => true,
         });
+        self.tidy_snapshot_filters();
         self.modified = true;
         self.commit();
         Ok(())
@@ -1569,6 +1580,7 @@ impl Engine {
         let width = chain.width_at(index);
         chain.slots[index].probe_sidechain(width);
         self.settle_chain(ci);
+        self.file_new_plugin(id);
         self.modified = true;
         self.commit();
         Ok(id)
@@ -1652,6 +1664,7 @@ impl Engine {
                     | ControlTarget::Param { slot, .. } if slot == id
             )
         });
+        self.tidy_snapshot_filters();
         self.modified = true;
         self.commit();
         Ok(())
@@ -1782,6 +1795,7 @@ impl Engine {
             }
         }
         self.settle_chain(to_ci);
+        self.file_new_plugin(copy);
         self.modified = true;
         self.commit_needed = true;
         self.end_batch();
@@ -2777,232 +2791,6 @@ impl Engine {
         }
     }
 
-    // --- snapshots and cues ---------------------------------------------------
-
-    pub fn snapshots(&self) -> &[Snapshot] {
-        &self.snapshots
-    }
-
-    fn capture(&mut self) -> Vec<ChainSnapshot> {
-        self.chains
-            .iter_mut()
-            .map(|chain| ChainSnapshot {
-                chain: chain.id,
-                input_gain_db: Some(chain.input_gain_db),
-                output_gain_db: chain.output_gain_db,
-                mute: chain.mute,
-                bypass: Some(chain.bypass),
-                midi_mute: Some(chain.midi_mute),
-                slots: chain
-                    .slots
-                    .iter_mut()
-                    .filter_map(|slot| {
-                        let instance = slot.instance.as_mut()?;
-                        let params = instance
-                            .params()
-                            .iter()
-                            .filter(|p| p.is_recallable())
-                            .filter_map(|p| instance.param_value(p.id).map(|v| ParamValue(p.id, v)))
-                            .collect();
-                        Some(SlotSnapshot {
-                            slot: slot.id,
-                            bypass: slot.bypass,
-                            midi_mute: Some(slot.midi_mute),
-                            params,
-                            state: instance.save_state().ok().map(Blob),
-                        })
-                    })
-                    .collect(),
-            })
-            .collect()
-    }
-
-    /// Store the current state of every chain and plugin as a new snapshot.
-    pub fn capture_snapshot(&mut self, name: impl Into<String>) -> SnapshotId {
-        let id = SnapshotId(self.alloc_id());
-        let chains = self.capture();
-        self.snapshots.push(Snapshot {
-            id,
-            name: name.into(),
-            chains,
-            midi_routes: Some(self.midi_routes.clone()),
-        });
-        self.modified = true;
-        id
-    }
-
-    /// Overwrite an existing snapshot with the current state.
-    pub fn update_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
-        let chains = self.capture();
-        let routes = self.midi_routes.clone();
-        let snapshot = self
-            .snapshots
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or(EngineError::NoSuchSnapshot(id))?;
-        snapshot.chains = chains;
-        snapshot.midi_routes = Some(routes);
-        self.modified = true;
-        Ok(())
-    }
-
-    pub fn rename_snapshot(
-        &mut self,
-        id: SnapshotId,
-        name: impl Into<String>,
-    ) -> Result<(), EngineError> {
-        let snapshot = self
-            .snapshots
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or(EngineError::NoSuchSnapshot(id))?;
-        snapshot.name = name.into();
-        self.modified = true;
-        Ok(())
-    }
-
-    pub fn delete_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
-        let index = self
-            .snapshots
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or(EngineError::NoSuchSnapshot(id))?;
-        self.snapshots.remove(index);
-        if self.last_recalled == Some(id) {
-            self.last_recalled = None;
-        }
-        // Cues that recalled it stay, recalling nothing.
-        fn forget(cues: &mut [Cue], id: SnapshotId) {
-            for cue in cues {
-                match &mut cue.action {
-                    CueAction::Snapshot { snapshot } if *snapshot == Some(id) => *snapshot = None,
-                    CueAction::Group { cues, .. } => forget(cues, id),
-                    _ => {}
-                }
-            }
-        }
-        for list in &mut self.cue_lists {
-            forget(&mut list.cues, id);
-        }
-        self.mappings
-            .retain(|m| m.target != ControlTarget::RecallSnapshot { snapshot: id });
-        self.commit();
-        self.modified = true;
-        Ok(())
-    }
-
-    /// Apply a snapshot. Chains and plugins marked snapshot-safe, and those
-    /// added after the snapshot was taken, are left alone.
-    pub fn recall_snapshot(&mut self, id: SnapshotId) -> Result<(), EngineError> {
-        self.recall(id, true)
-    }
-
-    /// Recall a snapshot; `mark` puts it on the load timeline (a cue that
-    /// recalls a snapshot is marked as the cue instead).
-    fn recall(&mut self, id: SnapshotId, mark: bool) -> Result<(), EngineError> {
-        let snapshot = self
-            .snapshots
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
-            .ok_or(EngineError::NoSuchSnapshot(id))?;
-        if mark {
-            self.load_history
-                .mark(MarkerKind::Snapshot, format!("Snapshot: {}", snapshot.name));
-        }
-
-        for cs in &snapshot.chains {
-            if let Ok(ci) = self.chain_index(cs.chain) {
-                if !self.chains[ci].snapshot_safe {
-                    if let Some(input) = cs.input_gain_db {
-                        let _ = self.set_chain_input_gain_db(cs.chain, input);
-                    }
-                    let _ = self.set_chain_output_gain_db(cs.chain, cs.output_gain_db);
-                    let _ = self.set_chain_mute(cs.chain, cs.mute);
-                    if let Some(bypass) = cs.bypass {
-                        let _ = self.set_chain_bypass(cs.chain, bypass);
-                    }
-                    if let Some(mute) = cs.midi_mute {
-                        let _ = self.set_chain_midi_mute(cs.chain, mute);
-                    }
-                }
-            }
-            for ss in &cs.slots {
-                // Plugins may have been moved to another chain since.
-                let Ok((ci, si)) = self.slot_pos(ss.slot) else {
-                    continue;
-                };
-                if self.chains[ci].snapshot_safe || self.chains[ci].slots[si].snapshot_safe {
-                    continue;
-                }
-                let _ = self.set_bypass(ss.slot, ss.bypass);
-                if let Some(mute) = ss.midi_mute {
-                    let _ = self.set_slot_midi_mute(ss.slot, mute);
-                }
-                let mode = self.recall_mode;
-                let slot = &mut self.chains[ci].slots[si];
-                let Some(instance) = slot.instance.as_mut() else {
-                    continue;
-                };
-                match (mode, &ss.state) {
-                    (RecallMode::FullState, Some(state)) => {
-                        if let Err(err) = instance.load_state(&state.0) {
-                            self.events.push(EngineEvent::Error(format!(
-                                "{}: could not restore state: {err}",
-                                slot.descriptor.name
-                            )));
-                        }
-                    }
-                    _ => {
-                        let mut changes = Vec::new();
-                        for &ParamValue(param, value) in &ss.params {
-                            // Only send what actually changes.
-                            let unchanged = instance
-                                .param_value(param)
-                                .is_some_and(|current| (current - value).abs() < 1e-7);
-                            if !unchanged {
-                                instance.param_changed_by_host(param, value);
-                                changes.push(Event::param(param, value));
-                            }
-                        }
-                        for event in changes {
-                            slot.send(event);
-                        }
-                    }
-                }
-                self.events
-                    .push(EngineEvent::ParamsChanged { slot: ss.slot });
-            }
-        }
-        // MIDI routes that still exist go back to how they were, unless
-        // the plugin they play is kept out of recall. One graph for all.
-        if let Some(routes) = snapshot.midi_routes {
-            self.begin_batch();
-            for route in routes {
-                let safe = route.to.slot().is_some_and(|slot| {
-                    self.slot_pos(slot).is_ok_and(|(ci, si)| {
-                        self.chains[ci].snapshot_safe || self.chains[ci].slots[si].snapshot_safe
-                    })
-                });
-                if !safe && self.midi_route(route.id).is_some() {
-                    let _ = self.update_midi_route(route);
-                }
-            }
-            self.end_batch();
-        }
-        self.modified = true;
-        self.last_recalled = Some(id);
-        self.events
-            .push(EngineEvent::SnapshotRecalled { snapshot: id });
-        Ok(())
-    }
-
-    /// The snapshot that was recalled last, whether from the list, a cue or
-    /// a MIDI control. What is heard may have been changed since.
-    pub fn last_recalled_snapshot(&self) -> Option<SnapshotId> {
-        self.last_recalled
-    }
-
     // --- MIDI routing ---------------------------------------------------------
 
     /// Where MIDI from the input ports enters the engine. Give each port's
@@ -3412,6 +3200,21 @@ impl Engine {
                     self.recall_snapshot(snapshot)?;
                 }
             }
+            ControlTarget::NextSnapshot => {
+                if midi::fires(value) {
+                    self.recall_next_snapshot();
+                }
+            }
+            ControlTarget::PreviousSnapshot => {
+                if midi::fires(value) {
+                    self.recall_previous_snapshot();
+                }
+            }
+            ControlTarget::UpdateSnapshot => {
+                if midi::fires(value) {
+                    self.update_last_snapshot();
+                }
+            }
             ControlTarget::GoCue { cue } => {
                 if midi::fires(value) {
                     self.fire_cue(cue)?;
@@ -3520,6 +3323,9 @@ impl Engine {
             chains,
             routes: self.routes.clone(),
             snapshots: self.snapshots.clone(),
+            snapshot_folders: self.snapshot_folders.clone(),
+            default_snapshot_filter: self.default_snapshot_filter.clone(),
+            snapshot_options: self.snapshot_options,
             cues: Vec::new(),
             cue_lists: self.cue_lists.clone(),
             armed_cue_list: self.armed_list,
@@ -3737,6 +3543,9 @@ impl Engine {
             self.midi_routes.push(route);
         }
         self.sync_sidechains();
+        for slot in slots.into_values() {
+            self.file_new_plugin(slot);
+        }
         self.modified = true;
         self.commit_needed = true;
         self.end_batch();
@@ -3828,6 +3637,10 @@ impl Engine {
         }
         self.midi_port_labels = session.midi_port_labels;
         self.snapshots = session.snapshots;
+        self.snapshot_folders = session.snapshot_folders;
+        crate::snapshots::group_snapshots(&mut self.snapshots, &self.snapshot_folders);
+        self.default_snapshot_filter = session.default_snapshot_filter;
+        self.snapshot_options = session.snapshot_options;
         self.cue_lists = session
             .cue_lists
             .into_iter()

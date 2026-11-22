@@ -14,6 +14,7 @@ use crate::cues::CueList;
 use crate::midi::MidiMapping;
 use crate::midi_route::MidiRoute;
 use crate::plugin::PluginDescriptor;
+use crate::snapshots::{SnapshotFilter, SnapshotFolder, SnapshotOptions};
 
 /// Current session file format version. 3: cue lists.
 pub const SESSION_VERSION: u32 = 3;
@@ -25,6 +26,7 @@ macro_rules! id_type {
         $(#[$meta])*
         #[derive(
             Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug,
+            Default,
         )]
         #[serde(transparent)]
         pub struct $name(pub u64);
@@ -60,6 +62,10 @@ id_type!(
 id_type!(
     /// Identifies a cue list within a session.
     CueListId
+);
+id_type!(
+    /// Identifies a folder of snapshots within a session.
+    SnapshotFolderId
 );
 
 /// Opaque binary data, serialized as base64.
@@ -211,6 +217,9 @@ pub struct SlotSnapshot {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ChainSnapshot {
     pub chain: ChainId,
+    /// Absent in snapshots taken before they stored chain names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Absent in snapshots taken before chains had an input gain; recalling
     /// one of those leaves the input gain alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,21 +235,40 @@ pub struct ChainSnapshot {
     /// Absent in snapshots taken before MIDI mute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midi_mute: Option<bool>,
+    /// Its plugins, in their order.
     #[serde(default)]
     pub slots: Vec<SlotSnapshot>,
 }
 
-/// A global snapshot: the recallable state of every chain and plugin.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// A global snapshot: the recallable state of every chain and plugin, the
+/// routing and the tempo. What it stores and what a recall puts back are
+/// two things: its filter says what is left alone.
+///
+/// Parts absent in a snapshot were not stored when it was taken (older
+/// versions stored less), and a recall leaves them alone.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Snapshot {
     pub id: SnapshotId,
     pub name: String,
+    /// The folder it is in, in the snapshot list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<SnapshotFolderId>,
+    /// What a recall leaves alone.
+    #[serde(default, skip_serializing_if = "SnapshotFilter::is_empty")]
+    pub filter: SnapshotFilter,
     #[serde(default)]
     pub chains: Vec<ChainSnapshot>,
-    /// The MIDI routes as they were. Absent in snapshots taken before MIDI
-    /// routes; recalling one of those leaves the routes alone.
+    /// The order of the chains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_order: Option<Vec<ChainId>>,
+    /// The audio patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<Route>>,
+    /// The MIDI routes as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub midi_routes: Option<Vec<MidiRoute>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo_bpm: Option<f64>,
 }
 
 /// An entry in the single cue list of sessions from before cue lists
@@ -294,8 +322,18 @@ pub struct Session {
     pub chains: Vec<ChainState>,
     #[serde(default)]
     pub routes: Vec<Route>,
+    /// Global snapshots, in the order of the list; a folder's snapshots are
+    /// next to each other.
     #[serde(default)]
     pub snapshots: Vec<Snapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_folders: Vec<SnapshotFolder>,
+    /// The filter new snapshots start with.
+    #[serde(default, skip_serializing_if = "SnapshotFilter::is_empty")]
+    pub default_snapshot_filter: SnapshotFilter,
+    /// What snapshots do with plugins added after they were taken.
+    #[serde(default, skip_serializing_if = "SnapshotOptions::is_default")]
+    pub snapshot_options: SnapshotOptions,
     /// The one cue list of format 2 sessions; see [`LegacyCue`].
     #[serde(default, skip_serializing)]
     pub cues: Vec<LegacyCue>,
@@ -329,6 +367,9 @@ impl Default for Session {
             chains: Vec::new(),
             routes: Vec::new(),
             snapshots: Vec::new(),
+            snapshot_folders: Vec::new(),
+            default_snapshot_filter: SnapshotFilter::default(),
+            snapshot_options: SnapshotOptions::default(),
             cues: Vec::new(),
             cue_lists: Vec::new(),
             armed_cue_list: None,
@@ -395,6 +436,9 @@ impl Session {
         }
         for snapshot in &self.snapshots {
             max = max.max(snapshot.id.0);
+        }
+        for folder in &self.snapshot_folders {
+            max = max.max(folder.id.0);
         }
         for cue in &self.cues {
             max = max.max(cue.id.0);
@@ -498,9 +542,19 @@ mod tests {
             snapshots: vec![Snapshot {
                 id: SnapshotId(3),
                 name: "Verse".into(),
+                folder: Some(SnapshotFolderId(8)),
+                filter: SnapshotFilter {
+                    skip: vec![crate::snapshots::SnapshotPart::Tempo],
+                    skip_chains: vec![],
+                    skip_plugins: vec![SlotId(2)],
+                },
+                chain_order: Some(vec![ChainId(1)]),
+                routes: Some(vec![]),
+                tempo_bpm: Some(96.0),
                 midi_routes: None,
                 chains: vec![ChainSnapshot {
                     chain: ChainId(1),
+                    name: Some("Vox".into()),
                     input_gain_db: Some(6.0),
                     output_gain_db: -3.0,
                     mute: false,
@@ -535,7 +589,20 @@ mod tests {
                 )],
             }],
             armed_cue_list: Some(CueListId(5)),
-            next_id: 7,
+            snapshot_folders: vec![SnapshotFolder {
+                id: SnapshotFolderId(8),
+                name: "Act 1".into(),
+                collapsed: true,
+            }],
+            default_snapshot_filter: SnapshotFilter {
+                skip: vec![crate::snapshots::SnapshotPart::Gains],
+                ..Default::default()
+            },
+            snapshot_options: SnapshotOptions {
+                unknown_plugins: crate::snapshots::UnknownPlugins::Bypass,
+                new_plugins: crate::snapshots::NewPluginFilter::SameAsChain,
+            },
+            next_id: 9,
             ..Session::default()
         };
         let json = session.to_json().unwrap();
@@ -543,8 +610,8 @@ mod tests {
         assert!(json.contains("\"sidechain\""), "{json}");
         let back = Session::from_json(&json).unwrap();
         assert_eq!(back, session);
-        // The cue list (5) and the cue in its group (6).
-        assert_eq!(back.max_id(), 6);
+        // The snapshot folder (8).
+        assert_eq!(back.max_id(), 8);
     }
 
     #[test]

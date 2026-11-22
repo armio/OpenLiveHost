@@ -90,12 +90,13 @@ further
 
 ### Phase 4 · Snapshots
 
-- [ ] A recall filter on every snapshot (what is recalled: bypass and processing, plugin settings, routing, gains, mutes, MIDI, chain settings, controller map, workspace, view set, tempo, plugin chunks), and per chain and plugin; a default filter for new snapshots
-- [ ] Snapshots store routing, MIDI routes, chain names and order, and tempo too
-- [ ] What happens to plugins added after a snapshot: left as they are or bypassed; filtered in old snapshots or not
-- [ ] Fades between snapshots (parameters, gains), from cues
-- [ ] Reorder, folders, recall next and previous, update the last recalled
-- [ ] The active snapshot's name in the header
+- [x] A recall filter on every snapshot (bypass and mute, plugin settings, plugin full state, gains, audio routing, MIDI routes, MIDI mute, chain names, order, tempo), and per chain and plugin; a default filter for new snapshots
+- [ ] Filter items that come with later phases: controller map (7), view set and workspace (12)
+- [x] Snapshots store routing, MIDI routes, chain names and order, and tempo too
+- [x] What happens to plugins added after a snapshot: left as they are or bypassed; filtered in old snapshots or not
+- [x] Fades between snapshots (parameters, gains, tempo), from cues, keeping to the filter
+- [x] Reorder, folders, recall next and previous, update the last recalled (buttons, keyboard and MIDI)
+- [x] The active snapshot's name in the header
 
 ### Phase 5 · Plugin snapshots, presets and settings
 

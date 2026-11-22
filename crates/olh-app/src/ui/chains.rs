@@ -134,7 +134,7 @@ pub fn chains_panel(
     let refusal = drop_refusal(&carried, state.drop_target, chains, copying);
     drag::ghost(
         ui.ctx(),
-        &carried,
+        carried.name(),
         copying,
         refusal.as_ref().map(|r| r.reason.as_str()),
     );

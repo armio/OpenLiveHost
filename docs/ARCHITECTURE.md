@@ -424,6 +424,39 @@ start (`raise_open_file_limit`), since a show loads plugins too.
 
 The engine, sessions, snapshots and the interface need no changes.
 
+## Snapshots
+
+A snapshot (`session::Snapshot`) stores everything it can: every chain
+and plugin (a plugin missing on this computer too, with the state it
+keeps), the order of the chains, the audio patch, the MIDI routes and the
+tempo. What a recall puts back is its filter's business
+(`snapshots::SnapshotFilter`): parts of the show left out, and chains and
+plugins left out one by one. A chain left out keeps its own settings and
+the routing into and out of it; its plugins are filtered each on their
+own, so a chain can be left alone while one of its plugins is recalled.
+Snapshot-safe chains and plugins are left out of every recall, whatever
+the filter.
+
+One function puts a snapshot back (`Engine::apply_snapshot`, in
+`engine/snapshot_runtime.rs`), for a recall and for a cue that fades one:
+with a fade, gains, parameters and the tempo are handed back from and to
+for the cue to move, and a plugin's full state is never loaded, since it
+cannot move gradually. The whole recall is one batch, so the audio thread
+gets one new graph however much changes. Order comes back around what the
+snapshot does not know or leaves alone (`snapshots::restore_order`): a
+plugin added since keeps its place, and a plugin that cannot run at a place
+(the widths of a mono-in chain) stays where it is. Audio routing comes back
+connection by connection, each checked as if it were made by hand, so a
+connection that would now make a loop is dropped rather than recalled.
+
+Snapshots taken by older versions stored less; what they did not store
+(names, order, routing, tempo) is absent and left alone.
+
+Folders are a property of each snapshot; the list keeps a folder's
+snapshots next to each other (`snapshots::group_snapshots`, run on every
+load), so the list as stored is the list as shown, and recalling the next
+snapshot walks it in that order.
+
 ## Cue lists
 
 A cue list (`cues::CueList`) is plain data: cues, most of them groups of

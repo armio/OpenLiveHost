@@ -983,6 +983,9 @@ pub fn target_label(target: ControlTarget, engine: &Engine) -> String {
                 .map_or("(removed)".to_string(), |(_, c)| c.title());
             format!("fire cue “{name}”")
         }
+        ControlTarget::NextSnapshot => "next snapshot".to_string(),
+        ControlTarget::PreviousSnapshot => "previous snapshot".to_string(),
+        ControlTarget::UpdateSnapshot => "update the last snapshot".to_string(),
         ControlTarget::NextCue => "GO".to_string(),
         ControlTarget::PreviousCue => "Back".to_string(),
         ControlTarget::CueStepUp => "cue step up".to_string(),

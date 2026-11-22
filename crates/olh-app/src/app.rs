@@ -388,6 +388,18 @@ impl App {
         let verse = engine.capture_snapshot("Verse");
         let _ = engine.set_chain_output_gain_db(verb, -4.0);
         let chorus = engine.capture_snapshot("Chorus");
+        // The chorus keeps whatever tempo is set; the second song's
+        // snapshots are in a folder of their own.
+        let mut keep_tempo = olh_core::SnapshotFilter::default();
+        keep_tempo.set_part(olh_core::SnapshotPart::Tempo, false);
+        let _ = engine.set_snapshot_filter(chorus, keep_tempo);
+        let _ = engine.set_chain_output_gain_db(verb, -8.0);
+        let ballad = engine.capture_snapshot("Ballad");
+        let _ = engine.set_chain_output_gain_db(keys, -3.0);
+        let outro = engine.capture_snapshot("Outro");
+        let song_2 = engine.add_snapshot_folder("Song 2");
+        let _ = engine.move_snapshot(ballad, Some(song_2), 0);
+        let _ = engine.move_snapshot(outro, Some(song_2), 1);
         let _ = engine.recall_snapshot(verse);
         engine.add_snapshot_cue("Song 1 · verse", Some(verse));
         engine.add_snapshot_cue("Song 1 · chorus", Some(chorus));
@@ -671,6 +683,60 @@ impl App {
                 self.engine.set_recall_mode(mode);
                 Ok(None)
             }
+            Action::RecallNextSnapshot | Action::RecallPreviousSnapshot => {
+                let recalled = if matches!(action, Action::RecallNextSnapshot) {
+                    self.engine.recall_next_snapshot()
+                } else {
+                    self.engine.recall_previous_snapshot()
+                };
+                Ok(recalled.and_then(|id| {
+                    self.state.selected_snapshot = Some(id);
+                    self.engine
+                        .snapshot(id)
+                        .map(|s| format!("Recalled snapshot “{}”", s.name))
+                }))
+            }
+            Action::UpdateLastSnapshot => Ok(Some(match self.engine.update_last_snapshot() {
+                Some(id) => format!(
+                    "Updated snapshot “{}”",
+                    self.engine.snapshot(id).map_or("", |s| s.name.as_str())
+                ),
+                None => "No snapshot has been recalled to update".to_string(),
+            })),
+            Action::SetSnapshotFilter(id, filter) => {
+                done(self.engine.set_snapshot_filter(id, filter))
+            }
+            Action::SetDefaultSnapshotFilter(filter) => {
+                self.engine.set_default_snapshot_filter(filter);
+                Ok(Some("New snapshots start with this filter".into()))
+            }
+            Action::SetSnapshotOptions(options) => {
+                self.engine.set_snapshot_options(options);
+                Ok(None)
+            }
+            Action::MoveSnapshot(id, folder, index) => {
+                done(self.engine.move_snapshot(id, folder, index))
+            }
+            Action::MoveSnapshotFolder(id, index) => {
+                done(self.engine.move_snapshot_folder(id, index))
+            }
+            Action::AddSnapshotFolder(snapshot) => {
+                let name = format!("Folder {}", self.engine.snapshot_folders().len() + 1);
+                let folder = self.engine.add_snapshot_folder(name.clone());
+                if let Some(id) = snapshot {
+                    let _ = self.engine.move_snapshot(id, Some(folder), 0);
+                }
+                // Named straight away.
+                self.state.renaming_folder = Some((folder, name));
+                Ok(None)
+            }
+            Action::RenameSnapshotFolder(id, name) => {
+                done(self.engine.rename_snapshot_folder(id, name))
+            }
+            Action::SetSnapshotFolderCollapsed(id, collapsed) => {
+                done(self.engine.set_snapshot_folder_collapsed(id, collapsed))
+            }
+            Action::RemoveSnapshotFolder(id) => done(self.engine.remove_snapshot_folder(id)),
 
             Action::AddCue(name, snapshot) => {
                 self.engine.add_snapshot_cue(name, snapshot);
@@ -1443,6 +1509,17 @@ impl App {
         if option(Key::Home) {
             actions.push(Action::GoToTop);
         }
+        // Snapshots: ⌘] and ⌘[ recall the next and the one before, ⌘U
+        // updates the one recalled last.
+        if pressed(Key::CloseBracket) {
+            actions.push(Action::RecallNextSnapshot);
+        }
+        if pressed(Key::OpenBracket) {
+            actions.push(Action::RecallPreviousSnapshot);
+        }
+        if pressed(Key::U) {
+            actions.push(Action::UpdateLastSnapshot);
+        }
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
@@ -1635,6 +1712,11 @@ impl eframe::App for App {
             learning: learning.clone(),
             midi_ports: midi_ports.len(),
             latency_compensation: self.engine.latency_compensation(),
+            snapshot: self
+                .engine
+                .last_recalled_snapshot()
+                .and_then(|id| self.engine.snapshot(id))
+                .map(|s| (s.id, s.name.clone())),
         };
 
         // Every panel is ground with cards on it; the cards carry the edges.
@@ -1753,8 +1835,12 @@ impl eframe::App for App {
                         })
                     })
                     .collect();
+                let items = self.engine.snapshot_items();
                 let show = ShowInfo {
                     snapshots: self.engine.snapshots(),
+                    items: &items,
+                    folders: self.engine.snapshot_folders(),
+                    options: self.engine.snapshot_options(),
                     cue_list: list.map(|l| l.name.as_str()),
                     cues: &cues,
                     next_cue: armed.and_then(|id| self.engine.next_cue(id)),
@@ -1808,6 +1894,34 @@ impl eframe::App for App {
             .map(|m| (*m, windows::target_label(m.target, &self.engine)))
             .collect();
         windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+        if self.state.snapshot_filter.is_some() {
+            let chains = self
+                .engine
+                .chains()
+                .iter()
+                .map(|chain| ui::snapshot_filter::FilterChain {
+                    id: chain.id(),
+                    name: chain.name().to_string(),
+                    safe: chain.snapshot_safe(),
+                    plugins: chain
+                        .slots()
+                        .iter()
+                        .map(|slot| ui::snapshot_filter::FilterPlugin {
+                            id: slot.id(),
+                            name: slot.descriptor().name.clone(),
+                            safe: slot.snapshot_safe(),
+                        })
+                        .collect(),
+                })
+                .collect();
+            let info = ui::snapshot_filter::FilterInfo {
+                snapshots: self.engine.snapshots(),
+                default_filter: self.engine.default_snapshot_filter(),
+                chains,
+                recall_mode: self.engine.recall_mode(),
+            };
+            ui::snapshot_filter::filter_window(&ctx, &info, &mut self.state, &mut actions);
+        }
         if self.state.show_cue_lists {
             let outputs = self.midi_out.port_names();
             let info = cue_info(&self.engine, &outputs);

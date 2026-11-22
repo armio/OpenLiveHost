@@ -524,6 +524,10 @@ pub enum Icon {
     Search,
     /// A small arrow pointing down: this opens a list.
     Chevron,
+    /// Small arrows pointing left and right: the one before, the one after;
+    /// pointing right, also a folder that is closed.
+    Left,
+    Right,
     /// An arrow bending into a line: a signal that comes in from the side.
     Sidechain,
 }
@@ -556,6 +560,13 @@ pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color
             let tip = center + egui::vec2(0.0, 2.0);
             painter.line_segment([tip - egui::vec2(4.0, 4.0), tip], stroke);
             painter.line_segment([tip + egui::vec2(4.0, -4.0), tip], stroke);
+        }
+        Icon::Left | Icon::Right => {
+            let dx = if icon == Icon::Left { -2.0 } else { 2.0 };
+            let tip = center + egui::vec2(dx, 0.0);
+            let back = egui::vec2(-dx * 2.0, 4.0);
+            painter.line_segment([tip + back, tip], stroke);
+            painter.line_segment([tip + egui::vec2(back.x, -back.y), tip], stroke);
         }
         Icon::Sidechain => {
             // Down, then across into the plugin.

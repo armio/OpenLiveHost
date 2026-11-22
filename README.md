@@ -70,10 +70,21 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   looked at only takes its scanner down: it is reported by name, the rest
   are looked at by a fresh scanner, and what was found is saved as it comes
   in.
-- **Snapshots** — store and recall the parameters of every plugin plus
-  gains, mutes and bypasses. Recall is by parameter (glitch-free, the
-  default) or by full plugin state. Any chain or plugin can be made
-  snapshot-safe.
+- **Snapshots** — store everything: the settings of every plugin, gains,
+  mutes, bypasses, MIDI mutes, the audio patch, the MIDI routes, chain names,
+  the order of chains and plugins, and the tempo. Each snapshot has a
+  **recall filter** that says what of that it puts back: parts of the show
+  (bypass and mute, plugin settings, plugin full state, gains, audio
+  routing, MIDI routes, MIDI mute, chain names, order, tempo), and chains
+  and plugins one by one. New snapshots start with a default filter. Recall
+  is by parameter (glitch-free, the default) or by full plugin state; any
+  chain or plugin can be made snapshot-safe, which no recall touches.
+  Plugins added after a snapshot was taken can be left as they are or
+  bypassed when it is recalled, and filtered in the snapshots there are or
+  not. Snapshots can be dragged into order and into folders; **‹** and
+  **›** (⌘[ and ⌘]) recall the one before and after, ⌘U updates the one
+  recalled last, all of it MIDI-learnable too, and the header says which
+  snapshot the show is on.
 - **Cue lists** — the show as a running order, theatre style, with a big
   GO button. As many lists as needed, one armed. A cue is usually a group:
   firing it fires the cues in it, each after its own wait, and a cue with a
@@ -261,7 +272,9 @@ Notes for macOS:
    controls leave the copy alone until they are told about it.
 7. Set things up for a song, type a name under *Snapshots* and press
    **Store**. Select a snapshot and press **Recall**; a green light marks the
-   one recalled last.
+   one recalled last, and the header names it. *Recall filter…* in its `⋯`
+   menu chooses what it puts back; *Move to folder* (or a drag onto a folder)
+   files it.
 8. Open a snapshot's `⋯` menu → *Add to cue list*, then step through the show
    with **GO**. The button says which cue it is about to fire.
 9. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,

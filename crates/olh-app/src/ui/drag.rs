@@ -36,7 +36,7 @@ pub enum Carried {
 }
 
 impl Carried {
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         match self {
             Carried::Chain { name, .. } | Carried::Plugin { name, .. } => name,
         }
@@ -53,8 +53,9 @@ pub enum DropTarget {
 }
 
 /// Pick `carried` up if `response` started being dragged, unless a finger
-/// swiped across it without resting on it first.
-pub fn pick_up(response: &Response, carried: Carried) {
+/// swiped across it without resting on it first. What is carried can be a
+/// [`Carried`] or anything else a list of its own drags.
+pub fn pick_up<T: Send + Sync + 'static>(response: &Response, carried: T) {
     if !response.drag_started() {
         return;
     }
@@ -96,7 +97,7 @@ pub fn landing(from: Option<usize>, gap: usize) -> Option<usize> {
 /// The name of what is carried, beside the finger or the pointer, saying
 /// *Copy* when letting go copies it, and under it why it cannot be let go
 /// there, if it cannot.
-pub fn ghost(ctx: &Context, carried: &Carried, copying: bool, refusal: Option<&str>) {
+pub fn ghost(ctx: &Context, name: &str, copying: bool, refusal: Option<&str>) {
     let Some(pointer) = ctx.pointer_latest_pos() else {
         return;
     };
@@ -113,9 +114,9 @@ pub fn ghost(ctx: &Context, carried: &Carried, copying: bool, refusal: Option<&s
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let name = if copying {
-                        format!("Copy {}", carried.name())
+                        format!("Copy {name}")
                     } else {
-                        carried.name().to_string()
+                        name.to_string()
                     };
                     ui.label(egui::RichText::new(name).color(theme::INK));
                     if let Some(refusal) = refusal {
