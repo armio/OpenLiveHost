@@ -216,6 +216,7 @@ impl Engine {
         snapshot.routes = Some(self.routes.clone());
         snapshot.midi_routes = Some(self.midi_routes.clone());
         snapshot.tempo_bpm = Some(self.tempo());
+        snapshot.controller_map = self.active_map;
     }
 
     /// Store what is set now as a new snapshot at the end of the list, with
@@ -466,6 +467,12 @@ impl Engine {
                 } else if (from - bpm).abs() > 1e-9 {
                     moves.tempo = Some((from, bpm));
                 }
+            }
+        }
+
+        if part(SnapshotPart::ControllerMap) {
+            if let Some(map) = snapshot.controller_map {
+                self.activate_controller_map(Some(map));
             }
         }
 

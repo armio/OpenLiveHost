@@ -109,6 +109,11 @@ impl OscControl {
                     let _ = server.send_to(reply_to, &message);
                 }
             };
+            // A control of an OSC controller (or one learning) takes its
+            // own messages.
+            if engine.handle_osc_control(&message) {
+                continue;
+            }
             match remote::parse(&message) {
                 Remote::Engine(command) => match engine.run_remote(&command) {
                     Ok(Some(text)) => events.push(OscEvent::Status(format!("OSC: {text}"))),

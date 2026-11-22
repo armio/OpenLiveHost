@@ -21,6 +21,7 @@
 
 pub mod buffer;
 pub mod builtin;
+pub mod controllers;
 pub mod cues;
 pub mod delay;
 pub mod engine;

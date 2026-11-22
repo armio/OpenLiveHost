@@ -36,10 +36,12 @@ pub enum SnapshotPart {
     Order,
     /// The tempo.
     Tempo,
+    /// Which controller map the controls follow.
+    ControllerMap,
 }
 
 impl SnapshotPart {
-    pub const ALL: [SnapshotPart; 10] = [
+    pub const ALL: [SnapshotPart; 11] = [
         SnapshotPart::Processing,
         SnapshotPart::PluginSettings,
         SnapshotPart::PluginState,
@@ -50,6 +52,7 @@ impl SnapshotPart {
         SnapshotPart::ChainNames,
         SnapshotPart::Order,
         SnapshotPart::Tempo,
+        SnapshotPart::ControllerMap,
     ];
 
     /// Its name, as the filter lists it.
@@ -65,6 +68,7 @@ impl SnapshotPart {
             SnapshotPart::ChainNames => "Chain names",
             SnapshotPart::Order => "Order of chains and plugins",
             SnapshotPart::Tempo => "Tempo",
+            SnapshotPart::ControllerMap => "Controller map",
         }
     }
 
@@ -87,6 +91,7 @@ impl SnapshotPart {
             SnapshotPart::ChainNames => "What each chain is called.",
             SnapshotPart::Order => "Where each chain is in the list, and each plugin in its chain.",
             SnapshotPart::Tempo => "The tempo plugins are given.",
+            SnapshotPart::ControllerMap => "Which controller map the hardware controls follow.",
         }
     }
 }
