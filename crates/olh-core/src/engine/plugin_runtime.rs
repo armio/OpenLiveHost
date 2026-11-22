@@ -533,8 +533,21 @@ impl Engine {
             // go, and so do cues recalling its old snapshots; global
             // snapshots say what kind they stored, so they leave the new
             // one's settings alone.
-            self.mappings
-                .retain(|m| !matches!(m.target, ControlTarget::Param { slot, .. } if slot == id));
+            let of_old = |target: &ControlTarget| matches!(target, ControlTarget::Param { slot, .. } if *slot == id);
+            self.mappings.retain(|m| !of_old(&m.target));
+            // Controller maps too, and Touch'n turn's last parameter: a fader
+            // that drove the old plugin's "Mix" must not move whatever the
+            // new one has at that number (a delay's feedback, say).
+            for map in &mut self.controller_maps {
+                map.assignments.retain(|a| !of_old(&a.target));
+            }
+            if self
+                .control_runtime
+                .last_param
+                .is_some_and(|(slot, _)| slot == id)
+            {
+                self.control_runtime.last_param = None;
+            }
             self.forget_plugin_snapshots(|s| gone.contains(&s));
             for snapshot in &mut self.snapshots {
                 for cs in &mut snapshot.chains {

@@ -456,3 +456,43 @@ fn controllers_and_maps_are_saved_and_shared() {
     assert_eq!(third.controller(imported).unwrap().controls.len(), 1);
     assert_eq!(CONTROLLER_EXTENSION, "olhcontroller");
 }
+
+/// Replacing a plugin with another kind (a reverb missing on this laptop,
+/// swapped for a delay): a fader mapped to the old one's parameter must not
+/// start moving whatever the new one has at that number.
+#[test]
+fn replacing_a_plugin_forgets_controls_of_its_parameters() {
+    let mut rig = Rig::new();
+    let slot = rig
+        .engine
+        .add_plugin(
+            rig.chain,
+            None,
+            &olh_core::builtin::descriptor("gain").unwrap(),
+        )
+        .unwrap();
+    let fader = rig.control(ControlKind::Fader, &[0xB0, 20, 0]);
+    rig.assign(fader, ControlTarget::Param { slot, param: 0 });
+    rig.engine.set_touch_and_turn(Some(fader));
+    rig.engine.param_touched(slot, 0);
+    rig.engine
+        .replace_plugin(slot, &olh_core::builtin::descriptor("delay").unwrap())
+        .unwrap();
+    let map = rig
+        .engine
+        .controller_maps()
+        .iter()
+        .find(|m| m.id == rig.map)
+        .unwrap();
+    assert!(
+        map.assignments
+            .iter()
+            .all(|a| !matches!(a.target, ControlTarget::Param { slot: s, .. } if s == slot)),
+        "the map still drives the replaced plugin: {:?}",
+        map.assignments
+    );
+    // Nor does Touch'n turn reach into it.
+    let before = rig.engine.param_value(slot, 0).unwrap();
+    rig.engine.handle_midi_from("Faders", &[0xB0, 20, 127]);
+    assert_eq!(rig.engine.param_value(slot, 0).unwrap(), before);
+}

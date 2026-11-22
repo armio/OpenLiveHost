@@ -418,3 +418,36 @@ fn snapshots_and_cues_switch_plugins_off_and_mute_them() {
     engine.handle_midi(&[0x90, 40, 100]);
     assert!(!engine.slot(slot).unwrap().off());
 }
+
+/// A plugin that cannot take back its saved state (it was updated since,
+/// say): saving the show again must not write its defaults over the
+/// settings in the file. Once it is really changed, the new state is saved.
+#[test]
+fn a_state_a_plugin_rejects_is_kept_until_the_plugin_is_changed() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let chain = engine.add_chain("Vox", 1);
+    let slot = engine
+        .add_plugin(chain, None, &olh_core::builtin::descriptor("gain").unwrap())
+        .unwrap();
+    let mut session = engine.to_session();
+    let unreadable = vec![0xDE, 0xAD, 0xBE];
+    session.chains[0].slots[0].state = Some(olh_core::session::Blob(unreadable.clone()));
+    let warnings = engine.load_session(session);
+    assert!(
+        warnings.iter().any(|w| w.contains("could not be restored")),
+        "{warnings:?}"
+    );
+    // Saved again untouched: the file's state, not the defaults.
+    let saved = engine.to_session();
+    assert_eq!(
+        saved.chains[0].slots[0].state.as_ref().map(|b| b.0.clone()),
+        Some(unreadable.clone())
+    );
+    // Changed by hand: what it has now.
+    engine
+        .set_param(slot, olh_core::builtin::gain::GAIN, 0.25)
+        .unwrap();
+    let saved = engine.to_session();
+    let state = saved.chains[0].slots[0].state.as_ref().unwrap().0.clone();
+    assert_ne!(state, unreadable);
+}

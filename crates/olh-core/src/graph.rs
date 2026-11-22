@@ -278,7 +278,10 @@ impl SlotShared {
         }
 
         rt.events_in.clear();
-        while rt.events_in.len() < MAX_EVENTS_PER_BLOCK {
+        // What does not fit this block stays queued for the next one: a
+        // recall of a thousand parameters lands over a few blocks, whole.
+        let limit = MAX_EVENTS_PER_BLOCK.min(processor.max_param_events());
+        while rt.events_in.len() < limit {
             match rt.params.pop() {
                 Ok(event) => rt.events_in.push(event),
                 Err(_) => break,

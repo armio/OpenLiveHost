@@ -810,6 +810,35 @@ impl AuInstance {
     /// # Safety
     /// `self.unit` must be valid and not rendering; `state`, if given, must
     /// stay valid until the bus is disconnected.
+    /// Unregister every callback whose context lives in a processor: its
+    /// input and sidechain render callbacks and its MIDI output callback.
+    /// Called before a processor is dropped, whatever happened, so the unit
+    /// can never call into freed memory. Clearing what was never set is
+    /// harmless.
+    ///
+    /// # Safety
+    /// `self.unit` must be valid and not rendering.
+    unsafe fn clear_callbacks(&mut self) {
+        if self.has_input {
+            let _ = self.connect_input(0, None);
+        }
+        if self.has_sidechain || self.keyed {
+            let _ = self.connect_input(SIDECHAIN_BUS, None);
+        }
+        self.keyed = false;
+        let none = MidiOutputCallback {
+            callback: None,
+            user_data: ptr::null_mut(),
+        };
+        let _ = super::set_property(
+            self.unit,
+            kAudioUnitProperty_MIDIOutputCallback,
+            kAudioUnitScope_Global,
+            0,
+            &none,
+        );
+    }
+
     unsafe fn connect_input(&self, bus: u32, state: Option<&mut RenderState>) -> OSStatus {
         let callback = match state {
             Some(state) => AURenderCallbackStruct {
@@ -1053,6 +1082,9 @@ impl PluginInstance for AuInstance {
             if inputs > 0 {
                 let status = self.connect_input(0, Some(&mut *processor.render));
                 if status != 0 {
+                    // The processor is dropped with this error: nothing may
+                    // keep pointing into it.
+                    self.clear_callbacks();
                     return Err(PluginError::failed(format!(
                         "could not connect the input ({})",
                         status_string(status)
@@ -1075,6 +1107,7 @@ impl PluginInstance for AuInstance {
 
             let status = AudioUnitInitialize(self.unit);
             if status != 0 {
+                self.clear_callbacks();
                 return Err(PluginError::failed(format!(
                     "AudioUnitInitialize failed ({})",
                     status_string(status)
@@ -1135,27 +1168,9 @@ impl PluginInstance for AuInstance {
                 AudioUnitUninitialize(self.unit);
                 self.initialized = false;
             }
-            // The callback contexts die with the processor.
-            if self.has_input {
-                let _ = self.connect_input(0, None);
-            }
-            if self.produces_midi() {
-                let none = MidiOutputCallback {
-                    callback: None,
-                    user_data: ptr::null_mut(),
-                };
-                let _ = super::set_property(
-                    self.unit,
-                    kAudioUnitProperty_MIDIOutputCallback,
-                    kAudioUnitScope_Global,
-                    0,
-                    &none,
-                );
-            }
-            if self.keyed {
-                let _ = self.connect_input(SIDECHAIN_BUS, None);
-                self.keyed = false;
-            }
+            // The callback contexts die with the processor: all of them are
+            // cleared, not only those it is thought to have now.
+            self.clear_callbacks();
         }
         drop(processor);
     }

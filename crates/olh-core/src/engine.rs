@@ -158,9 +158,14 @@ pub struct Slot {
     snapshots: Vec<PluginSnapshot>,
     active_snapshot: Option<PluginSnapshotId>,
     instance: Option<Box<dyn PluginInstance>>,
-    /// State of a plugin that could not be loaded, kept so that saving the
-    /// session again does not lose it.
+    /// The plugin's state as last saved or opened: what is written when the
+    /// plugin cannot give its state (or is missing on this computer), so
+    /// saving the session again never loses it.
     saved_state: Option<Vec<u8>>,
+    /// The state the plugin was left with when it could not take back its
+    /// saved one. While it still has exactly that (nobody changed it), the
+    /// saved state is written again rather than these defaults.
+    unrestored: Option<Vec<u8>>,
     shared: Option<Arc<SlotShared>>,
     param_tx: Option<Producer<Event>>,
     /// Parameter events that did not fit into the queue yet.
@@ -179,6 +184,25 @@ pub struct Slot {
     place: Option<Place>,
 }
 
+/// A route's gain as a factor, never above the most any gain in the
+/// program can be (+24 dB): a damaged file's +300 dB route would otherwise
+/// reach the outputs as is.
+fn route_gain(db: f32) -> f32 {
+    db_to_gain(db.min(crate::util::GAIN_MAX_DB))
+}
+
+/// The most latency a plugin is believed: four seconds at 192 kHz. A buggy
+/// plugin reporting billions of samples would otherwise have its chain
+/// delayed by hours, or a delay line of gigabytes allocated mid-show.
+pub const MAX_PLUGIN_LATENCY: u32 = 4 * 192_000;
+
+fn sane_latency(reported: u32, plugin: &str) -> u32 {
+    if reported > MAX_PLUGIN_LATENCY {
+        log::warn!("{plugin} reports {reported} samples of latency; taken as {MAX_PLUGIN_LATENCY}");
+    }
+    reported.min(MAX_PLUGIN_LATENCY)
+}
+
 impl Slot {
     fn new(id: SlotId, descriptor: PluginDescriptor) -> Self {
         Self {
@@ -194,6 +218,7 @@ impl Slot {
             active_snapshot: None,
             instance: None,
             saved_state: None,
+            unrestored: None,
             shared: None,
             param_tx: None,
             pending: VecDeque::new(),
@@ -410,7 +435,7 @@ impl Slot {
         });
         match result {
             Ok(processor) => {
-                self.latency = instance.latency_samples();
+                self.latency = sane_latency(instance.latency_samples(), &self.descriptor.name);
                 let (shared, tx) = SlotShared::new(
                     self.id,
                     processor,
@@ -1103,7 +1128,8 @@ impl Engine {
                             self.modified = true;
                         }
                         PluginEvent::LatencyChanged => {
-                            slot.latency = instance.latency_samples();
+                            slot.latency =
+                                sane_latency(instance.latency_samples(), &slot.descriptor.name);
                             self.events.push(EngineEvent::LatencyChanged { slot: id });
                         }
                         PluginEvent::RestartRequested => restart.push(id),
@@ -2770,12 +2796,12 @@ impl Engine {
             match history {
                 Some(history) if delay.max(from) > 0 => MixSource {
                     kind,
-                    gain: db_to_gain(route.gain_db),
+                    gain: route_gain(route.gain_db),
                     delay,
                     from_delay: from,
                     history: Some(history),
                 },
-                _ => MixSource::direct(kind, db_to_gain(route.gain_db)),
+                _ => MixSource::direct(kind, route_gain(route.gain_db)),
             }
         };
 
@@ -3510,9 +3536,21 @@ impl Engine {
                 .map(|slot| {
                     let state = match slot.instance.as_mut() {
                         Some(instance) => match instance.save_state() {
-                            Ok(data) => Some(data),
+                            // Never restored and not touched since: what
+                            // the file had, not the plugin's defaults.
+                            Ok(data) if slot.unrestored.as_ref() == Some(&data) => {
+                                slot.saved_state.clone()
+                            }
+                            Ok(data) => {
+                                slot.unrestored = None;
+                                slot.saved_state = Some(data.clone());
+                                Some(data)
+                            }
                             Err(err) => {
-                                log::warn!("{}: state not saved: {err}", slot.descriptor.name);
+                                log::warn!(
+                                    "{}: state not saved, the last one kept: {err}",
+                                    slot.descriptor.name
+                                );
                                 slot.saved_state.clone()
                             }
                         },
@@ -3622,14 +3660,19 @@ impl Engine {
             slot.active_snapshot = ss
                 .active_snapshot
                 .filter(|id| ss.snapshots.iter().any(|s| s.id == *id));
+            // Kept whatever happens: the fallback when the plugin cannot give
+            // its state at save time.
+            slot.saved_state = ss.state.as_ref().map(|b| b.0.clone());
             match self.loader.instantiate(&ss.plugin) {
                 Ok(mut instance) => {
                     if let Some(state) = &ss.state {
                         if let Err(err) = instance.load_state(&state.0) {
                             warnings.push(format!(
-                                "{}: saved settings could not be restored ({err})",
+                                "{}: saved settings could not be restored ({err}); they are \
+                                 kept in the session until the plugin is changed",
                                 ss.plugin.name
                             ));
+                            slot.unrestored = instance.save_state().ok();
                         }
                     }
                     slot.set_instance(instance);
