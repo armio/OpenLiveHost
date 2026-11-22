@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use olh_audio::midi::{MidiInputs, MidiOutputs};
+use olh_audio::osc_control::OscEvent;
 use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::session::Session;
 use olh_core::{Engine, PluginDescriptor, PluginFormat, PluginLoader};
@@ -417,6 +418,14 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
     };
     println!("MIDI in: {}", list(midi.port_names()));
     println!("MIDI out: {}", list(midi_out.port_names()));
+    // OSC control, when the session has it on.
+    let mut osc = olh_audio::osc_control::OscControl::default();
+    osc.sync(&engine, None);
+    match osc.status() {
+        Ok(Some(port)) => println!("OSC: listening on UDP port {port}"),
+        Ok(None) => println!("OSC: off"),
+        Err(problem) => eprintln!("warning: OSC {problem}"),
+    }
     println!("\nRunning. Press Ctrl-C to stop.");
 
     let started = Instant::now();
@@ -428,6 +437,17 @@ fn run(path: &Path, request: StreamRequest, seconds: Option<f64>) -> Result<()> 
         olh_plugins::run_main_loop(0.02);
         while let Some(message) = midi.try_recv() {
             engine.handle_midi(&message.data);
+        }
+        for event in osc.poll(&mut engine) {
+            match event {
+                OscEvent::Status(text) => println!("{text}"),
+                OscEvent::Error(text) => eprintln!("error: {text}"),
+                // The interface's commands have no interface here.
+                OscEvent::App(command) => eprintln!("OSC: /Command/{command} needs the app"),
+            }
+        }
+        for failure in osc.send(&mut engine) {
+            eprintln!("error: {failure}");
         }
         if last_midi_check.elapsed() >= Duration::from_secs(2) {
             last_midi_check = Instant::now();

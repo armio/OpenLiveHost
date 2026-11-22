@@ -548,6 +548,30 @@ buffer is split and each part is timed against its own share.) The peaks are
 the worst buffer since the figures were last read; holding them long enough
 to be seen is the interface's job (`ui/processing.rs`).
 
+## OSC
+
+OSC is in three layers. `olh_core::osc` reads and writes packets
+(messages and bundles; a bundle's time tag is ignored and its messages
+handled at once, as a show controller expects) and the text form cues hold
+messages in. `olh_core::remote` says what a message asks for: an engine
+command, a reply (the snapshot names, everything for `/Init`, the DSP
+meter), or an application command for the interface, named as
+LiveProfessor names it; addresses are matched without regard to case,
+since controllers write them both ways. It also works out what a
+controller is told: `ShowState` is what a controller shows, and
+`changes_since` is the messages that bring one up to date, so feedback is a
+comparison made once a frame rather than calls scattered through the
+engine.
+
+`olh_audio::osc` listens on the UDP port on a thread of its own and hands
+messages to the control thread, which carries them out on the engine
+(`Engine::run_remote`) and fires the cues whose own OSC trigger is the
+message's address. Replies and feedback go to each controller that has
+sent something, at its address, on the output port. Send-OSC cues leave
+their messages with the engine (`Engine::take_osc_out`), which never
+touches the network itself; the same `OscControl` serves the app and
+`olh run`.
+
 ## Audio I/O
 
 `olh-audio` opens a device in two steps — `prepare` (configure the device,

@@ -84,7 +84,8 @@ further
 - [x] Cue numbers, set as next, step up and down, go to top, stop all
 - [x] Cue types: global snapshot (with fade), gain (with fade), processing state, tempo change (with fade), MIDI mute, MIDI patch (routes on and off), send MIDI, audio route, note
 - [x] Plugin snapshot cues (phase 5)
-- [ ] Cue types that come with later phases: OSC send (6), controller map (7), audio cue, stop and fade (9), view set and workspace (12)
+- [x] OSC send cues (phase 6)
+- [ ] Cue types that come with later phases: controller map (7), audio cue, stop and fade (9), view set and workspace (12)
 - [x] Keyboard control: fire next and previous, step up and down, go to top, stop all
 - [x] MIDI controls for the same, and for firing any cue
 - [ ] Dragging cues between lists, an edit lock, the cue list as a full-window view
@@ -110,10 +111,11 @@ further
 
 ### Phase 6 · OSC
 
-- [ ] OSC control on a port, with the commands LiveProfessor documents: snapshots (recall by number or name, add, update, next, previous, refresh), cues (recall, fire next and previous, step, go to top, stop all), chains (select), view sets, tempo, status poll and every application command
-- [ ] Feedback: snapshot and cue changes, tempo, DSP meter
-- [ ] Per-cue OSC triggers; the OSC send cue
-- [ ] Works with Bitfocus Companion and Stream Deck, and from QLab
+- [x] OSC control on a port, with the commands LiveProfessor documents: snapshots (recall by number or name, add, update, next, previous, refresh), cues (recall by list and number, fire next and previous, step, go to top, stop all), tempo tap, MIDI panic, status poll, `/Init`, and the application commands this program has (project, chains, views, the selected plugin's switches and snapshots, plugin windows, selecting chains and plugins)
+- [x] Feedback: snapshots added, removed, renamed, moved, cleared, recalled and named; next and active cue; tempo; DSP meter
+- [x] Per-cue OSC triggers, with "triggers only when armed" (for MIDI triggers too); the send-OSC cue and OSC destinations
+- [x] Works with Bitfocus Companion and Stream Deck, and from QLab: the same addresses and port; `olh run` answers too
+- [ ] Commands for features that come later: view sets and workspaces (12), transport (8), controller maps and Quick Assign (7)
 
 ### Phase 7 · Hardware controllers
 

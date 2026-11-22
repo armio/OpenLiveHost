@@ -128,6 +128,17 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   parameters, snapshot recall, cues, tap tempo and stop all notes. MIDI
   assigned to a control plays no plugin. Controllers plugged in mid-session
   are picked up automatically.
+- **OSC control** — *Setup → OSC* listens on a UDP port (50055, as
+  LiveProfessor) for the commands LiveProfessor documents: recall a snapshot
+  by number or name, the next and previous, add and update; fire a cue by
+  list and number, GO, Back, step, go to top, stop all; tap tempo, stop all
+  notes, save, open, the selected plugin's switches and snapshots. So
+  Bitfocus Companion's LiveProfessor module (and a Stream Deck through it),
+  QLab network cues and TouchOSC work as they are. Controllers are told
+  what changes: snapshots added, renamed, moved and recalled, the next and
+  the active cue, the tempo, the DSP meter on request. Any cue can fire from
+  an OSC address of its own, and a send-OSC cue sends a message to a
+  lighting desk, QLab or another computer. `olh run` answers OSC too.
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
   and buffer size give you. That holds with two devices too: they are

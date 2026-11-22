@@ -1,6 +1,6 @@
 //! # olh-audio
 //!
-//! Audio device and MIDI I/O for OpenLiveHost.
+//! Audio device, MIDI and OSC I/O for OpenLiveHost.
 //!
 //! * macOS: a native CoreAudio backend that runs input and output in a
 //!   **single** HAL IOProc. Duplex in one callback means no intermediate
@@ -35,6 +35,8 @@ mod coreaudio;
 pub mod cores;
 pub mod midi;
 mod null;
+pub mod osc;
+pub mod osc_control;
 
 /// Identifier of the null driver in [`devices`] and [`StreamRequest`].
 pub const NULL_DEVICE_ID: &str = "null";

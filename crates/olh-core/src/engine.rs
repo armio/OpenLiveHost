@@ -37,6 +37,7 @@ use crate::util::{chain_gain, clamp_gain_db, db_to_gain, position_to_gain_db, At
 
 mod cue_runtime;
 mod plugin_runtime;
+mod remote_runtime;
 mod snapshot_runtime;
 pub use cue_runtime::Clock;
 
@@ -59,6 +60,9 @@ pub enum EngineError {
     NoSuchSnapshotFolder(SnapshotFolderId),
     #[error("that plugin snapshot does not exist")]
     NoSuchPluginSnapshot,
+    /// Something asked for by name or number that is not there.
+    #[error("there is no {0}")]
+    NotFound(String),
     /// Settings of one kind of plugin offered to another.
     #[error("these are settings of {0}, not of {1}")]
     OtherKind(String, String),
@@ -778,6 +782,12 @@ pub struct Engine {
     snapshot_options: SnapshotOptions,
     /// Settings of another kind of plugin may be put on a plugin.
     settings_across_kinds: bool,
+    /// OSC control, and the messages send-OSC cues have to send.
+    osc_settings: crate::remote::OscSettings,
+    osc_out: Vec<(crate::remote::OscDestination, crate::osc::OscMessage)>,
+    /// Snapshot recalls so far: a recall of the same snapshot again is
+    /// news to a controller too.
+    snapshot_recalls: u64,
     cue_lists: Vec<CueList>,
     /// The list GO, the keyboard and MIDI controls act on.
     armed_list: Option<CueListId>,
@@ -832,6 +842,9 @@ impl Engine {
             default_snapshot_filter: SnapshotFilter::default(),
             snapshot_options: SnapshotOptions::default(),
             settings_across_kinds: false,
+            osc_settings: Default::default(),
+            osc_out: Vec::new(),
+            snapshot_recalls: 0,
             cue_lists: Vec::new(),
             armed_list: None,
             cue_state: HashMap::new(),
@@ -3352,7 +3365,7 @@ impl Engine {
                 }
             }
             ControlTarget::GoCue { cue } => {
-                if midi::fires(value) {
+                if midi::fires(value) && self.trigger_allowed(cue) {
                     self.fire_cue(cue)?;
                 }
             }
@@ -3473,6 +3486,7 @@ impl Engine {
             midi_mappings: self.mappings.clone(),
             midi_routes: self.midi_routes.clone(),
             midi_port_labels: self.midi_port_labels.clone(),
+            osc: self.osc_settings.clone(),
             next_id: self.next_id,
         }
     }
@@ -3787,6 +3801,8 @@ impl Engine {
             }
         }
         self.midi_port_labels = session.midi_port_labels;
+        self.osc_settings = session.osc;
+        self.osc_out.clear();
         self.snapshots = session.snapshots;
         self.snapshot_folders = session.snapshot_folders;
         crate::snapshots::group_snapshots(&mut self.snapshots, &self.snapshot_folders);
@@ -3827,6 +3843,7 @@ impl Engine {
                 id,
                 name: "Cues".into(),
                 number: 1,
+                triggers_when_armed: false,
                 cues,
             });
         }

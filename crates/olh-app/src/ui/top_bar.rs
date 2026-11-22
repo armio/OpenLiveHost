@@ -223,6 +223,14 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
                 ui.close();
             }
             if ui
+                .button("OSC…")
+                .on_hover_text("Control from the network: Companion, Stream Deck, QLab, TouchOSC")
+                .clicked()
+            {
+                state.show_osc = true;
+                ui.close();
+            }
+            if ui
                 .button("Stop all notes")
                 .on_hover_text("Stop every note the MIDI routes are playing")
                 .clicked()

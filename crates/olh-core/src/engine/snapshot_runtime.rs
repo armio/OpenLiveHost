@@ -412,6 +412,7 @@ impl Engine {
         self.apply_snapshot(&snapshot, false);
         self.modified = true;
         self.last_recalled = Some(id);
+        self.snapshot_recalls += 1;
         self.events
             .push(EngineEvent::SnapshotRecalled { snapshot: id });
         Ok(())

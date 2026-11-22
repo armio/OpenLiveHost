@@ -94,6 +94,11 @@ pub struct App {
     cue_params: Option<(SlotId, Vec<(u32, String)>)>,
     /// Each plugin's presets, asked of it once and kept.
     presets: std::collections::HashMap<SlotId, Arc<ui::PresetList>>,
+    /// OSC control: the server, controllers, feedback.
+    osc: olh_audio::osc_control::OscControl,
+    /// This computer's network addresses, looked up while the OSC window
+    /// is open.
+    local_addresses: Vec<std::net::IpAddr>,
 }
 
 impl App {
@@ -155,6 +160,8 @@ impl App {
             rescan: None,
             cue_params: None,
             presets: Default::default(),
+            osc: Default::default(),
+            local_addresses: Vec::new(),
         };
 
         // Audio first, so that a session's plugins are activated as they load.
@@ -805,6 +812,27 @@ impl App {
                 self.presets.remove(&slot);
                 Ok(None)
             }
+            Action::SetOsc(enabled, input, output) => {
+                self.engine.set_osc_settings(enabled, input, output);
+                Ok(None)
+            }
+            Action::AddOscDestination => {
+                let n = self.engine.osc_settings().destinations.len() + 1;
+                self.engine
+                    .add_osc_destination(format!("Destination {n}"), "127.0.0.1", 53000);
+                Ok(None)
+            }
+            Action::UpdateOscDestination(destination) => {
+                self.engine.update_osc_destination(destination);
+                Ok(None)
+            }
+            Action::RemoveOscDestination(id) => {
+                self.engine.remove_osc_destination(id);
+                Ok(None)
+            }
+            Action::SetTriggersWhenArmed(list, armed) => {
+                done(self.engine.set_triggers_when_armed(list, armed))
+            }
             Action::SetSettingsAcrossKinds(allow) => {
                 self.engine.set_allow_settings_across_kinds(allow);
                 self.settings.settings_across_kinds = allow;
@@ -819,6 +847,7 @@ impl App {
             Action::RestartPlugin(slot) => done(self.engine.restart_plugin(slot)),
             Action::SetSidechain(slot, source) => done(self.engine.set_sidechain(slot, source)),
             Action::OpenEditor(slot) => {
+                self.state.selected_slot = Some(slot);
                 self.open_editor(slot);
                 Ok(None)
             }
@@ -1273,6 +1302,9 @@ impl App {
     /// Things that only need doing about once a second.
     fn slow_poll(&mut self) {
         self.gather_presets();
+        if self.state.show_osc {
+            self.local_addresses = olh_audio::osc::local_addresses();
+        }
         self.midi.refresh();
         self.midi_out.refresh();
         if let Some(reason) = self.audio.failure() {
@@ -1429,6 +1461,15 @@ impl App {
                 mute: None,
                 midi_mute: None,
             },
+            NewCue::SendOsc => CueAction::SendOsc {
+                destination: self
+                    .engine
+                    .osc_settings()
+                    .destinations
+                    .first()
+                    .map(|d| d.id),
+                message: "/go".into(),
+            },
             NewCue::PluginSnapshot => {
                 // The first plugin that has snapshots, or else the first.
                 let slots: Vec<&olh_core::Slot> = self
@@ -1554,6 +1595,167 @@ impl App {
             .unwrap_or_default();
         self.cue_params = Some((slot, params.clone()));
         params
+    }
+
+    /// Take in what OSC controllers sent, and tell them what changed.
+    fn run_osc(&mut self, ctx: &egui::Context) {
+        let repaint = ctx.clone();
+        self.osc.sync(
+            &self.engine,
+            Some(Arc::new(move || repaint.request_repaint())),
+        );
+        for event in self.osc.poll(&mut self.engine) {
+            match event {
+                olh_audio::osc_control::OscEvent::App(command) => self.osc_command(ctx, &command),
+                olh_audio::osc_control::OscEvent::Status(text) => self.info(text),
+                olh_audio::osc_control::OscEvent::Error(text) => self.error(text),
+            }
+        }
+        for failure in self.osc.send(&mut self.engine) {
+            self.error(failure);
+        }
+    }
+
+    /// Every plugin, chain by chain, in order.
+    fn all_slots(&self) -> Vec<SlotId> {
+        self.engine
+            .chains()
+            .iter()
+            .flat_map(|c| c.slots().iter().map(|s| s.id()))
+            .collect()
+    }
+
+    /// An application command from OSC, as LiveProfessor names it after
+    /// `/Command/`, in lower case.
+    fn osc_command(&mut self, ctx: &egui::Context, command: &str) {
+        let selected = self
+            .state
+            .selected_slot
+            .filter(|id| self.engine.slot(*id).is_some());
+        let slot = selected.and_then(|id| self.engine.slot(id));
+        let action = match command {
+            "project/newproject" | "project/closeproject" => Some(Action::NewSession),
+            "project/openproject" => Some(Action::OpenSession),
+            "project/saveproject" => Some(Action::SaveSession),
+            "project/saveas" => Some(Action::SaveSessionAs),
+            "application/quit" | "general/exit" => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                None
+            }
+            "chains/addnewchain" => Some(Action::AddChain(olh_core::layout::Shape::even(2))),
+            "options/audio&midioptions" => {
+                self.state.show_audio_settings = true;
+                None
+            }
+            "options/projectoptions" => {
+                self.state.show_osc = true;
+                None
+            }
+            "view/cuelistpanel" | "viewmodes/livecuelist" => Some(Action::ShowCueLists(None)),
+            "view/pluginaudiorouting" | "viewmodes/patchview" => {
+                self.state.show_routing = true;
+                None
+            }
+            "view/pluginmidipanel" => Some(Action::ShowMidiRouting(selected)),
+            "view/pluginsnapshotpanel" => selected.map(Action::ShowPluginSnapshots),
+            "view/fullscreen" => {
+                let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                None
+            }
+            "selectedplugin/enableprocessingonselectedplugin" => {
+                slot.map(|s| Action::SetPluginOff(s.id(), !s.off()))
+            }
+            "selectedplugin/enablebypassonselectedplugin" => {
+                slot.map(|s| Action::SetBypass(s.id(), !s.bypass()))
+            }
+            "selectedplugin/enableaudiomuteonselectedplugin" => {
+                slot.map(|s| Action::SetPluginMute(s.id(), !s.mute()))
+            }
+            "selectedplugin/enablemidimuteonselectedplugin" => {
+                slot.map(|s| Action::SetSlotMidiMute(s.id(), !s.midi_mute()))
+            }
+            "selectedplugin/enableiso-modeonselectedplugin" => {
+                slot.map(|s| Action::SetSlotSafe(s.id(), !s.snapshot_safe()))
+            }
+            "selectedplugin/createnewpluginsnapshot" => selected.map(Action::AddPluginSnapshot),
+            "selectedplugin/updateactivesnapshot" => slot.and_then(|s| {
+                s.active_snapshot()
+                    .map(|id| Action::UpdatePluginSnapshot(s.id(), id))
+            }),
+            "selectedplugin/renameactivesnapshot" => {
+                if let Some(s) = slot {
+                    let active = s
+                        .active_snapshot()
+                        .and_then(|id| s.plugin_snapshots().iter().find(|p| p.id == id).cloned());
+                    if let Some(active) = active {
+                        self.state.renaming_plugin_snapshot = Some((active.id, active.name));
+                    }
+                    self.state.plugin_snapshots = Some(s.id());
+                }
+                None
+            }
+            "selectedplugin/duplicateselectedplugin" => selected.and_then(|id| {
+                let chain = self.engine.chain_of(id)?;
+                let index = self
+                    .engine
+                    .chain(chain)?
+                    .slots()
+                    .iter()
+                    .position(|s| s.id() == id)?;
+                Some(Action::CopyPlugin(id, chain, index + 1))
+            }),
+            "selectedplugin/removeselectedplugin" => selected.map(Action::RemovePlugin),
+            "pluginwindows/showhideselectedplugin" => match selected {
+                Some(id) if self.editors.is_open(id) => {
+                    self.editors.close(&mut self.engine, id);
+                    None
+                }
+                Some(id) => Some(Action::OpenEditor(id)),
+                None => None,
+            },
+            "pluginwindows/togglepluginwindows" => {
+                self.editors.close_all(&mut self.engine);
+                None
+            }
+            "pluginwindows/selectnextplugin" | "pluginwindows/selectpreviousplugin" => {
+                let slots = self.all_slots();
+                let at = selected.and_then(|id| slots.iter().position(|s| *s == id));
+                let next = match (at, command.ends_with("nextplugin")) {
+                    (Some(i), true) => slots.get(i + 1).or(slots.last()),
+                    (Some(i), false) => slots.get(i.saturating_sub(1)),
+                    (None, _) => slots.first(),
+                };
+                self.state.selected_slot = next.copied();
+                if let Some(name) = next.and_then(|id| self.engine.slot(*id)) {
+                    self.info(format!("Selected {}", name.name()));
+                }
+                None
+            }
+            "pluginwindows/selectnextchain" | "pluginwindows/selectpreviouschain" => {
+                let chains: Vec<_> = self.engine.chains().iter().map(|c| c.id()).collect();
+                let at = self
+                    .state
+                    .selected_chain
+                    .and_then(|id| chains.iter().position(|c| *c == id));
+                let next = match (at, command.ends_with("nextchain")) {
+                    (Some(i), true) => chains.get(i + 1).or(chains.last()),
+                    (Some(i), false) => chains.get(i.saturating_sub(1)),
+                    (None, _) => chains.first(),
+                };
+                self.state.selected_chain = next.copied();
+                None
+            }
+            _ => {
+                self.info(format!(
+                    "OSC: /Command/{command} is not something this version does"
+                ));
+                None
+            }
+        };
+        if let Some(action) = action {
+            self.apply(action);
+        }
     }
 
     /// Load a preset file of a plugin's format.
@@ -1950,6 +2152,12 @@ fn cue_info<'a>(
             })
             .collect(),
         params,
+        osc_destinations: engine
+            .osc_settings()
+            .destinations
+            .iter()
+            .map(|d| (d.id, d.name.clone()))
+            .collect(),
         routes: engine
             .midi_routes()
             .iter()
@@ -1977,6 +2185,7 @@ impl eframe::App for App {
             self.learn_key(&message.data);
             self.engine.handle_midi(&message.data);
         }
+        self.run_osc(ctx);
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
         self.mark_dropouts();
@@ -2225,6 +2434,26 @@ impl eframe::App for App {
             .map(|m| (*m, windows::target_label(m.target, &self.engine)))
             .collect();
         windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+        if self.state.show_osc {
+            let status = self.osc.status();
+            let clients = self.osc.clients().copied().collect();
+            let now = Instant::now();
+            let log = self
+                .osc
+                .log()
+                .map(|(when, from, text)| {
+                    (now.duration_since(*when).as_secs_f64(), *from, text.clone())
+                })
+                .collect();
+            let info = ui::osc::OscInfo {
+                settings: self.engine.osc_settings(),
+                status,
+                addresses: &self.local_addresses,
+                clients,
+                log,
+            };
+            ui::osc::osc_window(&ctx, &info, &mut self.state, &mut actions);
+        }
         ui::plugin_tools::rename_window(&ctx, &chains, &mut self.state, &mut actions);
         ui::plugin_tools::save_preset_window(&ctx, &chains, &mut self.state, &mut actions);
         ui::plugin_tools::snapshots_window(&ctx, &chains, &mut self.state, &mut actions);

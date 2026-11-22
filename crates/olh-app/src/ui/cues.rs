@@ -6,7 +6,9 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, Align, Button, Label, Layout, RichText, ScrollArea, Sense, Ui, Window};
 use olh_core::cues::{self, MuteSwitch, RouteSwitch};
-use olh_core::session::{CueId, CueListId, MidiRouteId, PluginSnapshotId, SnapshotId};
+use olh_core::session::{
+    CueId, CueListId, MidiRouteId, OscDestinationId, PluginSnapshotId, SnapshotId,
+};
 use olh_core::{ChainId, Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, SlotId};
 
 use super::kit::{self, Icon, Kind, Led, Pill, Tone};
@@ -24,12 +26,13 @@ pub enum NewCue {
     MidiRoutes,
     Tempo,
     AudioRoute,
+    SendOsc,
     SendMidi,
     Note,
 }
 
 impl NewCue {
-    pub const ALL: [NewCue; 11] = [
+    pub const ALL: [NewCue; 12] = [
         NewCue::Group,
         NewCue::Snapshot,
         NewCue::PluginSnapshot,
@@ -39,6 +42,7 @@ impl NewCue {
         NewCue::MidiRoutes,
         NewCue::Tempo,
         NewCue::AudioRoute,
+        NewCue::SendOsc,
         NewCue::SendMidi,
         NewCue::Note,
     ];
@@ -54,6 +58,7 @@ impl NewCue {
             NewCue::MidiRoutes => "MIDI routes",
             NewCue::Tempo => "Tempo",
             NewCue::AudioRoute => "Audio patch",
+            NewCue::SendOsc => "Send OSC",
             NewCue::SendMidi => "Send MIDI",
             NewCue::Note => "Note",
         }
@@ -77,6 +82,8 @@ pub struct CueInfo<'a> {
     pub params: &'a [(u32, String)],
     /// MIDI routes as `Keys → Piano`.
     pub routes: Vec<(MidiRouteId, String)>,
+    /// Where send-OSC cues can send to.
+    pub osc_destinations: Vec<(OscDestinationId, String)>,
     pub outputs: &'a [String],
 }
 
@@ -158,6 +165,16 @@ pub fn cue_detail(cue: &Cue, info: &CueInfo<'_>) -> String {
         CueAction::Tempo { bpm } => format!("Tempo {bpm:.1} bpm"),
         CueAction::AudioRoute { chain, .. } => format!("Patches {}", info.chain_name(*chain)),
         CueAction::SendMidi { port, .. } => format!("Sends MIDI to {port}"),
+        CueAction::SendOsc {
+            destination,
+            message,
+        } => {
+            let to = destination
+                .and_then(|id| info.osc_destinations.iter().find(|(d, _)| *d == id))
+                .map_or("nowhere".to_string(), |(_, name)| name.clone());
+            let address = message.split_whitespace().next().unwrap_or("");
+            format!("Sends {address} to {to}")
+        }
         CueAction::Note => "A note".to_string(),
     };
     let mut times = Vec::new();
@@ -350,6 +367,18 @@ fn list_column(
         {
             actions.push(Action::ArmCueList(list.id));
         }
+        let mut only_armed = list.triggers_when_armed;
+        if kit::check(ui, &mut only_armed, "Triggers only when armed")
+            .on_hover_text(
+                "Cues fire from their own MIDI and OSC triggers only while this list is \
+                 armed; off, they fire whenever their trigger comes",
+            )
+            .changed()
+        {
+            actions.push(Action::SetTriggersWhenArmed(list.id, only_armed));
+        }
+    });
+    ui.horizontal(|ui| {
         let add = Pill::new("Add cue").show(ui);
         kit::menu(&add, |ui| {
             for kind in NewCue::ALL {
@@ -1037,6 +1066,43 @@ fn cue_editor(
             patch_editor(ui, "Input", input);
             patch_editor(ui, "Output", output);
         }
+        CueAction::SendOsc {
+            destination,
+            message,
+        } => {
+            ui.horizontal(|ui| {
+                label(ui, "To");
+                let current = destination
+                    .and_then(|id| info.osc_destinations.iter().find(|(d, _)| *d == id))
+                    .map_or("Choose a destination".to_string(), |(_, n)| n.clone());
+                let pick = Pill::new(&current).show(ui);
+                kit::menu(&pick, |ui| {
+                    if info.osc_destinations.is_empty() {
+                        ui.label(kit::hint("Add destinations in Setup → OSC"));
+                    }
+                    for (id, name) in &info.osc_destinations {
+                        if ui
+                            .add(Button::selectable(*destination == Some(*id), name))
+                            .clicked()
+                        {
+                            *destination = Some(*id);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.add(
+                kit::text_field(message, "/address 1 0.5 \"text\"")
+                    .desired_width(ui.available_width())
+                    .font(egui::TextStyle::Monospace),
+            );
+            ui.label(match olh_core::osc::parse_message(message) {
+                Ok(parsed) => kit::hint(format!(
+                    "Sends {parsed}. 1 is a whole number, 1.0 a decimal, \"text\" text."
+                )),
+                Err(err) => RichText::new(err).color(theme::ALERT),
+            });
+        }
         CueAction::SendMidi { port, messages } => {
             ui.horizontal(|ui| {
                 label(ui, "To");
@@ -1086,6 +1152,32 @@ fn cue_editor(
         }
     });
 
+    kit::section(ui, "Triggers", |ui| {
+        ui.horizontal(|ui| {
+            label(ui, "OSC address");
+            let mut address = cue.osc_trigger.clone().unwrap_or_default();
+            let edit = ui.add(
+                kit::text_field(&mut address, "None")
+                    .desired_width(ui.available_width())
+                    .font(egui::TextStyle::Monospace),
+            );
+            if edit.changed() {
+                let trimmed = address.trim();
+                cue.osc_trigger = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+        });
+        let hint = match cue.osc_trigger.as_deref() {
+            Some(address) if !address.starts_with('/') => {
+                RichText::new("An OSC address starts with /").color(theme::ALERT)
+            }
+            _ => kit::hint(
+                "A message to this address fires the cue, whatever it carries (with OSC \
+                 control on, Setup → OSC). Its menu's MIDI learn does the same for MIDI.",
+            ),
+        };
+        ui.label(hint);
+    });
+
     if cue != *original {
         actions.push(Action::UpdateCue(cue));
     }
@@ -1116,6 +1208,7 @@ mod tests {
             plugin_snapshots: vec![(SlotId(4), vec![(PluginSnapshotId(5), "Soft".into())])],
             params: &[],
             routes: Vec::new(),
+            osc_destinations: Vec::new(),
             outputs: &[],
         };
         let plugin = Cue::new(

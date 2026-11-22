@@ -103,6 +103,7 @@ impl Engine {
             id,
             name: name.into(),
             number,
+            triggers_when_armed: false,
             cues: Vec::new(),
         });
         if self.armed_list.is_none() {
@@ -221,6 +222,23 @@ impl Engine {
         target.insert(index, cue);
         self.modified = true;
         Ok(id)
+    }
+
+    /// Let cues of a list fire from their own MIDI and OSC triggers only
+    /// while it is armed, or always.
+    pub fn set_triggers_when_armed(
+        &mut self,
+        list: CueListId,
+        only_armed: bool,
+    ) -> Result<(), EngineError> {
+        let list = self
+            .cue_lists
+            .iter_mut()
+            .find(|l| l.id == list)
+            .ok_or(EngineError::NoSuchCueList(list))?;
+        list.triggers_when_armed = only_armed;
+        self.modified = true;
+        Ok(())
     }
 
     /// Add a cue that recalls a snapshot to the end of the armed list (a
@@ -608,6 +626,7 @@ impl Engine {
     fn finish_fade(&mut self, kind: &FadeKind) {
         if let FadeKind::Snapshot { snapshot, .. } = kind {
             self.last_recalled = Some(*snapshot);
+            self.snapshot_recalls += 1;
             self.events.push(EngineEvent::SnapshotRecalled {
                 snapshot: *snapshot,
             });
@@ -778,6 +797,28 @@ impl Engine {
                     }
                 }
             }
+            CueAction::SendOsc {
+                destination,
+                message,
+            } => {
+                let found = destination.and_then(|id| {
+                    self.osc_settings
+                        .destinations
+                        .iter()
+                        .find(|d| d.id == id)
+                        .cloned()
+                });
+                match (found, crate::osc::parse_message(message)) {
+                    (Some(destination), Ok(message)) => self.osc_out.push((destination, message)),
+                    (None, _) => self.events.push(EngineEvent::Error(format!(
+                        "Cue {}: it has no OSC destination",
+                        cue.title()
+                    ))),
+                    (_, Err(err)) => self
+                        .events
+                        .push(EngineEvent::Error(format!("Cue {}: {err}", cue.title()))),
+                }
+            }
             CueAction::SendMidi { port, messages } => match cues::parse_midi_messages(messages) {
                 Ok(messages) => {
                     for message in messages {
@@ -791,9 +832,6 @@ impl Engine {
         }
     }
 
-    /// Start moving to a snapshot over `length`: what can fade (gains and
-    /// parameters) glides there, what cannot (bypasses, mutes, MIDI) is set
-    /// at once.
     /// Recall a snapshot as its filter says, moving its gains, parameters
     /// and tempo there over `length`; everything that cannot move
     /// gradually (bypass, mutes, routing, a plugin's full state, which is
