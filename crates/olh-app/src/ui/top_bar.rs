@@ -23,6 +23,8 @@ pub struct TopBarInfo<'a> {
     pub learning: Option<String>,
     pub midi_ports: usize,
     pub latency_compensation: bool,
+    /// The snapshot recalled last, from anywhere.
+    pub snapshot: Option<(olh_core::SnapshotId, String)>,
 }
 
 /// The state of the audio device, as a light and a word.
@@ -93,6 +95,7 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                     if roomy {
                         midi_light(ui, info, state);
                     }
+                    snapshot_block(ui, info, state);
                     tempo(ui, info, actions);
                 });
             });
@@ -512,6 +515,35 @@ fn midi_light(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
     });
     if response.clicked() {
         state.show_mappings = true;
+    }
+}
+
+/// The snapshot recalled last: what the show is on.
+fn snapshot_block(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState) {
+    let word = info
+        .snapshot
+        .as_ref()
+        .map_or_else(|| "None".to_string(), |(_, name)| shorten(name, 20));
+    let spoken = match &info.snapshot {
+        Some((_, name)) => format!("Snapshot: {name}"),
+        None => "Snapshot: none recalled yet".to_string(),
+    };
+    let response = kit::status_block(ui, "Snapshot", &spoken, |ui| {
+        ui.label(kit::status_word(&word));
+    })
+    .on_hover_ui(|ui| {
+        kit::tooltip_spacing(ui);
+        ui.label(kit::strong("Snapshot recalled last"));
+        ui.label(match &info.snapshot {
+            Some((_, name)) => format!("“{name}”, from the list, a cue or a controller. What is heard may have been changed since."),
+            None => "No snapshot has been recalled yet.".to_string(),
+        });
+        ui.label(kit::hint("Click to select it in the list · ⌘[ and ⌘] recall the one before and after"));
+    });
+    if response.clicked() {
+        if let Some((id, _)) = &info.snapshot {
+            state.selected_snapshot = Some(*id);
+        }
     }
 }
 

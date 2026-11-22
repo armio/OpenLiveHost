@@ -14,11 +14,14 @@ use std::collections::HashMap;
 use olh_audio::StreamRequest;
 use olh_core::layout::{self, Shape, SlotCaps};
 use olh_core::midi_route::{MidiDest, MidiRoute, MidiSource};
-use olh_core::session::{CueId, CueListId, Dest, MidiRouteId, RecallMode, SnapshotId, Source};
+use olh_core::session::{
+    CueId, CueListId, Dest, MidiRouteId, RecallMode, SnapshotFolderId, SnapshotId, Source,
+};
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
     PluginFormat, SidechainPatch, SidechainSource, SlotId, Widths,
 };
+use olh_core::{SnapshotFilter, SnapshotOptions};
 
 pub mod browser;
 pub mod chains;
@@ -28,6 +31,7 @@ pub mod kit;
 pub mod midi;
 pub mod processing;
 pub mod questions;
+pub mod snapshot_filter;
 pub mod snapshots;
 pub mod theme;
 pub mod timeline;
@@ -289,6 +293,12 @@ pub struct UiState {
     /// Where what is being dragged would land if it were let go now.
     pub drop_target: Option<drag::DropTarget>,
     pub renaming_snapshot: Option<(SnapshotId, String)>,
+    /// Snapshot folder being renamed and the text typed so far.
+    pub renaming_folder: Option<(SnapshotFolderId, String)>,
+    /// Where a snapshot being dragged would land if it were let go now.
+    pub snapshot_drop: Option<snapshots::SnapshotDrop>,
+    /// The recall filter being edited, in its window.
+    pub snapshot_filter: Option<snapshot_filter::FilterTarget>,
     pub meters: HashMap<ChainId, MeterState>,
     pub param_windows: Vec<ParamWindow>,
     pub show_audio_settings: bool,
@@ -376,6 +386,23 @@ pub enum Action {
     RenameSnapshot(SnapshotId, String),
     DeleteSnapshot(SnapshotId),
     SetRecallMode(RecallMode),
+    /// Recall the snapshot after, or before, the one recalled last.
+    RecallNextSnapshot,
+    RecallPreviousSnapshot,
+    /// Store what is set now in the snapshot recalled last.
+    UpdateLastSnapshot,
+    SetSnapshotFilter(SnapshotId, SnapshotFilter),
+    SetDefaultSnapshotFilter(SnapshotFilter),
+    SetSnapshotOptions(SnapshotOptions),
+    /// Put a snapshot at an index among the lines of a folder, or of the
+    /// list.
+    MoveSnapshot(SnapshotId, Option<SnapshotFolderId>, usize),
+    MoveSnapshotFolder(SnapshotFolderId, usize),
+    /// A new folder; with a snapshot, that snapshot goes into it.
+    AddSnapshotFolder(Option<SnapshotId>),
+    RenameSnapshotFolder(SnapshotFolderId, String),
+    SetSnapshotFolderCollapsed(SnapshotFolderId, bool),
+    RemoveSnapshotFolder(SnapshotFolderId),
 
     /// Add a cue recalling a snapshot to the armed list.
     AddCue(String, Option<SnapshotId>),

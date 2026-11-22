@@ -151,7 +151,7 @@ impl Engine {
     }
 
     /// Put a folder, with its snapshots, at `index` among the lines of the
-    /// list.
+    /// list. An empty folder stays at the end.
     pub fn move_snapshot_folder(
         &mut self,
         id: SnapshotFolderId,
@@ -162,18 +162,8 @@ impl Engine {
             .into_iter()
             .partition(|s| s.folder == Some(id));
         self.snapshots = rest;
-        if members.is_empty() {
-            // An empty folder is shown at the end, after the others that
-            // are empty: its place among them is its place in the folders.
-            let from = self
-                .snapshot_folders
-                .iter()
-                .position(|f| f.id == id)
-                .expect("checked above");
-            let folder = self.snapshot_folders.remove(from);
-            let to = index.min(self.snapshot_folders.len());
-            self.snapshot_folders.insert(to, folder);
-        } else {
+        // An empty folder is shown at the end, whatever its place.
+        if !members.is_empty() {
             let at =
                 snapshots::insertion_index(&self.snapshots, &self.snapshot_folders, None, index);
             self.snapshots.splice(at..at, members);
