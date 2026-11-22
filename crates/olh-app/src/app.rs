@@ -12,7 +12,8 @@ use olh_audio::{StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
 use olh_core::midi_route::{note_name, MidiDest, MidiSource, ValueRange};
 use olh_core::session::{
-    CueId, CueListId, Dest, MidiRouteId, Route, Session, Source, SESSION_EXTENSION,
+    CueId, CueListId, Dest, MidiRouteId, Route, Session, Source, PLUGIN_SETTINGS_EXTENSION,
+    SESSION_EXTENSION,
 };
 use olh_core::{
     ChainId, Engine, EngineError, EngineEvent, MarkerKind, PluginDescriptor, PluginFormat,
@@ -89,6 +90,8 @@ pub struct App {
     exit_after: Option<f64>,
     /// The rescan of the plugins, while one runs.
     rescan: Option<Rescan>,
+    /// The parameters of the plugin a chosen cue recalls a snapshot of.
+    cue_params: Option<(SlotId, Vec<(u32, String)>)>,
 }
 
 impl App {
@@ -108,7 +111,8 @@ impl App {
             }
         };
 
-        let engine = Engine::new(Box::new(HostLoader::new()));
+        let mut engine = Engine::new(Box::new(HostLoader::new()));
+        engine.set_allow_settings_across_kinds(settings.settings_across_kinds);
         let repaint = cc.egui_ctx.clone();
         let midi = MidiInputs::open(
             Some(Arc::new(move || repaint.request_repaint())),
@@ -147,6 +151,7 @@ impl App {
             open_editors_pending: options.open_editors,
             exit_after: options.exit_after,
             rescan: None,
+            cue_params: None,
         };
 
         // Audio first, so that a session's plugins are activated as they load.
@@ -314,7 +319,14 @@ impl App {
         let engine = &mut self.engine;
 
         let vox = engine.add_chain("Lead Vox", 1);
-        let _ = engine.add_plugin(vox, None, &trim);
+        // The singer's trim keeps two settings of its own: one per mic.
+        if let Ok(slot) = engine.add_plugin(vox, None, &trim) {
+            let _ = engine.set_param(slot, olh_core::builtin::gain::GAIN, 0.4);
+            let _ = engine.add_plugin_snapshot(slot, "Handheld");
+            let _ = engine.set_param(slot, olh_core::builtin::gain::GAIN, 0.6);
+            let _ = engine.add_plugin_snapshot(slot, "Headset");
+            let _ = engine.rename_plugin(slot, Some("Mic trim".into()));
+        }
         for plugin in [&eq, &dynamics].into_iter().flatten() {
             let _ = engine.add_plugin(vox, None, plugin);
         }
@@ -431,6 +443,14 @@ impl App {
                 // An empty chain is as quick to make again as to remove.
                 (!chain.slots().is_empty())
                     .then(|| questions::remove_chain(chain.name(), chain.slots().len()))
+            }
+            Action::ReplacePlugin(id, plugin) => {
+                let slot = self.engine.slot(*id)?;
+                Some(questions::replace_plugin(
+                    slot.name(),
+                    &plugin.name,
+                    slot.descriptor().id == plugin.id,
+                ))
             }
             Action::RemovePlugin(id) => {
                 let slot = self.engine.slot(*id)?;
@@ -638,6 +658,99 @@ impl App {
                     .map_err(|e| e.to_string())
             }
             Action::SetBypass(slot, bypass) => done(self.engine.set_bypass(slot, bypass)),
+            Action::SetPluginOff(slot, off) => done(self.engine.set_plugin_off(slot, off)),
+            Action::SetPluginMute(slot, mute) => done(self.engine.set_plugin_mute(slot, mute)),
+            Action::StartRenamingPlugin(slot, name) => {
+                self.state.renaming_plugin = Some((slot, name));
+                Ok(None)
+            }
+            Action::StartReplacingPlugin(slot) => {
+                self.state.replacing_plugin = Some(slot);
+                self.state.replace_filter.clear();
+                Ok(None)
+            }
+            Action::ShowPluginSnapshots(slot) => {
+                self.state.plugin_snapshots = Some(slot);
+                Ok(None)
+            }
+            Action::RenamePlugin(slot, name) => done(self.engine.rename_plugin(slot, name)),
+            Action::AddPluginSnapshot(slot) => {
+                let name = format!("Snapshot {}", self.engine.plugin_snapshots(slot).len() + 1);
+                self.engine
+                    .add_plugin_snapshot(slot, name.clone())
+                    .map(|_| Some(format!("Stored plugin snapshot “{name}”")))
+                    .map_err(|e| e.to_string())
+            }
+            Action::UpdatePluginSnapshot(slot, id) => self
+                .engine
+                .update_plugin_snapshot(slot, id)
+                .map(|()| Some("Plugin snapshot updated".into()))
+                .map_err(|e| e.to_string()),
+            Action::RecallPluginSnapshot(slot, id) => {
+                let name = self
+                    .engine
+                    .plugin_snapshots(slot)
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                self.engine
+                    .recall_plugin_snapshot(slot, id)
+                    .map(|()| Some(format!("Recalled plugin snapshot “{name}”")))
+                    .map_err(|e| e.to_string())
+            }
+            Action::RenamePluginSnapshot(slot, id, name) => {
+                done(self.engine.rename_plugin_snapshot(slot, id, name))
+            }
+            Action::DeletePluginSnapshot(slot, id) => {
+                done(self.engine.delete_plugin_snapshot(slot, id))
+            }
+            Action::MovePluginSnapshot(slot, id, index) => {
+                done(self.engine.move_plugin_snapshot(slot, id, index))
+            }
+            Action::AddPluginSnapshotCue(slot, id) => {
+                let name = self
+                    .engine
+                    .plugin_snapshots(slot)
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                let plugin = self
+                    .engine
+                    .slot(slot)
+                    .map(|s| s.name().to_string())
+                    .unwrap_or_default();
+                self.engine
+                    .add_plugin_snapshot_cue(format!("{plugin}: {name}"), slot, id);
+                Ok(Some(format!("Added a cue recalling “{name}”")))
+            }
+            Action::CopyPluginSettings(from, to) => {
+                let name = self.engine.slot(to).map(|s| s.name().to_string());
+                self.engine
+                    .copy_plugin_settings(from, to)
+                    .map(|()| name.map(|n| format!("Copied the settings to {n}")))
+                    .map_err(|e| e.to_string())
+            }
+            Action::SavePluginSettings(slot) => self.save_plugin_settings(slot),
+            Action::LoadPluginSettings(slot) => self.load_plugin_settings(slot),
+            Action::ReplacePlugin(slot, plugin) => {
+                self.editors.close(&mut self.engine, slot);
+                self.state.param_windows.retain(|w| w.slot != slot);
+                match self.engine.replace_plugin(slot, &plugin) {
+                    Ok(warnings) if warnings.is_empty() => {
+                        Ok(Some(format!("Replaced it with {}", plugin.name)))
+                    }
+                    Ok(warnings) => Err(warnings.join(" · ")),
+                    Err(err) => Err(err.to_string()),
+                }
+            }
+            Action::SetSettingsAcrossKinds(allow) => {
+                self.engine.set_allow_settings_across_kinds(allow);
+                self.settings.settings_across_kinds = allow;
+                self.settings.save();
+                Ok(None)
+            }
             Action::SetSlotMidiMute(slot, mute) => done(self.engine.set_slot_midi_mute(slot, mute)),
             Action::SetChainMidiMute(chain, mute) => {
                 done(self.engine.set_chain_midi_mute(chain, mute))
@@ -1175,7 +1288,17 @@ impl App {
                     .iter()
                     .map(|slot| SlotView {
                         id: slot.id(),
-                        name: slot.descriptor().name.clone(),
+                        name: slot.name().to_string(),
+                        plugin: slot.descriptor().name.clone(),
+                        kind: slot.descriptor().id.clone(),
+                        off: slot.off(),
+                        mute: slot.mute(),
+                        snapshots: slot
+                            .plugin_snapshots()
+                            .iter()
+                            .map(|s| (s.id, s.name.clone()))
+                            .collect(),
+                        active_snapshot: slot.active_snapshot(),
                         vendor: slot.descriptor().vendor.clone(),
                         format: slot.descriptor().format,
                         bypass: slot.bypass(),
@@ -1240,9 +1363,31 @@ impl App {
                     chain: need_chain()?,
                 },
                 bypass: None,
+                off: None,
                 mute: None,
                 midi_mute: None,
             },
+            NewCue::PluginSnapshot => {
+                // The first plugin that has snapshots, or else the first.
+                let slots: Vec<&olh_core::Slot> = self
+                    .engine
+                    .chains()
+                    .iter()
+                    .flat_map(|c| c.slots())
+                    .collect();
+                let slot = slots
+                    .iter()
+                    .find(|s| !s.plugin_snapshots().is_empty())
+                    .or(slots.first())
+                    .ok_or("Add a plugin first: this cue recalls one of its snapshots")?;
+                CueAction::PluginSnapshot {
+                    slot: slot.id(),
+                    snapshot: slot
+                        .active_snapshot()
+                        .or(slot.plugin_snapshots().first().map(|s| s.id)),
+                    params: None,
+                }
+            }
             NewCue::MidiMute => CueAction::MidiMute {
                 targets: Vec::new(),
             },
@@ -1311,7 +1456,77 @@ impl App {
     }
 
     fn cue_info<'a>(&'a self, outputs: &'a [String]) -> CueInfo<'a> {
-        cue_info(&self.engine, outputs)
+        cue_info(&self.engine, outputs, &[])
+    }
+
+    /// The parameters of the plugin the chosen cue recalls a snapshot of,
+    /// asked of the plugin once and kept while the same plugin is chosen.
+    fn cue_params(&mut self) -> Vec<(u32, String)> {
+        let slot = self
+            .state
+            .selected_cue
+            .and_then(|id| self.engine.cue(id))
+            .and_then(|(_, cue)| match cue.action {
+                CueAction::PluginSnapshot { slot, .. } => Some(slot),
+                _ => None,
+            });
+        let Some(slot) = slot else {
+            self.cue_params = None;
+            return Vec::new();
+        };
+        if let Some((cached, params)) = &self.cue_params {
+            if *cached == slot {
+                return params.clone();
+            }
+        }
+        let params: Vec<(u32, String)> = self
+            .engine
+            .params(slot)
+            .map(|params| {
+                params
+                    .into_iter()
+                    .filter(|p| p.is_recallable())
+                    .map(|p| (p.id, p.name))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.cue_params = Some((slot, params.clone()));
+        params
+    }
+
+    /// Save a plugin's settings to a file of their own.
+    fn save_plugin_settings(&mut self, slot: SlotId) -> Result<Option<String>, String> {
+        let settings = self
+            .engine
+            .plugin_settings(slot)
+            .map_err(|e| e.to_string())?;
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Plugin settings", &[PLUGIN_SETTINGS_EXTENSION])
+            .set_file_name(format!("{}.{PLUGIN_SETTINGS_EXTENSION}", settings.name))
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        settings
+            .save(&path)
+            .map_err(|e| format!("Could not save the settings: {e}"))?;
+        Ok(Some(format!("Saved the settings to {}", path.display())))
+    }
+
+    /// Load settings saved from a plugin of the same kind.
+    fn load_plugin_settings(&mut self, slot: SlotId) -> Result<Option<String>, String> {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Plugin settings", &[PLUGIN_SETTINGS_EXTENSION])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let settings = olh_core::session::PluginSettings::load(&path)
+            .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        self.engine
+            .apply_plugin_settings(slot, &settings)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(format!("Loaded “{}”", settings.name)))
     }
 
     fn select_midi_route(&mut self, id: MidiRouteId) {
@@ -1581,7 +1796,11 @@ fn route_to_name(engine: &Engine, to: &MidiDest) -> String {
 }
 
 /// What the Cue lists window, and the show column, need to know.
-fn cue_info<'a>(engine: &'a Engine, outputs: &'a [String]) -> CueInfo<'a> {
+fn cue_info<'a>(
+    engine: &'a Engine,
+    outputs: &'a [String],
+    params: &'a [(u32, String)],
+) -> CueInfo<'a> {
     let mut running = HashSet::new();
     for list in engine.cue_lists() {
         for cue in &list.cues {
@@ -1612,7 +1831,7 @@ fn cue_info<'a>(engine: &'a Engine, outputs: &'a [String]) -> CueInfo<'a> {
             .flat_map(|c| {
                 c.slots()
                     .iter()
-                    .map(move |s| (s.id(), format!("{} · {}", s.descriptor().name, c.name())))
+                    .map(move |s| (s.id(), format!("{} · {}", s.name(), c.name())))
             })
             .collect(),
         snapshots: engine
@@ -1620,6 +1839,20 @@ fn cue_info<'a>(engine: &'a Engine, outputs: &'a [String]) -> CueInfo<'a> {
             .iter()
             .map(|s| (s.id, s.name.clone()))
             .collect(),
+        plugin_snapshots: engine
+            .chains()
+            .iter()
+            .flat_map(|c| c.slots())
+            .map(|s| {
+                let list = s
+                    .plugin_snapshots()
+                    .iter()
+                    .map(|p| (p.id, p.name.clone()))
+                    .collect();
+                (s.id(), list)
+            })
+            .collect(),
+        params,
         routes: engine
             .midi_routes()
             .iter()
@@ -1717,6 +1950,7 @@ impl eframe::App for App {
                 .last_recalled_snapshot()
                 .and_then(|id| self.engine.snapshot(id))
                 .map(|s| (s.id, s.name.clone())),
+            settings_across_kinds: self.engine.allow_settings_across_kinds(),
         };
 
         // Every panel is ground with cards on it; the cards carry the edges.
@@ -1894,6 +2128,15 @@ impl eframe::App for App {
             .map(|m| (*m, windows::target_label(m.target, &self.engine)))
             .collect();
         windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+        ui::plugin_tools::rename_window(&ctx, &chains, &mut self.state, &mut actions);
+        ui::plugin_tools::snapshots_window(&ctx, &chains, &mut self.state, &mut actions);
+        ui::plugin_tools::replace_window(
+            &ctx,
+            &chains,
+            &self.plugins,
+            &mut self.state,
+            &mut actions,
+        );
         if self.state.snapshot_filter.is_some() {
             let chains = self
                 .engine
@@ -1924,7 +2167,8 @@ impl eframe::App for App {
         }
         if self.state.show_cue_lists {
             let outputs = self.midi_out.port_names();
-            let info = cue_info(&self.engine, &outputs);
+            let params = self.cue_params();
+            let info = cue_info(&self.engine, &outputs, &params);
             ui::cues::cue_lists_window(&ctx, &info, &mut self.state, &mut actions);
         }
         if self.state.show_midi_routing {

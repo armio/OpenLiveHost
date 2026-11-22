@@ -9,12 +9,13 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use super::plugin_runtime::ParamMove;
 use super::snapshot_runtime::{GainMove, SnapshotMoves};
 use super::{Engine, EngineError, EngineEvent};
 use crate::cues::{self, Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, Step};
 use crate::load::MarkerKind;
 use crate::midi::ControlTarget;
-use crate::session::{ChainId, CueId, CueListId, SnapshotId};
+use crate::session::{ChainId, CueId, CueListId, PluginSnapshotId, SlotId, SnapshotId};
 
 /// Where a list has got to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +55,10 @@ enum FadeKind {
     Snapshot {
         snapshot: SnapshotId,
         moves: SnapshotMoves,
+    },
+    /// A plugin snapshot's parameters.
+    Params {
+        moves: Vec<ParamMove>,
     },
 }
 
@@ -225,11 +230,33 @@ impl Engine {
         name: impl Into<String>,
         snapshot: Option<SnapshotId>,
     ) -> CueId {
+        self.add_recall_cue(name, CueAction::Snapshot { snapshot })
+    }
+
+    /// Add a cue that recalls one of a plugin's snapshots to the end of the
+    /// armed list, the same way.
+    pub fn add_plugin_snapshot_cue(
+        &mut self,
+        name: impl Into<String>,
+        slot: SlotId,
+        snapshot: PluginSnapshotId,
+    ) -> CueId {
+        self.add_recall_cue(
+            name,
+            CueAction::PluginSnapshot {
+                slot,
+                snapshot: Some(snapshot),
+                params: None,
+            },
+        )
+    }
+
+    fn add_recall_cue(&mut self, name: impl Into<String>, action: CueAction) -> CueId {
         let list = match self.armed_list {
             Some(list) => list,
             None => self.add_cue_list("Cues"),
         };
-        let recall = Cue::new(CueId(0), "", CueAction::Snapshot { snapshot });
+        let recall = Cue::new(CueId(0), "", action);
         let group = Cue::new(
             CueId(0),
             name,
@@ -549,6 +576,11 @@ impl Engine {
                 }
             }
             FadeKind::Tempo { from, to } => self.set_tempo(lerp(*from, *to, t)),
+            FadeKind::Params { moves } => {
+                for (slot, param, from, to) in moves {
+                    let _ = self.set_param(*slot, *param, lerp(*from, *to, t));
+                }
+            }
             FadeKind::Snapshot { moves, .. } => {
                 if let Some((from, to)) = moves.tempo {
                     self.set_tempo(lerp(from, to, t));
@@ -633,9 +665,37 @@ impl Engine {
                     }
                 }
             }
+            CueAction::PluginSnapshot {
+                slot,
+                snapshot: Some(snapshot),
+                params,
+            } => {
+                let found = self
+                    .slot(*slot)
+                    .and_then(|s| s.plugin_snapshots().iter().find(|p| p.id == *snapshot))
+                    .cloned();
+                if let Some(found) = found {
+                    let moves = self.recall_plugin_snapshot_with(
+                        *slot,
+                        &found,
+                        params.as_deref(),
+                        fade.is_some(),
+                    );
+                    if let (Some(length), false) = (fade, moves.is_empty()) {
+                        self.player.fades.push(Fade {
+                            step,
+                            start: now,
+                            length,
+                            kind: FadeKind::Params { moves },
+                        });
+                    }
+                }
+            }
+            CueAction::PluginSnapshot { snapshot: None, .. } => {}
             CueAction::State {
                 target,
                 bypass,
+                off,
                 mute,
                 midi_mute,
             } => match *target {
@@ -653,6 +713,12 @@ impl Engine {
                 CueTarget::Plugin { slot } => {
                     if let Some(bypass) = bypass {
                         let _ = self.set_bypass(slot, *bypass);
+                    }
+                    if let Some(off) = off {
+                        let _ = self.set_plugin_off(slot, *off);
+                    }
+                    if let Some(mute) = mute {
+                        let _ = self.set_plugin_mute(slot, *mute);
                     }
                     if let Some(mute) = midi_mute {
                         let _ = self.set_slot_midi_mute(slot, *mute);

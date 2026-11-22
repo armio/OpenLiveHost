@@ -52,6 +52,24 @@ pub fn remove_plugin(plugin: &str, chain: &str) -> Confirmation {
     }
 }
 
+/// Before a plugin is replaced with another.
+pub fn replace_plugin(plugin: &str, with: &str, same_kind: bool) -> Confirmation {
+    Confirmation {
+        title: format!("Replace {plugin} with {with}?"),
+        body: if same_kind {
+            "It keeps its place, settings, snapshots and routing. This cannot be undone."
+                .to_string()
+        } else {
+            format!(
+                "{with} takes its place, name, bypass, mutes and routing, but starts with its \
+                 own settings: those of {plugin}, its snapshots and controls of its \
+                 parameters are lost. This cannot be undone."
+            )
+        },
+        confirm: "Replace plugin".to_string(),
+    }
+}
+
 /// Before a MIDI route is removed. `title` names it: `Keys → Piano`.
 pub fn remove_midi_route(title: &str) -> Confirmation {
     Confirmation {

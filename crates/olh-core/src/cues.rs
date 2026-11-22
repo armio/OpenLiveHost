@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::session::{ChainId, CueId, CueListId, MidiRouteId, SlotId, SnapshotId};
+use crate::session::{
+    ChainId, CueId, CueListId, MidiRouteId, PluginSnapshotId, SlotId, SnapshotId,
+};
 
 /// One cue list.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -135,11 +137,25 @@ pub enum CueAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mute: Option<bool>,
     },
-    /// Set a chain's or plugin's bypass, mute (chains) and MIDI mute.
+    /// Recall one of a plugin's own snapshots; with a fade, its parameters
+    /// move there gradually.
+    PluginSnapshot {
+        slot: SlotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<PluginSnapshotId>,
+        /// Only these parameters are recalled; absent, all of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<Vec<u32>>,
+    },
+    /// Set a chain's or plugin's bypass, mute, MIDI mute and (plugins)
+    /// processing on or off.
     State {
         target: CueTarget,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bypass: Option<bool>,
+        /// Processing switched off (plugins only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        off: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mute: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +206,7 @@ impl CueAction {
                 ..
             } => "Group, stepped into",
             CueAction::Snapshot { .. } => "Snapshot",
+            CueAction::PluginSnapshot { .. } => "Plugin snapshot",
             CueAction::Gain { .. } => "Gain",
             CueAction::State { .. } => "Processing state",
             CueAction::MidiMute { .. } => "MIDI mute",
@@ -205,7 +222,10 @@ impl CueAction {
     pub fn can_fade(&self) -> bool {
         matches!(
             self,
-            CueAction::Snapshot { .. } | CueAction::Gain { .. } | CueAction::Tempo { .. }
+            CueAction::Snapshot { .. }
+                | CueAction::PluginSnapshot { .. }
+                | CueAction::Gain { .. }
+                | CueAction::Tempo { .. }
         )
     }
 

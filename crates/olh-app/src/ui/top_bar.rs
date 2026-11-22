@@ -25,6 +25,8 @@ pub struct TopBarInfo<'a> {
     pub latency_compensation: bool,
     /// The snapshot recalled last, from anywhere.
     pub snapshot: Option<(olh_core::SnapshotId, String)>,
+    /// Settings of one kind of plugin may be put on another.
+    pub settings_across_kinds: bool,
 }
 
 /// The state of the audio device, as a light and a word.
@@ -229,6 +231,18 @@ fn menus(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: &mut 
                 ui.close();
             }
             ui.separator();
+            let mut across = info.settings_across_kinds;
+            if kit::check(ui, &mut across, "Settings across plugin kinds")
+                .on_hover_text(
+                    "Let settings and snapshots of one kind of plugin be put on another, \
+                     parameter by parameter: between two versions or formats of a plugin, \
+                     say. A reverb's settings on a distortion mean nothing, so this is off \
+                     unless you need it. Kept on this computer.",
+                )
+                .clicked()
+            {
+                actions.push(Action::SetSettingsAcrossKinds(across));
+            }
             let mut compensate = info.latency_compensation;
             if kit::check(ui, &mut compensate, "Latency compensation")
                 .on_hover_text(

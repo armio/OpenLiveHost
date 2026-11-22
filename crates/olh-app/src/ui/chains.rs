@@ -1169,6 +1169,8 @@ fn switches(ui: &mut Ui, chain: &ChainView, actions: &mut Vec<Action>) {
 pub enum SlotState {
     Active,
     Bypassed,
+    /// Its processing is switched off: out of the signal path.
+    Off,
     /// The whole chain is bypassed, and the plugin with it.
     ChainBypassed,
     Restarting,
@@ -1180,6 +1182,8 @@ impl SlotState {
     pub fn of(slot: &SlotView) -> Self {
         if !slot.loaded {
             Self::Missing
+        } else if slot.off {
+            Self::Off
         } else if slot.restarting {
             Self::Restarting
         } else if !slot.active {
@@ -1199,12 +1203,22 @@ impl SlotState {
         self != Self::ChainBypassed
     }
 
+    /// What pressing the power button does: switch an off plugin on, or
+    /// bypass and put back in.
+    pub fn power_action(self, slot: &SlotView) -> Option<Action> {
+        match self {
+            Self::Off => Some(Action::SetPluginOff(slot.id, false)),
+            _ if slot.loaded => Some(Action::SetBypass(slot.id, !slot.bypass)),
+            _ => None,
+        }
+    }
+
     /// What the power button shows.
     pub fn power(self) -> Power {
         match self {
             Self::Active => Power::On,
             Self::Bypassed | Self::ChainBypassed => Power::Bypassed,
-            Self::Restarting => Power::Pending,
+            Self::Off | Self::Restarting => Power::Pending,
             Self::NotRunning | Self::Missing => Power::Fault,
         }
     }
@@ -1214,6 +1228,7 @@ impl SlotState {
         match self {
             Self::Active => "Bypass",
             Self::Bypassed => "Bypassed — press to put it back in",
+            Self::Off => "Switched off — press to switch it on",
             Self::ChainBypassed => {
                 "The whole chain is bypassed — put it back in at the foot of the strip"
             }
@@ -1228,6 +1243,7 @@ impl SlotState {
         match self {
             Self::Active => None,
             Self::Bypassed => Some("Bypassed"),
+            Self::Off => Some("Off"),
             Self::ChainBypassed => Some("Chain bypassed"),
             Self::Restarting => Some("Restarting…"),
             Self::NotRunning => Some("Not running"),
@@ -1280,8 +1296,10 @@ fn slot_row(
                         state.hint(),
                         state.bypass_switchable(),
                     );
-                    if power.clicked() && slot.loaded {
-                        actions.push(Action::SetBypass(slot.id, !slot.bypass));
+                    if power.clicked() {
+                        if let Some(action) = state.power_action(slot) {
+                            actions.push(action);
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1291,6 +1309,7 @@ fn slot_row(
                         });
                         let second = match state.word() {
                             Some(word) => Second::State(word),
+                            None if slot.mute => Second::State("Muted"),
                             // An instrument without a route is silent.
                             None if slot.is_instrument
                                 && slot.takes_midi
@@ -1435,8 +1454,17 @@ fn slot_name(
             } else if slot.sidechain_inputs > 0 {
                 ui.label("Sidechain not connected: it listens to its own chain");
             }
+            if slot.name != slot.plugin {
+                ui.label(format!("{} · named “{}”", slot.plugin, slot.name));
+            }
             if slot.snapshot_safe {
                 ui.label("Snapshot safe");
+            }
+            if let Some((_, name)) = slot
+                .active_snapshot
+                .and_then(|id| slot.snapshots.iter().find(|(s, _)| *s == id))
+            {
+                ui.label(format!("Plugin snapshot: {name}"));
             }
             if let Some(error) = &slot.error {
                 kit::text_row(ui, |ui| {
@@ -1574,6 +1602,23 @@ fn slot_menu(
     {
         actions.push(Action::SetBypass(slot.id, bypassed));
     }
+    let mut on = !slot.off;
+    if kit::check(ui, &mut on, "Processing on")
+        .on_hover_text(
+            "Off, it is taken out of the signal path and stops using the processor; the \
+             signal passes on unchanged. It takes a moment to start again.",
+        )
+        .changed()
+    {
+        actions.push(Action::SetPluginOff(slot.id, !on));
+    }
+    let mut muted = slot.mute;
+    if kit::check(ui, &mut muted, "Mute")
+        .on_hover_text("Silence what it hands on; it keeps running")
+        .changed()
+    {
+        actions.push(Action::SetPluginMute(slot.id, muted));
+    }
     if chain.shape().widens() {
         let here = chain.stereo_from == Some(slot.id);
         let refusal = (!here)
@@ -1609,6 +1654,27 @@ fn slot_menu(
         super::midi::plugin_midi_menu(ui, slot, actions);
     }
     ui.separator();
+    ui.menu_button("Snapshots", |ui| {
+        kit::menu_spacing(ui);
+        super::plugin_tools::snapshots_menu(ui, slot, actions);
+    });
+    ui.menu_button("Settings", |ui| {
+        kit::menu_spacing(ui);
+        super::plugin_tools::settings_menu(ui, slot, strip.chains, actions);
+    });
+    if ui.button("Rename…").clicked() {
+        actions.push(Action::StartRenamingPlugin(slot.id, slot.name.clone()));
+        ui.close();
+    }
+    if ui
+        .button("Replace…")
+        .on_hover_text("Put another plugin in its place")
+        .clicked()
+    {
+        actions.push(Action::StartReplacingPlugin(slot.id));
+        ui.close();
+    }
+    ui.separator();
     if ui.add_enabled(index > 0, Button::new("Move up")).clicked() {
         actions.push(Action::MovePlugin(slot.id, chain.id, index - 1));
         ui.close();
@@ -1636,10 +1702,22 @@ fn slot_menu(
     {
         actions.push(Action::SetSlotSafe(slot.id, safe));
     }
-    if ui.button("MIDI learn: bypass").clicked() {
-        actions.push(Action::Learn(ControlTarget::SlotBypass { slot: slot.id }));
-        ui.close();
-    }
+    ui.menu_button("MIDI learn", |ui| {
+        kit::menu_spacing(ui);
+        for (label, target) in [
+            ("Bypass", ControlTarget::SlotBypass { slot: slot.id }),
+            (
+                "Processing on/off",
+                ControlTarget::SlotOff { slot: slot.id },
+            ),
+            ("Mute", ControlTarget::SlotMute { slot: slot.id }),
+        ] {
+            if ui.button(label).clicked() {
+                actions.push(Action::Learn(target));
+                ui.close();
+            }
+        }
+    });
     if ui
         .add_enabled(slot.loaded, Button::new("Restart plugin"))
         .clicked()
@@ -1954,6 +2032,12 @@ mod tests {
     #[test]
     fn a_plugin_row_says_whether_the_plugin_is_in_the_signal_path() {
         let mut slot = SlotView {
+            plugin: String::new(),
+            kind: String::new(),
+            off: false,
+            mute: false,
+            snapshots: Vec::new(),
+            active_snapshot: None,
             id: SlotId(1),
             name: "EQ".into(),
             vendor: String::new(),
@@ -2086,6 +2170,12 @@ mod tests {
 
     fn slot(id: u64, name: &str) -> SlotView {
         SlotView {
+            plugin: name.to_string(),
+            kind: name.to_string(),
+            off: false,
+            mute: false,
+            snapshots: Vec::new(),
+            active_snapshot: None,
             id: SlotId(id),
             name: name.to_string(),
             vendor: String::new(),

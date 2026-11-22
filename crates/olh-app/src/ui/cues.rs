@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, Align, Button, Label, Layout, RichText, ScrollArea, Sense, Ui, Window};
 use olh_core::cues::{self, MuteSwitch, RouteSwitch};
-use olh_core::session::{CueId, CueListId, MidiRouteId, SnapshotId};
+use olh_core::session::{CueId, CueListId, MidiRouteId, PluginSnapshotId, SnapshotId};
 use olh_core::{ChainId, Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, SlotId};
 
 use super::kit::{self, Icon, Kind, Led, Pill, Tone};
@@ -17,6 +17,7 @@ use super::{theme, Action, UiState};
 pub enum NewCue {
     Group,
     Snapshot,
+    PluginSnapshot,
     Gain,
     State,
     MidiMute,
@@ -28,9 +29,10 @@ pub enum NewCue {
 }
 
 impl NewCue {
-    pub const ALL: [NewCue; 10] = [
+    pub const ALL: [NewCue; 11] = [
         NewCue::Group,
         NewCue::Snapshot,
+        NewCue::PluginSnapshot,
         NewCue::Gain,
         NewCue::State,
         NewCue::MidiMute,
@@ -45,6 +47,7 @@ impl NewCue {
         match self {
             NewCue::Group => "Group",
             NewCue::Snapshot => "Snapshot",
+            NewCue::PluginSnapshot => "Plugin snapshot",
             NewCue::Gain => "Gain",
             NewCue::State => "Processing state",
             NewCue::MidiMute => "MIDI mute",
@@ -68,6 +71,10 @@ pub struct CueInfo<'a> {
     /// Plugins as `Plugin · Chain`.
     pub plugins: Vec<(SlotId, String)>,
     pub snapshots: Vec<(SnapshotId, String)>,
+    /// Each plugin's own snapshots.
+    pub plugin_snapshots: Vec<(SlotId, Vec<(PluginSnapshotId, String)>)>,
+    /// The parameters of the plugin the chosen cue recalls a snapshot of.
+    pub params: &'a [(u32, String)],
     /// MIDI routes as `Keys → Piano`.
     pub routes: Vec<(MidiRouteId, String)>,
     pub outputs: &'a [String],
@@ -92,6 +99,17 @@ impl CueInfo<'_> {
         }
     }
 
+    fn plugin_snapshot_name(&self, slot: SlotId, id: Option<PluginSnapshotId>) -> String {
+        let Some(id) = id else {
+            return "None".into();
+        };
+        self.plugin_snapshots
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .and_then(|(_, list)| list.iter().find(|(p, _)| *p == id))
+            .map_or("a snapshot that is gone".into(), |(_, n)| n.clone())
+    }
+
     fn snapshot_name(&self, id: Option<SnapshotId>) -> String {
         match id {
             None => "None".into(),
@@ -114,6 +132,22 @@ pub fn cue_detail(cue: &Cue, info: &CueInfo<'_>) -> String {
             (GroupMode::StepInto, n) => format!("{n} cues, stepped through"),
         },
         CueAction::Snapshot { snapshot } => format!("Recalls {}", info.snapshot_name(*snapshot)),
+        CueAction::PluginSnapshot {
+            slot,
+            snapshot,
+            params,
+        } => {
+            let which = info.plugin_snapshot_name(*slot, *snapshot);
+            let plugin = info.target_name(CueTarget::Plugin { slot: *slot });
+            match params {
+                Some(params) => format!(
+                    "Recalls {which} on {plugin}, {} parameter{}",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" }
+                ),
+                None => format!("Recalls {which} on {plugin}"),
+            }
+        }
         CueAction::Gain { chain, .. } => format!("Gain of {}", info.chain_name(*chain)),
         CueAction::State { target, .. } => format!("State of {}", info.target_name(*target)),
         CueAction::MidiMute { targets } => format!("MIDI mute of {}", targets.len()),
@@ -765,9 +799,100 @@ fn cue_editor(
                 tri_state(ui, mute, "Mute", "Unmute");
             });
         }
+        CueAction::PluginSnapshot {
+            slot,
+            snapshot,
+            params,
+        } => {
+            ui.horizontal(|ui| {
+                label(ui, "Plugin");
+                let mut target = CueTarget::Plugin { slot: *slot };
+                let pick = Pill::new(&info.target_name(target)).show(ui);
+                kit::menu(&pick, |ui| {
+                    for (id, name) in &info.plugins {
+                        if ui.add(Button::selectable(*slot == *id, name)).clicked() {
+                            target = CueTarget::Plugin { slot: *id };
+                            ui.close();
+                        }
+                    }
+                });
+                if let CueTarget::Plugin { slot: picked } = target {
+                    if picked != *slot {
+                        *slot = picked;
+                        *snapshot = None;
+                        *params = None;
+                    }
+                }
+            });
+            let own: &[(PluginSnapshotId, String)] = info
+                .plugin_snapshots
+                .iter()
+                .find(|(s, _)| *s == *slot)
+                .map_or(&[], |(_, list)| list.as_slice());
+            ui.horizontal(|ui| {
+                label(ui, "Recalls");
+                let pick = Pill::new(&info.plugin_snapshot_name(*slot, *snapshot)).show(ui);
+                kit::menu(&pick, |ui| {
+                    if own.is_empty() {
+                        ui.label(kit::hint(
+                            "This plugin has no snapshots: store one from its menu",
+                        ));
+                    }
+                    for (id, name) in own {
+                        if ui
+                            .add(Button::selectable(*snapshot == Some(*id), name))
+                            .clicked()
+                        {
+                            *snapshot = Some(*id);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                label(ui, "Parameters");
+                if let Some(some) = kit::segmented(
+                    ui,
+                    params.is_some(),
+                    &[
+                        (false, "All", "Everything the snapshot holds"),
+                        (true, "Some", "Only the parameters ticked below"),
+                    ],
+                ) {
+                    *params = some.then(Vec::new);
+                }
+            });
+            if let Some(chosen) = params.as_mut() {
+                if info.params.is_empty() {
+                    ui.label(kit::hint("The plugin is missing or has no parameters."));
+                }
+                ScrollArea::vertical()
+                    .id_salt("cue-params")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (id, name) in info.params {
+                            let mut on = chosen.contains(id);
+                            if kit::check(ui, &mut on, name).changed() {
+                                if on {
+                                    chosen.push(*id);
+                                    chosen.sort_unstable();
+                                } else {
+                                    chosen.retain(|p| p != id);
+                                }
+                            }
+                        }
+                    });
+            }
+            ui.label(kit::hint(
+                "With a fade, parameters glide there. With only some parameters, the \
+                 plugin's full state is never loaded.",
+            ));
+        }
         CueAction::State {
             target,
             bypass,
+            off,
             mute,
             midi_mute,
         } => {
@@ -779,12 +904,16 @@ fn cue_editor(
                 label(ui, "Bypass");
                 tri_state(ui, bypass, "Bypass", "In");
             });
-            if matches!(target, CueTarget::Chain { .. }) {
+            if matches!(target, CueTarget::Plugin { .. }) {
                 ui.horizontal(|ui| {
-                    label(ui, "Mute");
-                    tri_state(ui, mute, "Mute", "Unmute");
+                    label(ui, "Processing");
+                    tri_state(ui, off, "Off", "On");
                 });
             }
+            ui.horizontal(|ui| {
+                label(ui, "Mute");
+                tri_state(ui, mute, "Mute", "Unmute");
+            });
             ui.horizontal(|ui| {
                 label(ui, "MIDI mute");
                 tri_state(ui, midi_mute, "Mute", "Unmute");
@@ -982,11 +1111,26 @@ mod tests {
             places: Vec::new(),
             running: HashSet::new(),
             chains: vec![(ChainId(1), "Vox".into())],
-            plugins: Vec::new(),
+            plugins: vec![(SlotId(4), "Comp · Vox".into())],
             snapshots: vec![(SnapshotId(2), "Verse".into())],
+            plugin_snapshots: vec![(SlotId(4), vec![(PluginSnapshotId(5), "Soft".into())])],
+            params: &[],
             routes: Vec::new(),
             outputs: &[],
         };
+        let plugin = Cue::new(
+            CueId(6),
+            "",
+            CueAction::PluginSnapshot {
+                slot: SlotId(4),
+                snapshot: Some(PluginSnapshotId(5)),
+                params: Some(vec![0, 1]),
+            },
+        );
+        assert_eq!(
+            cue_detail(&plugin, &info),
+            "Recalls Soft on Comp · Vox, 2 parameters"
+        );
         let mut cue = Cue::new(
             CueId(3),
             "",

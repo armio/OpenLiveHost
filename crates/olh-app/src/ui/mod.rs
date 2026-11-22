@@ -15,7 +15,8 @@ use olh_audio::StreamRequest;
 use olh_core::layout::{self, Shape, SlotCaps};
 use olh_core::midi_route::{MidiDest, MidiRoute, MidiSource};
 use olh_core::session::{
-    CueId, CueListId, Dest, MidiRouteId, RecallMode, SnapshotFolderId, SnapshotId, Source,
+    CueId, CueListId, Dest, MidiRouteId, PluginSnapshotId, RecallMode, SnapshotFolderId,
+    SnapshotId, Source,
 };
 use olh_core::{
     ChainId, ChainMeters, ChainTiming, ControlTarget, HardwarePatch, ParamInfo, PluginDescriptor,
@@ -29,6 +30,7 @@ pub mod cues;
 pub mod drag;
 pub mod kit;
 pub mod midi;
+pub mod plugin_tools;
 pub mod processing;
 pub mod questions;
 pub mod snapshot_filter;
@@ -42,7 +44,17 @@ pub mod windows;
 /// What a panel needs to know about a plugin slot.
 pub struct SlotView {
     pub id: SlotId,
+    /// What it is called: the name it was given, or the plugin's.
     pub name: String,
+    /// The plugin's own name, and its kind (to find others of the kind).
+    pub plugin: String,
+    pub kind: String,
+    /// Processing switched off; output silenced.
+    pub off: bool,
+    pub mute: bool,
+    /// Its own snapshots, and the one recalled or stored last.
+    pub snapshots: Vec<(PluginSnapshotId, String)>,
+    pub active_snapshot: Option<PluginSnapshotId>,
     pub vendor: String,
     pub format: PluginFormat,
     pub bypass: bool,
@@ -293,6 +305,15 @@ pub struct UiState {
     /// Where what is being dragged would land if it were let go now.
     pub drop_target: Option<drag::DropTarget>,
     pub renaming_snapshot: Option<(SnapshotId, String)>,
+    /// A plugin being given a name of its own, and the text typed so far.
+    pub renaming_plugin: Option<(SlotId, String)>,
+    /// The plugin whose snapshots are shown in their window.
+    pub plugin_snapshots: Option<SlotId>,
+    /// One of them being renamed.
+    pub renaming_plugin_snapshot: Option<(PluginSnapshotId, String)>,
+    /// The plugin being replaced, and what is typed to find its successor.
+    pub replacing_plugin: Option<SlotId>,
+    pub replace_filter: String,
     /// Snapshot folder being renamed and the text typed so far.
     pub renaming_folder: Option<(SnapshotFolderId, String)>,
     /// Where a snapshot being dragged would land if it were let go now.
@@ -373,6 +394,30 @@ pub enum Action {
     SetBypass(SlotId, bool),
     SetSlotSafe(SlotId, bool),
     SetSlotMidiMute(SlotId, bool),
+    SetPluginOff(SlotId, bool),
+    /// Open the small window that names a plugin.
+    StartRenamingPlugin(SlotId, String),
+    /// Open the window that picks a plugin to put in this one's place.
+    StartReplacingPlugin(SlotId),
+    /// Open a plugin's snapshots in their window.
+    ShowPluginSnapshots(SlotId),
+    SetPluginMute(SlotId, bool),
+    /// A name of its own for a plugin; `None` goes back to the plugin's.
+    RenamePlugin(SlotId, Option<String>),
+    AddPluginSnapshot(SlotId),
+    UpdatePluginSnapshot(SlotId, PluginSnapshotId),
+    RecallPluginSnapshot(SlotId, PluginSnapshotId),
+    RenamePluginSnapshot(SlotId, PluginSnapshotId, String),
+    DeletePluginSnapshot(SlotId, PluginSnapshotId),
+    MovePluginSnapshot(SlotId, PluginSnapshotId, usize),
+    /// Add a cue recalling a plugin snapshot to the armed list.
+    AddPluginSnapshotCue(SlotId, PluginSnapshotId),
+    /// Put one plugin's settings on another.
+    CopyPluginSettings(SlotId, SlotId),
+    SavePluginSettings(SlotId),
+    LoadPluginSettings(SlotId),
+    ReplacePlugin(SlotId, PluginDescriptor),
+    SetSettingsAcrossKinds(bool),
     SetChainMidiMute(ChainId, bool),
     RestartPlugin(SlotId),
     /// Feed a plugin's sidechain from here, or from nothing.
@@ -658,8 +703,19 @@ mod tests {
         assert!(!latency_is_high(100_000, 0.0));
     }
 
+    /// A plain plugin, for tests elsewhere in the interface.
+    pub(crate) fn slot_view() -> SlotView {
+        slot(1, "Plugin", None)
+    }
+
     fn slot(id: u64, name: &str, widths: Option<Widths>) -> SlotView {
         SlotView {
+            plugin: name.to_string(),
+            kind: name.to_string(),
+            off: false,
+            mute: false,
+            snapshots: Vec::new(),
+            active_snapshot: None,
             id: SlotId(id),
             name: name.into(),
             vendor: String::new(),

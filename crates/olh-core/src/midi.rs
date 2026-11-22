@@ -212,6 +212,14 @@ pub enum ControlTarget {
     SlotBypass {
         slot: SlotId,
     },
+    /// A plugin's processing on (lit) or off.
+    SlotOff {
+        slot: SlotId,
+    },
+    /// A plugin's audio mute.
+    SlotMute {
+        slot: SlotId,
+    },
     Param {
         slot: SlotId,
         param: u32,

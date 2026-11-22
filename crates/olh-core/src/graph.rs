@@ -97,6 +97,8 @@ pub(crate) struct SlotShared {
     pub id: SlotId,
     /// Written by the control thread, read by the audio thread.
     pub bypass: AtomicBool,
+    /// The plugin's output is silenced (it keeps running).
+    pub mute: AtomicBool,
     /// Channels of sidechain signal the plugin was activated with.
     pub sidechain: usize,
     /// Peak level per chain channel of what the plugin is given and of what
@@ -137,6 +139,9 @@ struct SlotRt {
     /// 0 = fully processed, 1 = fully bypassed.
     bypass_mix: f32,
     fade_step: f32,
+    /// What the output is multiplied by: 0 muted, 1 heard, in between while
+    /// a mute ramps.
+    mute_gain: f32,
 }
 
 /// How an activated plugin sits in its chain.
@@ -159,6 +164,7 @@ impl SlotShared {
         layout: SlotLayout,
         config: &AudioConfig,
         bypass: bool,
+        mute: bool,
     ) -> (Arc<Self>, Producer<Event>) {
         let SlotLayout {
             channels,
@@ -170,6 +176,7 @@ impl SlotShared {
         let shared = Arc::new(Self {
             id,
             bypass: AtomicBool::new(bypass),
+            mute: AtomicBool::new(mute),
             sidechain,
             input_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
             output_peaks: (0..channels).map(|_| AtomicF32::new(0.0)).collect(),
@@ -187,9 +194,37 @@ impl SlotShared {
                 key: AudioBuffer::new(sidechain, max_block),
                 bypass_mix: if bypass { 1.0 } else { 0.0 },
                 fade_step: 1.0 / (BYPASS_FADE_SECONDS * sample_rate as f32).max(1.0),
+                mute_gain: if mute { 0.0 } else { 1.0 },
             }),
         });
         (shared, tx)
+    }
+
+    /// Silence the output while the plugin is muted, ramping in and out as
+    /// a bypass does.
+    fn apply_mute(&self, rt: &mut SlotRt, audio: &mut AudioBuffer) {
+        let target = if self.mute.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            1.0
+        };
+        let start = rt.mute_gain;
+        if start == target {
+            if target == 0.0 {
+                audio.clear();
+            }
+            return;
+        }
+        let length = audio.frames() as f32 * rt.fade_step;
+        let end = if target > start {
+            (start + length).min(1.0)
+        } else {
+            (start - length).max(0.0)
+        };
+        for samples in audio.iter_mut() {
+            crate::buffer::apply_gain_ramp(samples, start, end);
+        }
+        rt.mute_gain = end;
     }
 
     fn meter_output(&self, audio: &AudioBuffer) {
@@ -297,6 +332,7 @@ impl SlotShared {
                     line.read(ch, audio.channel_mut(ch), rt.latency);
                 }
             }
+            self.apply_mute(rt, audio);
             self.meter_output(audio);
             return;
         }
@@ -349,6 +385,7 @@ impl SlotShared {
             }
             rt.bypass_mix = end;
         }
+        self.apply_mute(rt, audio);
         self.meter_output(audio);
     }
 

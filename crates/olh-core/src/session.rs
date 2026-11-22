@@ -67,6 +67,10 @@ id_type!(
     /// Identifies a folder of snapshots within a session.
     SnapshotFolderId
 );
+id_type!(
+    /// Identifies one of a plugin's own snapshots within a session.
+    PluginSnapshotId
+);
 
 /// Opaque binary data, serialized as base64.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -144,13 +148,72 @@ impl Route {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct ParamValue(pub u32, pub f64);
 
+/// A snapshot of one plugin: its settings, under a name, to recall on that
+/// plugin (or one of the same kind) and from cues.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PluginSnapshot {
+    pub id: PluginSnapshotId,
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<ParamValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Blob>,
+}
+
+/// File extension of a plugin's settings saved on their own (without the
+/// dot).
+pub const PLUGIN_SETTINGS_EXTENSION: &str = "olhplugin";
+
+/// A plugin's settings in a file of their own: to keep, to share, and to
+/// load onto a plugin of the same kind, in this session or another.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PluginSettings {
+    /// The plugin they are the settings of.
+    pub plugin: PluginDescriptor,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub params: Vec<ParamValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Blob>,
+}
+
+impl PluginSettings {
+    pub fn to_json(&self) -> Result<String, SessionError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, SessionError> {
+        Ok(serde_json::from_str(json)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, SessionError> {
+        Self::from_json(&std::fs::read_to_string(path)?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), SessionError> {
+        std::fs::write(path, self.to_json()?)?;
+        Ok(())
+    }
+}
+
 /// A plugin in a chain.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SlotState {
     pub id: SlotId,
     pub plugin: PluginDescriptor,
+    /// A name of its own, shown instead of the plugin's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass: bool,
+    /// Processing switched off: taken out of the signal path and stopped,
+    /// which saves what it would use; the signal passes on unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+    /// Its output silenced; it keeps running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
     /// Excluded from snapshot recall.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_safe: bool,
@@ -159,6 +222,12 @@ pub struct SlotState {
     pub midi_mute: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<Blob>,
+    /// Its own snapshots, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<PluginSnapshot>,
+    /// The one of them recalled or stored last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_snapshot: Option<PluginSnapshotId>,
 }
 
 /// A serial chain of plugins with a gain before them and a gain after.
@@ -201,8 +270,18 @@ pub struct ChainState {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SlotSnapshot {
     pub slot: SlotId,
+    /// The kind of plugin it was (its descriptor's id): settings are only
+    /// put back on the same kind. Absent in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bypass: bool,
+    /// Absent in snapshots taken before plugins could be switched off or
+    /// muted; recalling one of those leaves them alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute: Option<bool>,
     /// Absent in snapshots taken before MIDI mute; recalling one of those
     /// leaves it alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,6 +511,9 @@ impl Session {
             max = max.max(chain.id.0);
             for slot in &chain.slots {
                 max = max.max(slot.id.0);
+                for snapshot in &slot.snapshots {
+                    max = max.max(snapshot.id.0);
+                }
             }
         }
         for snapshot in &self.snapshots {
@@ -509,10 +591,20 @@ mod tests {
                         widths: None,
                         widens: None,
                     },
+                    label: Some("Slap".into()),
                     bypass: true,
+                    off: true,
+                    mute: true,
                     snapshot_safe: false,
                     midi_mute: false,
                     state: Some(Blob(vec![1, 2, 3])),
+                    snapshots: vec![PluginSnapshot {
+                        id: PluginSnapshotId(9),
+                        name: "Short".into(),
+                        params: vec![ParamValue(0, 0.25)],
+                        state: None,
+                    }],
+                    active_snapshot: Some(PluginSnapshotId(9)),
                 }],
             }],
             routes: vec![
@@ -562,7 +654,10 @@ mod tests {
                     midi_mute: None,
                     slots: vec![SlotSnapshot {
                         slot: SlotId(2),
+                        plugin: Some("aufx:dely:appl".into()),
                         bypass: false,
+                        off: Some(false),
+                        mute: None,
                         midi_mute: None,
                         params: vec![ParamValue(0, 0.5)],
                         state: None,
@@ -602,7 +697,7 @@ mod tests {
                 unknown_plugins: crate::snapshots::UnknownPlugins::Bypass,
                 new_plugins: crate::snapshots::NewPluginFilter::SameAsChain,
             },
-            next_id: 9,
+            next_id: 10,
             ..Session::default()
         };
         let json = session.to_json().unwrap();
@@ -610,8 +705,8 @@ mod tests {
         assert!(json.contains("\"sidechain\""), "{json}");
         let back = Session::from_json(&json).unwrap();
         assert_eq!(back, session);
-        // The snapshot folder (8).
-        assert_eq!(back.max_id(), 8);
+        // The plugin's snapshot (9).
+        assert_eq!(back.max_id(), 9);
     }
 
     #[test]
