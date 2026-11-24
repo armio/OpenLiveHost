@@ -641,6 +641,7 @@ impl App {
                 }
             }
             Action::RenameChain(id, name) => done(self.engine.rename_chain(id, name)),
+            Action::SetChainColor(id, color) => done(self.engine.set_chain_color(id, color)),
             Action::SetChainShape(id, shape) => done(self.engine.set_chain_shape(id, shape)),
             Action::SetStereoFrom(id, slot) => done(self.engine.set_stereo_from(id, slot)),
             Action::MoveChain(id, delta) => {
@@ -1605,6 +1606,7 @@ impl App {
             views.push(ChainView {
                 id,
                 name: chain.name().to_string(),
+                color: chain.color(),
                 channels: chain.channels(),
                 input_channels: chain.input_channels(),
                 stereo_from: chain.stereo_from(),
@@ -2600,8 +2602,13 @@ impl eframe::App for App {
             playing: self.engine.is_playing(),
             position: self.engine.position_text(),
             time_signature: self.engine.time_signature(),
-            clock_sync: self.engine.midi_clock().sync,
-            clock_arriving: self.engine.clock_arriving(),
+            clock: ui::transport::ClockInfo {
+                clock: self.engine.midi_clock(),
+                arriving: self.engine.clock_arriving(),
+                tempo: self.engine.tempo(),
+                inputs: &midi_ports,
+                labels: self.engine.midi_port_labels(),
+            },
         };
 
         // Every panel is ground with cards on it; the cards carry the edges.
@@ -2846,6 +2853,7 @@ impl eframe::App for App {
                 position: self.engine.position_text(),
                 tempo: self.engine.tempo(),
                 inputs: &inputs,
+                labels: self.engine.midi_port_labels(),
             };
             ui::transport::transport_window(&ctx, &info, &mut self.state, &mut actions);
         }

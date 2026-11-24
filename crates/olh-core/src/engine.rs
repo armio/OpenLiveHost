@@ -28,7 +28,7 @@ use crate::plugin::{
     PluginEvent, PluginInstance, PluginLoader, Widths,
 };
 use crate::session::{
-    Blob, ChainId, ChainState, CueId, CueListId, Dest, MidiRouteId, PluginSnapshot,
+    Blob, ChainColor, ChainId, ChainState, CueId, CueListId, Dest, MidiRouteId, PluginSnapshot,
     PluginSnapshotId, RecallMode, Route, Session, SlotId, SlotState, Snapshot, SnapshotFolderId,
     SnapshotId, Source, SESSION_VERSION,
 };
@@ -598,6 +598,7 @@ impl Slot {
 pub struct Chain {
     id: ChainId,
     name: String,
+    color: Option<ChainColor>,
     /// Channels of its output, and of its plugins (from the stereo point on,
     /// for a mono-in chain).
     channels: usize,
@@ -624,6 +625,11 @@ impl Chain {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The colour it is known by on screen, if it has one.
+    pub fn color(&self) -> Option<ChainColor> {
+        self.color
     }
 
     pub fn channels(&self) -> usize {
@@ -1462,9 +1468,11 @@ impl Engine {
 
     pub fn add_chain(&mut self, name: impl Into<String>, channels: usize) -> ChainId {
         let id = ChainId(self.alloc_id());
+        let color = Some(self.next_chain_color());
         let mut chain = Chain {
             id,
             name: name.into(),
+            color,
             channels: channels.clamp(1, MAX_CHAIN_CHANNELS),
             input_channels: channels.clamp(1, MAX_CHAIN_CHANNELS),
             stereo_from: None,
@@ -1484,6 +1492,38 @@ impl Engine {
         self.modified = true;
         self.commit();
         id
+    }
+
+    /// The colour a new chain gets: the one fewest chains have, the first
+    /// of them in the palette's order.
+    fn next_chain_color(&self) -> ChainColor {
+        ChainColor::ALL
+            .into_iter()
+            .min_by_key(|color| {
+                self.chains
+                    .iter()
+                    .filter(|c| c.color == Some(*color))
+                    .count()
+            })
+            .unwrap_or(ChainColor::Blue)
+    }
+
+    /// Give a chain a colour, or none.
+    pub fn set_chain_color(
+        &mut self,
+        id: ChainId,
+        color: Option<ChainColor>,
+    ) -> Result<(), EngineError> {
+        let chain = self
+            .chains
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or(EngineError::NoSuchChain(id))?;
+        if chain.color != color {
+            chain.color = color;
+            self.modified = true;
+        }
+        Ok(())
     }
 
     pub fn remove_chain(&mut self, id: ChainId) -> Result<(), EngineError> {
@@ -3843,6 +3883,7 @@ impl Engine {
         ChainState {
             id: chain.id,
             name: chain.name.clone(),
+            color: chain.color,
             channels: chain.channels as u32,
             input_channels: chain
                 .shape()
@@ -3950,6 +3991,7 @@ impl Engine {
         let mut chain = Chain {
             id: cs.id,
             name: cs.name,
+            color: cs.color,
             channels,
             input_channels,
             stereo_from: cs.stereo_from,

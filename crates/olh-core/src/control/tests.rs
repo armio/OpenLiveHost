@@ -643,6 +643,34 @@ fn absurd_positions_and_steps_are_held_in_range() {
 }
 
 #[test]
+fn a_chain_is_given_a_colour_by_its_name() {
+    let (mut engine, mut host) = show();
+    let added = run(
+        &mut engine,
+        &mut host,
+        json!({"command": "add_chain", "name": "Vox", "color": "pink"}),
+    );
+    let chain = run(
+        &mut engine,
+        &mut host,
+        json!({"command": "get_chain", "chain": added["chain"]}),
+    );
+    assert_eq!(chain["color"], "pink");
+    let set = run(
+        &mut engine,
+        &mut host,
+        json!({"command": "set_chain", "chain": "Vox", "color": "None"}),
+    );
+    assert_eq!(set["color"], Value::Null);
+    let err = fails(
+        &mut engine,
+        &mut host,
+        json!({"command": "set_chain", "chain": "Vox", "color": "red"}),
+    );
+    assert!(err.contains("sage") && err.contains("none"), "{err}");
+}
+
+#[test]
 fn a_learned_control_is_changed_field_by_field() {
     let (mut engine, mut host) = show();
     let added = run(

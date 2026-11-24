@@ -63,8 +63,8 @@ pub use plugin::{
     PortBuffers, ProcessContext, Transport, Widths, MAX_WIDTH,
 };
 pub use session::{
-    ChainId, CueId, CueListId, Dest, MidiRouteId, RecallMode, Route, Session, SessionError, SlotId,
-    Snapshot, SnapshotFolderId, SnapshotId, Source,
+    ChainColor, ChainId, CueId, CueListId, Dest, MidiRouteId, RecallMode, Route, Session,
+    SessionError, SlotId, Snapshot, SnapshotFolderId, SnapshotId, Source,
 };
 pub use session::{PluginSettings, PluginSnapshot, PluginSnapshotId};
 pub use snapshots::{

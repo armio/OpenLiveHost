@@ -3855,3 +3855,45 @@ fn an_absurd_plugin_latency_is_capped() {
     run(&mut rt, 0.5, 4);
     engine.idle();
 }
+
+#[test]
+fn chains_have_colours_that_are_kept_and_copied() {
+    use olh_core::ChainColor;
+    let mut engine = engine();
+    // New chains get the colours fewest chains have, in the palette's order.
+    let a = engine.add_chain("A", 2);
+    let b = engine.add_chain("B", 2);
+    assert_eq!(engine.chain(a).unwrap().color(), Some(ChainColor::Blue));
+    assert_eq!(engine.chain(b).unwrap().color(), Some(ChainColor::Teal));
+    engine.set_chain_color(a, Some(ChainColor::Teal)).unwrap();
+    let c = engine.add_chain("C", 2);
+    assert_eq!(
+        engine.chain(c).unwrap().color(),
+        Some(ChainColor::Blue),
+        "the colour no chain has any more comes first"
+    );
+    engine.set_chain_color(c, None).unwrap();
+    assert!(engine.set_chain_color(ChainId(999), None).is_err());
+
+    // Saved, opened again, and copied with the chain.
+    let json = engine.to_session().to_json().unwrap();
+    let mut again = crate::engine();
+    again.load_session(Session::from_json(&json).unwrap());
+    let colors: Vec<_> = again.chains().iter().map(|c| c.color()).collect();
+    assert_eq!(
+        colors,
+        [Some(ChainColor::Teal), Some(ChainColor::Teal), None]
+    );
+    let (copy, _) = again.duplicate_chain(a).unwrap();
+    assert_eq!(again.chain(copy).unwrap().color(), Some(ChainColor::Teal));
+
+    // A session from before chains had colours opens with none.
+    let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+    for chain in old["chains"].as_array_mut().unwrap() {
+        chain.as_object_mut().unwrap().remove("color");
+    }
+    let old = old.to_string();
+    let mut old_engine = crate::engine();
+    old_engine.load_session(Session::from_json(&old).unwrap());
+    assert!(old_engine.chains().iter().all(|c| c.color().is_none()));
+}

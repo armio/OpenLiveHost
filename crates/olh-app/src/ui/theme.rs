@@ -29,6 +29,18 @@ pub const ROW_QUIET: Color32 = Color32::from_rgb(40, 40, 40);
 /// Recessed: meter and graph backgrounds.
 pub const WELL: Color32 = Color32::from_rgb(17, 17, 17);
 
+// --- a plugin on a chain: a card on a card ---------------------------------
+
+/// A plugin on a chain: lighter than the strip it sits on, and edged, so
+/// each plugin stands apart from the strip at a glance.
+pub const TILE: Color32 = Color32::from_rgb(58, 58, 58);
+/// What is pressed on it, while the finger is down.
+pub const TILE_PRESS: Color32 = Color32::from_rgb(76, 76, 76);
+/// A plugin out of play (bypassed, off, missing): quieter, still a card.
+pub const TILE_QUIET: Color32 = Color32::from_rgb(45, 45, 45);
+/// The edge of a plugin's card.
+pub const TILE_EDGE: Color32 = Color32::from_rgb(76, 76, 76);
+
 /// The faint edge that keeps a card visible on a cheap display.
 pub const HAIRLINE: Color32 = Color32::from_rgb(52, 52, 52);
 /// A ring that says "read this": notices, the selected chain.
@@ -67,6 +79,29 @@ pub const SIGNAL_INK: Color32 = Color32::from_rgb(8, 8, 8);
 pub const CAUTION: Color32 = Color32::from_rgb(255, 176, 32);
 /// Wrong now: a clip, a dropout, a fault, a mute that is on.
 pub const ALERT: Color32 = Color32::from_rgb(255, 69, 58);
+
+// --- chain colours ------------------------------------------------------------
+
+/// The colour a chain is known by: muted hues, away from the signal green,
+/// the caution amber and the alert red, so that a colour is never read as
+/// a state. Shown as a band across the top of the strip, never behind
+/// words.
+pub fn chain_color(color: olh_core::ChainColor) -> Color32 {
+    use olh_core::ChainColor as C;
+    match color {
+        C::Blue => Color32::from_rgb(78, 143, 234),
+        C::Teal => Color32::from_rgb(47, 179, 166),
+        C::Indigo => Color32::from_rgb(124, 124, 240),
+        C::Violet => Color32::from_rgb(176, 114, 224),
+        C::Pink => Color32::from_rgb(224, 106, 159),
+        C::Sand => Color32::from_rgb(203, 179, 124),
+        C::Sage => Color32::from_rgb(130, 170, 124),
+        C::Slate => Color32::from_rgb(132, 150, 174),
+    }
+}
+
+/// How tall a chain's colour band is.
+pub const CHAIN_BAND: f32 = 6.0;
 
 // --- shape ------------------------------------------------------------------
 

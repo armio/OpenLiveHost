@@ -205,6 +205,9 @@ commands! {
     ["chains", write] add_chain => AddChain {
         /// Its name (default "Chain N").
         name: Option<String>,
+        /// Its colour: blue, teal, indigo, violet, pink, sand, sage, slate,
+        /// or none (default: the one fewest chains have).
+        color: Option<String>,
         /// Channels out: 1 mono, 2 stereo, up to 64 (default 2).
         outputs: Option<usize>,
         /// Channels in: the same as out (the default), or 1 for a mono-in
@@ -262,6 +265,9 @@ commands! {
         midi_mute: Option<bool>,
         /// Left alone by snapshot recalls.
         snapshot_safe: Option<bool>,
+        /// Its colour on screen: blue, teal, indigo, violet, pink, sand,
+        /// sage, slate, or none.
+        color: Option<String>,
     }
 
     /// Make a chain this many channels wide, in and out.

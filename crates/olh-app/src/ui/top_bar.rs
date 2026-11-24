@@ -35,9 +35,9 @@ pub struct TopBarInfo<'a> {
     /// Where the transport is: `12.3.1`.
     pub position: String,
     pub time_signature: olh_core::transport::TimeSignature,
-    /// Following a MIDI clock, and whether one is arriving.
-    pub clock_sync: bool,
-    pub clock_arriving: bool,
+    /// Following a MIDI clock: on or off, from which input, whether one
+    /// is arriving.
+    pub clock: super::transport::ClockInfo<'a>,
 }
 
 /// The state of the audio device, as a light and a word.
@@ -138,7 +138,7 @@ pub fn header(ui: &mut Ui, info: &TopBarInfo<'_>, state: &mut UiState, actions: 
                             actions.push(Action::SetQuickAssign(false));
                         }
                     }
-                    transport_block(ui, info, position_room, actions);
+                    transport_block(ui, info, position_room, state, actions);
                     tempo(ui, info, state, actions);
                 });
             });
@@ -654,6 +654,7 @@ fn transport_block(
     ui: &mut Ui,
     info: &TopBarInfo<'_>,
     show_position: bool,
+    state: &mut UiState,
     actions: &mut Vec<Action>,
 ) {
     ui.horizontal(|ui| {
@@ -691,32 +692,66 @@ fn transport_block(
         if play.clicked() {
             actions.push(Action::TogglePlay);
         }
-        if show_position {
-            // Wide enough for `999.16.4` without the row shifting.
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 20.0), egui::Sense::hover());
-            ui.painter().text(
-                rect.left_center(),
-                Align2::LEFT_CENTER,
-                &info.position,
-                theme::mono(theme::SIZE_BODY),
-                theme::INK,
-            );
-        }
-        if info.clock_sync {
-            kit::led(
-                ui,
-                if info.clock_arriving {
-                    Led::On
-                } else {
-                    Led::Caution
+        // Where the transport is, with the clock's light when one leads
+        // it: pressed, what it follows.
+        let following = info.clock.clock.sync;
+        let clock = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt("position")
+                    .sense(egui::Sense::click()),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if show_position {
+                            // Wide enough for `999.16.4` without the row
+                            // shifting.
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(64.0, 20.0), egui::Sense::hover());
+                            ui.painter().text(
+                                rect.left_center(),
+                                Align2::LEFT_CENTER,
+                                &info.position,
+                                theme::mono(theme::SIZE_BODY),
+                                theme::INK,
+                            );
+                        }
+                        if following {
+                            kit::led(
+                                ui,
+                                if info.clock.arriving {
+                                    Led::On
+                                } else {
+                                    Led::Caution
+                                },
+                            );
+                        }
+                    });
                 },
             )
-            .on_hover_text(if info.clock_arriving {
-                "Following the MIDI clock"
-            } else {
-                "Following a MIDI clock, but none is arriving"
+            .response;
+        let clock = clock
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(match (following, info.clock.arriving) {
+                (true, true) => "Following the MIDI clock · press to choose where it comes from",
+                (true, false) => {
+                    "Following a MIDI clock, but none is arriving · press to choose where it \
+                     comes from"
+                }
+                (false, _) => "Where the transport is · press to follow a MIDI clock",
             });
-        }
+        egui::Popup::from_toggle_button_response(&clock)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                kit::menu_spacing(ui);
+                ui.set_width(320.0);
+                ui.label(kit::strong("MIDI clock"));
+                super::transport::clock_source(ui, &info.clock, actions);
+                if ui.button("Tempo and transport…").clicked() {
+                    state.show_transport = true;
+                    ui.close();
+                }
+            });
     });
 }
 

@@ -246,12 +246,12 @@ as it came:
 | Command | Arguments | What it does |
 | --- | --- | --- |
 | `get_chain` | `chain` | One chain in full: its shape, gains, switches, patch, the chains feeding it, its latency and its plugins. |
-| `add_chain` | `name?`, `outputs?`, `inputs?`, `index?` | Add a chain. It starts patched to nothing: set_chain_input and set_chain_output connect it. |
+| `add_chain` | `name?`, `color?`, `outputs?`, `inputs?`, `index?` | Add a chain. It starts patched to nothing: set_chain_input and set_chain_output connect it. |
 | `remove_chain` | `chain` | Remove a chain and its plugins. |
 | `rename_chain` | `chain`, `name` | Rename a chain. |
 | `duplicate_chain` | `chain` | Make a copy of a chain, with its plugins and their settings, right after it. The copy is muted until it is unmuted. |
 | `move_chain` | `chain`, `index?`, `by?` | Move a chain to another place among the chains. |
-| `set_chain` | `chain`, `input_gain_db?`, `output_gain_db?`, `mute?`, `bypass?`, `midi_mute?`, `snapshot_safe?` | Set any of a chain's gains and switches. Returns the chain as it is then. |
+| `set_chain` | `chain`, `input_gain_db?`, `output_gain_db?`, `mute?`, `bypass?`, `midi_mute?`, `snapshot_safe?`, `color?` | Set any of a chain's gains and switches. Returns the chain as it is then. |
 | `set_chain_shape` | `chain`, `outputs`, `inputs?` | Make a chain this many channels wide, in and out. |
 | `set_stereo_from` | `chain`, `slot?` | Where a mono-in chain turns stereo: at this plugin (which takes mono in and gives stereo out), or at the chain's output. |
 | `set_chain_input` | `chain`, `first?` | Patch a chain's inputs to consecutive hardware inputs, or to nothing. |

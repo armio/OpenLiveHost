@@ -608,6 +608,7 @@ pub fn command_for(action: &ui::Action) -> Option<&'static str> {
         A::AddChain(_) => "add_chain",
         A::RemoveChain(_) => "remove_chain",
         A::RenameChain(..) => "rename_chain",
+        A::SetChainColor(..) => "set_chain",
         A::DuplicateChain(_) => "duplicate_chain",
         A::SetChainShape(..) => "set_chain_shape",
         A::SetStereoFrom(..) => "set_stereo_from",
