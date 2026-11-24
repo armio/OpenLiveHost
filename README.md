@@ -72,7 +72,9 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   editor get the system's generic one.
 - **VST3** — press *Rescan* in the plugin list to find them. Each new plugin
   is loaded once to see what it contains and the result is cached.
-- **One plugin at a time** — besides bypass, a plugin's processing can be
+- **One plugin at a time** — a bypassed plugin is heard dry and fed
+  silence, so its tail dies away unheard and it comes back empty, like a
+  pedal switched on: no echoes of the last song. Its processing can also be
   switched **off** (taken out of the signal path and stopped, so it uses
   nothing) and its output **muted** (it keeps running). A plugin can be given
   a name of its own, keep **snapshots of its own** (recalled from its menu

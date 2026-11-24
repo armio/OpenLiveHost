@@ -82,6 +82,13 @@ const MAX_EVENTS_PER_BLOCK: usize = 1024;
 const MAX_MIDI_PER_BLOCK: usize = 1024;
 /// Length of the bypass crossfade.
 const BYPASS_FADE_SECONDS: f32 = 0.010;
+/// How long a bypassed plugin's output must have been silent, while it is
+/// fed silence, before it is no longer processed: longer than the gap
+/// between a long delay's echoes, so a tail that has not died is never
+/// frozen in it.
+const BYPASS_REST_SECONDS: f64 = 5.0;
+/// Quieter than this (−100 dBFS) is silence, for a bypassed plugin's tail.
+const BYPASS_SILENCE: f32 = 1e-5;
 
 /// What every plugin is handed for one block: the graph being processed and
 /// what came in from the hardware, for its sidechain, and the transport.
@@ -128,12 +135,17 @@ struct SlotRt {
     /// passes on its own output, so bypassing never shifts the timing.
     latency: usize,
     dry_line: Option<DelayLine>,
-    /// Samples the plugin still has to be fed, after it was skipped while
-    /// fully bypassed, before its output is valid again and the crossfade
-    /// back to it starts.
+    /// Samples the plugin still has to be fed, coming back from a full
+    /// bypass (in which it was fed silence, or rested), before its output
+    /// is valid again and the crossfade back to it starts.
     warmup: usize,
     /// Whether the previous block was bypassed.
     was_bypassed: bool,
+    /// Samples of silence the plugin has given back in a row, fed silence
+    /// while fully bypassed; from `rest_after` on its tail has died, and it
+    /// is no longer processed.
+    quiet: usize,
+    rest_after: usize,
     /// The sidechain signal, mixed afresh for every block.
     key: AudioBuffer,
     /// 0 = fully processed, 1 = fully bypassed.
@@ -172,6 +184,7 @@ impl SlotShared {
             latency,
         } = layout;
         let (max_block, sample_rate) = (config.max_block, config.sample_rate);
+        let rest_after = (BYPASS_REST_SECONDS * sample_rate).max(1.0) as usize;
         let (tx, rx) = RingBuffer::new(PARAM_QUEUE_CAPACITY);
         let shared = Arc::new(Self {
             id,
@@ -191,6 +204,10 @@ impl SlotShared {
                 dry_line: (latency > 0).then(|| DelayLine::new(channels, latency, max_block)),
                 warmup: 0,
                 was_bypassed: bypass,
+                // Just activated, it holds nothing: bypassed from the
+                // start, it rests from the start.
+                quiet: rest_after,
+                rest_after,
                 key: AudioBuffer::new(sidechain, max_block),
                 bypass_mix: if bypass { 1.0 } else { 0.0 },
                 fade_step: 1.0 / (BYPASS_FADE_SECONDS * sample_rate as f32).max(1.0),
@@ -341,17 +358,56 @@ impl SlotShared {
         let warming = rt.warmup > 0;
         let fading = rt.bypass_mix != target && !warming;
 
-        // Fully bypassed: skip the plugin entirely, unless it has parameter
-        // changes or MIDI waiting (a snapshot recall must still reach it,
-        // and so must the end of a note).
-        // Edits made in its own editor while it is bypassed count too: they
-        // reach it now, not as a stale burst when it is engaged.
-        if bypass && !fading && rt.events_in.is_empty() && !processor.has_waiting_input() {
-            if let Some(line) = rt.dry_line.as_ref() {
-                for ch in 0..audio.channels() {
-                    line.read(ch, audio.channel_mut(ch), rt.latency);
+        if !bypass {
+            rt.quiet = 0;
+        }
+        if bypass && !fading {
+            // Fully bypassed: what is heard is the dry signal. The plugin is
+            // fed silence, not the signal, so its tail (a delay's echoes, a
+            // reverb) dies away where nobody hears it, and it comes back
+            // empty, the way a pedal switched on hears only what comes
+            // after. Once it has been silent long enough it is not
+            // processed at all, unless it has parameter changes or MIDI
+            // waiting (a snapshot recall must still reach it, and so must
+            // the end of a note), or edits made in its own editor, which
+            // reach it now rather than as a stale burst when it is engaged.
+            let rested = rt.quiet >= rt.rest_after;
+            if rested && rt.events_in.is_empty() && !processor.has_waiting_input() {
+                if let Some(line) = rt.dry_line.as_ref() {
+                    for ch in 0..audio.channels() {
+                        line.read(ch, audio.channel_mut(ch), rt.latency);
+                    }
                 }
+                self.apply_mute(rt, audio);
+                self.meter_output(audio);
+                return;
             }
+            match rt.dry_line.as_ref() {
+                Some(line) => {
+                    rt.dry.set_frames(audio.frames());
+                    for ch in 0..audio.channels() {
+                        line.read(ch, rt.dry.channel_mut(ch), rt.latency);
+                    }
+                }
+                None => rt.dry.copy_from(audio),
+            }
+            audio.clear();
+            rt.events_out.clear();
+            processor.process(&mut ProcessContext {
+                audio,
+                sidechain: keyed.then_some(&rt.key),
+                events_in: &rt.events_in,
+                events_out: &mut rt.events_out,
+                transport,
+            });
+            // Garbage (NaN) is not silence: it keeps being fed until it is.
+            let quiet = audio.iter().flatten().all(|s| s.abs() < BYPASS_SILENCE);
+            rt.quiet = if quiet {
+                rt.quiet.saturating_add(audio.frames())
+            } else {
+                0
+            };
+            audio.copy_from(&rt.dry);
             self.apply_mute(rt, audio);
             self.meter_output(audio);
             return;
