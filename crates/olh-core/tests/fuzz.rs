@@ -1,6 +1,7 @@
 //! Mutation fuzzing of everything that takes input from outside: OSC
 //! packets and the commands they carry, MIDI bytes from any port, session
-//! files, plugin settings and controller files. Each case runs against a
+//! files, plugin settings and controller files, and the commands agents
+//! send over the control socket. Each case runs against a
 //! running engine with a realistic show loaded, processing audio after
 //! every step, and checks two things a live show cannot survive: a panic
 //! (a crash on stage) and output that is not finite or is dangerously loud
@@ -24,6 +25,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use olh_core::builtin::{self, BuiltinLoader};
+use olh_core::control::{self, BareHost};
 use olh_core::controllers::{ControlKind, ControllerKind};
 use olh_core::midi::{self, ControlTarget, MidiMessage};
 use olh_core::midi_route::{MidiDest, MidiSource};
@@ -288,6 +290,8 @@ struct Show {
     now: Rc<Cell<Instant>>,
     vox: ChainId,
     keys: ChainId,
+    /// The loudest sample that is not a finding.
+    loudest: f32,
 }
 
 fn config() -> AudioConfig {
@@ -429,6 +433,7 @@ impl Show {
             now,
             vox,
             keys,
+            loudest: LOUDEST,
         };
         show.run(4).expect("the show plays cleanly before fuzzing");
         show
@@ -449,7 +454,7 @@ impl Show {
             let out = self.rt.output();
             for ch in 0..out.channels() {
                 for (i, s) in out.channel(ch).iter().enumerate() {
-                    if !s.is_finite() || s.abs() > LOUDEST {
+                    if !s.is_finite() || s.abs() > self.loudest {
                         let kind = if s.is_finite() {
                             "runaway level"
                         } else {
@@ -1064,6 +1069,160 @@ fn fuzz_settings_and_controller_files() {
             show = Show::new();
         }
     }
+    findings.reached = reached.get();
+    findings.finish();
+}
+
+/// Commands an agent sends over the control socket, valid to begin with:
+/// every part of the show, by name and by id.
+fn control_seeds(show: &Show) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let engine = &show.engine;
+    let (vox, keys) = (show.vox.0, show.keys.0);
+    let synth = engine.chain(show.keys).unwrap().slots()[0].id().0;
+    let route = engine.midi_routes()[0].id.0;
+    let fader = engine.controllers()[0].controls[0].id.0;
+    vec![
+        json!({"command": "get_show"}),
+        json!({"command": "get_chain", "chain": "Vox"}),
+        json!({"command": "get_plugin", "slot": synth, "params": true}),
+        json!({"command": "get_meters"}),
+        json!({"command": "get_session"}),
+        json!({"command": "set_chain", "chain": "Vox", "output_gain_db": -6.0, "mute": false}),
+        json!({"command": "set_chain", "chain": keys, "input_gain_db": 3.0, "bypass": true, "midi_mute": true}),
+        json!({"command": "add_chain", "name": "New", "outputs": 2, "inputs": 1, "index": 0}),
+        json!({"command": "set_chain_shape", "chain": "Keys", "outputs": 1}),
+        json!({"command": "set_stereo_from", "chain": "Vox"}),
+        json!({"command": "move_chain", "chain": "Vox", "by": 1}),
+        json!({"command": "duplicate_chain", "chain": "Keys"}),
+        json!({"command": "remove_chain", "chain": vox}),
+        json!({"command": "add_plugin", "chain": "Vox", "plugin": "Trim", "index": 0}),
+        json!({"command": "move_plugin", "slot": "Vox/Trim", "chain": "Keys", "index": 1}),
+        json!({"command": "copy_plugin", "slot": "Alignment Delay", "chain": "Keys"}),
+        json!({"command": "set_plugin", "slot": "Test Synth", "bypass": true, "off": false, "mute": false}),
+        json!({"command": "remove_plugin", "slot": "Keys/Trim"}),
+        json!({"command": "replace_plugin", "slot": "Vox/Trim", "plugin": "Ducker"}),
+        json!({"command": "restart_plugin", "slot": synth}),
+        json!({"command": "rename_plugin", "slot": "Alignment Delay", "name": "Align"}),
+        json!({"command": "set_param", "slot": "Vox/Trim", "param": "Gain", "text": "-6 dB"}),
+        json!({"command": "set_param", "slot": synth, "param": 0, "value": 0.5}),
+        json!({"command": "set_param", "slot": "Alignment Delay", "param": "Delay", "text": "12 ms"}),
+        json!({"command": "get_params", "slot": "Alignment Delay", "filter": "del"}),
+        json!({"command": "param_text", "slot": "Vox/Trim", "param": 0, "value": 0.25}),
+        json!({"command": "set_sidechain", "slot": "Keys/Trim", "source": {"type": "chain", "chain": "Vox"}}),
+        json!({"command": "copy_plugin_settings", "from": "Vox/Trim", "to": "Keys/Trim"}),
+        json!({"command": "add_plugin_snapshot", "slot": synth, "name": "Soft"}),
+        json!({"command": "set_chain_input", "chain": "Keys", "first": 1}),
+        json!({"command": "set_chain_output", "chain": "Vox"}),
+        json!({"command": "set_chain_feed", "into": "Keys", "from": "Vox", "on": true}),
+        json!({"command": "add_route", "from": {"type": "hardware", "channel": 0}, "to": {"type": "chain", "chain": keys, "channel": 1}, "gain_db": -3.0}),
+        json!({"command": "remove_route", "from": {"type": "hardware", "channel": 0}, "to": {"type": "chain", "chain": vox, "channel": 0}}),
+        json!({"command": "capture_snapshot", "name": "Bridge"}),
+        json!({"command": "recall_snapshot", "snapshot": "Chorus"}),
+        json!({"command": "recall_next_snapshot"}),
+        json!({"command": "update_snapshot"}),
+        json!({"command": "set_snapshot_filter", "snapshot": "Verse", "filter": {"skip": ["tempo"], "skip_chains": [vox]}}),
+        json!({"command": "set_recall_mode", "mode": "full_state"}),
+        json!({"command": "add_snapshot_folder", "name": "Act 1", "snapshot": "Verse"}),
+        json!({"command": "move_snapshot", "snapshot": "Chorus", "folder": "Act 1", "index": 0}),
+        json!({"command": "delete_snapshot", "snapshot": "Verse"}),
+        json!({"command": "add_cue", "cue": {"type": "gain", "chain": vox, "output_gain_db": -10.0, "fade": 1.5}}),
+        json!({"command": "add_cue", "list": "Show", "cue": {"type": "group", "mode": "step_into", "cues": [{"type": "tempo", "bpm": 90.0}, {"type": "note"}]}}),
+        json!({"command": "add_cue", "cue": {"type": "state", "target": {"type": "plugin", "slot": synth}, "bypass": true}}),
+        json!({"command": "add_snapshot_cue", "snapshot": "Chorus"}),
+        json!({"command": "update_cue", "cue": "2 Chorus", "changes": {"fade": 0.5, "pre_wait": 0.2}}),
+        json!({"command": "move_cue", "cue": "4 Down", "index": 0}),
+        json!({"command": "copy_cue", "cue": "3 Faster"}),
+        json!({"command": "remove_cue", "cue": "1 Verse"}),
+        json!({"command": "go"}),
+        json!({"command": "go_back"}),
+        json!({"command": "fire_cue", "cue": "4 Down"}),
+        json!({"command": "set_next_cue", "cue": "3 Faster"}),
+        json!({"command": "step_cue", "by": -1}),
+        json!({"command": "stop_all_cues"}),
+        json!({"command": "add_cue_list", "name": "Encore"}),
+        json!({"command": "arm_cue_list", "list": "Show"}),
+        json!({"command": "set_tempo", "bpm": 128.0}),
+        json!({"command": "tap_tempo"}),
+        json!({"command": "play"}),
+        json!({"command": "seek", "beats": 16.0}),
+        json!({"command": "set_time_signature", "num": 7, "den": 8}),
+        json!({"command": "set_midi_clock", "sync": true, "offset_ms": 5.0}),
+        json!({"command": "set_tap_settings", "average": 6}),
+        json!({"command": "add_midi_route", "from": {"type": "port", "name": "Keys"}, "to": {"type": "plugin", "slot": synth}}),
+        json!({"command": "update_midi_route", "route": route, "changes": {"enabled": false, "transform": {"transpose": 12}}}),
+        json!({"command": "move_midi_route", "route": route, "index": 3}),
+        json!({"command": "send_midi", "data": "90 3C 7F; B0 07 40; E0 00 40"}),
+        json!({"command": "send_midi", "port": "Faders", "data": "B1 01 7F; 91 3C 7F"}),
+        json!({"command": "stop_all_notes"}),
+        json!({"command": "set_mapping", "trigger": {"type": "cc", "channel": 0, "controller": 10}, "target": {"type": "chain_mute", "chain": keys}}),
+        json!({"command": "remove_mapping", "target": {"type": "chain_output_gain", "chain": vox}}),
+        json!({"command": "assign_control", "control": fader, "target": {"type": "param", "slot": synth, "param": 0}}),
+        json!({"command": "update_assignment", "map": "Song 1", "index": 0, "changes": {"transform": {"output_min": 0.2, "reverse": true}}}),
+        json!({"command": "copy_assignment", "map": "Song 1", "index": 0}),
+        json!({"command": "add_control", "controller": "Faders", "kind": "knob", "name": "K1"}),
+        json!({"command": "update_controller", "controller": "Tablet", "changes": {"name": "Pad"}}),
+        json!({"command": "duplicate_controller_map", "map": "Song 1"}),
+        json!({"command": "activate_controller_map"}),
+        json!({"command": "set_osc", "enabled": true, "input_port": 50055}),
+        json!({"command": "add_osc_destination", "name": "QLab", "port": 53000}),
+        json!({"command": "set_latency_compensation", "on": false}),
+        json!({"command": "batch", "commands": [{"command": "go"}, {"command": "set_tempo", "bpm": 60.0}]}),
+    ]
+}
+
+/// What agents send: commands with wrong types, odd names and ids, huge
+/// and negative numbers, missing and extra fields. None may crash the show
+/// or put garbage on the outputs; what is refused is refused in words.
+#[test]
+#[ignore = "fuzzing: run with --ignored"]
+fn fuzz_control() {
+    let mut findings = Findings::new("control");
+    // Commands can turn every gain up as far as it goes, as a person can:
+    // a route at +24 dB into a chain at +24 dB in and +24 dB out is over
+    // +60 dBFS, as asked (whether to limit it is BH-026). Only what is not
+    // a number at all is garbage here.
+    let quiet = || {
+        let mut show = Show::new();
+        show.loudest = f32::INFINITY;
+        show
+    };
+    let mut show = quiet();
+    let seeds = control_seeds(&show);
+    let mut rng = Rng::new(findings.seed);
+    let scratch = std::env::temp_dir().join(format!("olh-fuzz-control-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&scratch);
+    let reached = Cell::new(0usize);
+    for iter in 0..iterations() {
+        let mut command = rng.pick(&seeds).clone();
+        for _ in 0..rng.below(4) {
+            mutate_json(&mut rng, &mut command, &seeds);
+        }
+        // Files are written only where the fuzzer says.
+        if let Some(object) = command.as_object_mut() {
+            if object.contains_key("path") {
+                object.insert(
+                    "path".into(),
+                    serde_json::json!(scratch.join("file").to_string_lossy()),
+                );
+            }
+        }
+        let text = command.to_string();
+        let went_wrong = findings.case(iter, &text, || {
+            let mut host = BareHost::default();
+            if let Ok(parsed) = control::parse(command.clone()) {
+                reached.set(reached.get() + 1);
+                let _ = control::execute(&mut show.engine, &mut host, parsed);
+            }
+            show.run(2)
+        });
+        // A show changed past recognition, or half-way through something:
+        // a fresh one.
+        if went_wrong || iter % 500 == 499 {
+            show = quiet();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
     findings.reached = reached.get();
     findings.finish();
 }

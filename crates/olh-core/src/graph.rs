@@ -1442,7 +1442,7 @@ impl RtProcessor {
             .sample_pos
             .store(self.transport.sample_pos, Ordering::Relaxed);
         if self.transport.playing {
-            self.transport.song_samples += frames as u64;
+            self.transport.song_samples = self.transport.song_samples.saturating_add(frames as u64);
             self.beats += frames as f64 * self.transport.tempo_bpm / 60.0 / self.config.sample_rate;
         }
         self.shared.beats.set(self.beats);

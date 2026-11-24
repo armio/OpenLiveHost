@@ -70,15 +70,18 @@ if [[ $universal == yes ]]; then
         rustup target add "${targets[@]}" > /dev/null
     fi
     binaries=()
+    tools=()
     for target in "${targets[@]}"; do
-        cargo build "$cargo_profile" -p olh-app --target "$target"
+        cargo build "$cargo_profile" -p olh-app -p olh-cli --target "$target"
         binaries+=("target/$target/$profile/openlivehost")
+        tools+=("target/$target/$profile/olh")
     done
     out=target/universal-apple-darwin/$profile
     mkdir -p "$out"
     lipo -create -output "$out/openlivehost" "${binaries[@]}"
+    lipo -create -output "$out/olh" "${tools[@]}"
 else
-    cargo build "$cargo_profile" -p olh-app
+    cargo build "$cargo_profile" -p olh-app -p olh-cli
     out=target/$profile
 fi
 
@@ -87,17 +90,24 @@ app=$out/OpenLiveHost.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$out/openlivehost" "$app/Contents/MacOS/openlivehost"
+# The command line tool, beside it: `olh mcp` connects AI agents to the app
+# (docs/AGENTS.md).
+cp "$out/olh" "$app/Contents/MacOS/olh"
 sed "s/@VERSION@/$version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
 cp "$here/OpenLiveHost.icns" "$app/Contents/Resources/OpenLiveHost.icns"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 plutil -lint -s "$app/Contents/Info.plist"
 
+# What is inside is signed before the bundle around it.
 if [[ -n $identity ]]; then
-    codesign --force --timestamp --options runtime \
-        --entitlements "$here/OpenLiveHost.entitlements" \
-        --sign "$identity" "$app"
+    for code in "$app/Contents/MacOS/olh" "$app"; do
+        codesign --force --timestamp --options runtime \
+            --entitlements "$here/OpenLiveHost.entitlements" \
+            --sign "$identity" "$code"
+    done
     signed="signed by $identity"
 else
+    codesign --force --sign - "$app/Contents/MacOS/olh"
     codesign --force --sign - "$app"
     signed="signed for this Mac only"
 fi

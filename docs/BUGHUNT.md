@@ -44,6 +44,7 @@ opens again".
 | `fuzz_midi` | MIDI byte streams from any port, clock bytes with timestamps | MIDI learn, controllers, MIDI clock, the routes that play plugins on the audio thread |
 | `fuzz_session` | session files, mostly with edits that keep the JSON valid | open with audio running, recall every snapshot, fire cues, save, reopen |
 | `fuzz_settings_and_controller_files` | plugin settings and controller files | apply, import, move the controls |
+| `fuzz_control` | commands agents send over the control socket: valid ones for every part of the show, then wrong types, odd names and ids, huge numbers, missing and extra fields | parse → resolve names → every engine operation, with audio after each |
 
 They are ignored in the ordinary test run. To run them:
 
@@ -86,6 +87,7 @@ What they find is a lead, not a finding, until step 3.
 | Plugin hosting (unsafe) | `olh-plugins/src/vst3/*`, `au/*`, `olh-audio/src/coreaudio.rs`, `cores.rs`, `olh-app/src/editor_window.rs` | callbacks outliving what they point to, refcounts, sizes passed to C, plugin-supplied counts trusted, main-thread rules, teardown order, panics crossing into C |
 | Engine state | `olh-core/src/engine.rs`, `engine/*`, `session.rs`, `snapshots.rs`, `cues.rs`, `controllers.rs` | ids left pointing at removed things, sessions with duplicate or absurd values, what a save does not keep, fades and recalls racing, GO after edits |
 | Network and files | `olh-core/src/osc.rs`, `remote.rs`, `olh-audio/src/osc.rs`, `olh-plugins/src/presets.rs`, every `from_json` | parsers trusting lengths, paths built from names, what an unauthenticated sender can make the show do |
+| Agent control | `olh-core/src/control.rs`, `control/*`, `olh-app/src/agent.rs`, `olh-cli/src/agent.rs`, `mcp.rs` | who can open the socket, a command that does more (or less) than the same action in the app, names resolving to the wrong thing, unsaved work thrown away, a slow command holding up the interface |
 | Interface | `olh-app/src/*` | actions applied to the wrong thing after a list changed, windows and state lost on hide or focus changes |
 
 ### 3. Triage
@@ -155,6 +157,8 @@ a failing test before it was fixed.
 | BH-021 | S2 | VST3 took 256 MIDI events a block and dropped the newest, note-offs included (stuck notes). Now 1024, as many as the host sends. | review |
 | BH-022 | S3 | A NUL inside an OSC string corrupted the whole packet. | fuzz |
 | BH-023 | S3 | Additions on channel numbers and ids from a file overflowed (a panic in debug builds). | fuzz (debug build) |
+| BH-038 | S2 | A transport position beyond any show (seek to 10¹⁸ beats) overflowed the song-sample count on the audio thread: a panic in debug builds, a position jumping back to zero in release builds. Positions are held below ten million beats, and the count saturates. | fuzz (agent commands, debug build) |
+| BH-039 | S3 | Stepping the next cue by a huge number of steps, and showing a position near the largest number, overflowed. | fuzz (agent commands, debug build) |
 
 ### Open
 
@@ -166,7 +170,7 @@ and not yet checked.
 |---|---|---|---|
 | BH-024 | S0? | Audio Unit v3 instantiation and its view request spin the main run loop in its default mode inside the interface's event handler. A window-focus event arriving meanwhile makes winit panic, taking the app down; at best the interface freezes for up to 20 s. | reported; needs a Mac to reproduce |
 | BH-025 | S1 | A fully bypassed plugin is not processed at all, so a delay or reverb plays the previous song's tail when engaged later. | seen; fix by resetting a plugin when it comes back from a full bypass (a design choice) |
-| BH-026 | S1 | Bad-audio protection only catches non-finite samples, only at the end of a chain: a plugin blowing up to huge finite values reaches the PA, and a NaN can poison the plugins after it. | seen; per-plugin checks and an output safety limiter to decide |
+| BH-026 | S1 | Bad-audio protection only catches non-finite samples, only at the end of a chain: a plugin blowing up to huge finite values reaches the PA, and a NaN can poison the plugins after it. Nothing limits what gains add up to either: a route at +20 dB into a chain at +24 dB in and +24 dB out reached +61 dBFS (found by `fuzz_control`, which now counts only non-finite output for that reason). | seen; per-plugin checks and an output safety limiter to decide |
 | BH-001 | S2 | OSC control listens on every network interface with no authentication when it is on: anyone on the network can fire cues, recall snapshots or stop all notes, read the snapshot and cue names, and flood the show with "add snapshot" (which slows feedback down as snapshots pile up). | seen; off by default |
 | BH-027 | S2 | Routing changes swap the graph without ramps (clicks), and two swaps before one block skip the latency-compensation crossfade. | reported |
 | BH-028 | S2 | Stop all notes sends CC 123, which VST3 instruments rarely map: notes the routes do not track keep sounding. | reported |

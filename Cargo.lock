@@ -2807,12 +2807,14 @@ name = "olh-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "env_logger",
  "log",
  "olh-audio",
  "olh-core",
  "olh-plugins",
+ "serde_json",
 ]
 
 [[package]]

@@ -178,6 +178,15 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   request. Any cue can fire from
   an OSC address of its own, and a send-OSC cue sends a message to a
   lighting desk, QLab or another computer. `olh run` answers OSC too.
+- **Agent control** — anything you can do in the app, an AI agent or a
+  script can do: build a show, add and set plugins (parameters by name, set
+  to "-6 dB" as the plugin shows it), patch, store and recall snapshots,
+  write and fire cues, set up MIDI and controllers, read levels, take a
+  picture of the window. `olh mcp` gives Claude every command as a tool;
+  `olh do` sends them from a script; `olh edit` changes a show file without
+  audio. Only this computer's user can connect, what an agent does shows in
+  the status line, and *Setup → Agent control* turns it off. See
+  [docs/AGENTS.md](docs/AGENTS.md).
 - **Low latency** — input and output run in a single CoreAudio callback with
   nothing buffered in between, so the round trip is whatever your interface
   and buffer size give you. That holds with two devices too: they are
@@ -442,6 +451,23 @@ cargo run --release -p olh-cli -- run examples/line-check.olh
 `olh run --cores 2` processes on two cores instead of one per performance
 core; `--cores 1` processes one chain at a time.
 
+Every command the app takes from agents, `olh` sends from the terminal: to
+the running app or `olh run` with `olh do`, to a show file with `olh edit`,
+and to Claude as MCP tools with `olh mcp`
+([docs/AGENTS.md](docs/AGENTS.md)):
+
+```bash
+cargo run --release -p olh-cli -- do set_chain chain=Vox mute=true
+```
+
+```bash
+cargo run --release -p olh-cli -- edit tour.olh add_chain name=Keys
+```
+
+```bash
+claude mcp add openlivehost -- /Applications/OpenLiveHost.app/Contents/MacOS/olh mcp
+```
+
 ## Session files
 
 Sessions (`.olh`) are plain JSON: chains, routes, MIDI routes, snapshots, cue lists and MIDI
@@ -453,11 +479,11 @@ in version control and fixed by hand. See
 
 | Crate | What it is |
 | --- | --- |
-| [`olh-core`](crates/olh-core) | The real-time engine: chains, routing, MIDI routing, snapshots, cues, MIDI mappings, sessions, and the plugin abstraction. No platform dependencies. |
+| [`olh-core`](crates/olh-core) | The real-time engine: chains, routing, MIDI routing, snapshots, cues, MIDI mappings, sessions, the plugin abstraction, and the commands agents send. No platform dependencies. |
 | [`olh-plugins`](crates/olh-plugins) | Plugin formats: Audio Units and VST3. |
 | [`olh-audio`](crates/olh-audio) | CoreAudio device I/O, a null driver, MIDI input. |
 | [`olh-app`](crates/olh-app) | The desktop application (`openlivehost`). |
-| [`olh-cli`](crates/olh-cli) | The command line tool (`olh`). |
+| [`olh-cli`](crates/olh-cli) | The command line tool (`olh`), and the MCP server for agents. |
 | [`olh-test-vst3`](crates/olh-test-vst3) | A small VST3 plugin the host is tested against. |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the threading model

@@ -1,7 +1,7 @@
 //! Keeps an audio stream and the engine in step: the engine is only ever
 //! started with the configuration of the stream that will drive it.
 
-use olh_audio::{AudioStream, DeviceInfo, StreamInfo, StreamRequest, NULL_DEVICE_ID};
+use crate::{AudioStream, DeviceInfo, StreamInfo, StreamRequest, NULL_DEVICE_ID};
 use olh_core::Engine;
 
 pub struct AudioManager {
@@ -15,7 +15,7 @@ impl AudioManager {
         Self {
             stream: None,
             request,
-            devices: olh_audio::devices(),
+            devices: crate::devices(),
         }
     }
 
@@ -28,7 +28,7 @@ impl AudioManager {
     }
 
     pub fn refresh_devices(&mut self) {
-        self.devices = olh_audio::devices();
+        self.devices = crate::devices();
     }
 
     pub fn info(&self) -> Option<&StreamInfo> {
@@ -55,7 +55,7 @@ impl AudioManager {
     }
 
     fn try_start(&mut self, engine: &mut Engine, request: &StreamRequest) -> Result<(), String> {
-        let prepared = olh_audio::prepare(request).map_err(|e| e.to_string())?;
+        let prepared = crate::prepare(request).map_err(|e| e.to_string())?;
         let processor = engine
             .start(prepared.info().engine_config())
             .map_err(|e| e.to_string())?;

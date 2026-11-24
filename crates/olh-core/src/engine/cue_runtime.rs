@@ -554,7 +554,7 @@ impl Engine {
             // Past the end: one step up is the last.
             None => steps.len() as isize,
         };
-        let to = (at + by).clamp(0, steps.len() as isize - 1) as usize;
+        let to = at.saturating_add(by).clamp(0, steps.len() as isize - 1) as usize;
         self.cue_state.entry(list).or_default().next = Some(steps[to].cue);
     }
 

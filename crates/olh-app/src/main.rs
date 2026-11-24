@@ -1,7 +1,7 @@
 //! OpenLiveHost — a live sound plugin host.
 
+mod agent;
 mod app;
-mod audio;
 #[cfg(target_os = "macos")]
 mod capture;
 mod editor_window;

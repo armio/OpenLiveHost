@@ -461,6 +461,8 @@ pub enum Action {
     /// Look for a plugin's presets again.
     RefreshPresets(SlotId),
     SetSettingsAcrossKinds(bool),
+    /// Let agents and scripts on this computer control the show, or not.
+    SetAgentControl(bool),
     /// OSC control on or off, and its input and output ports.
     SetOsc(bool, u16, u16),
     AddOscDestination,
