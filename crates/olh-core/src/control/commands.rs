@@ -1115,6 +1115,18 @@ commands! {
         target: ControlTarget,
     }
 
+    /// Change a MIDI learn mapping: `changes` holds the fields to set, as
+    /// get_midi shows them (trigger, target, transform). The transform
+    /// scales, reverses, limits and curves the value, or makes a knob a
+    /// relative encoder or a key, pad or pedal a toggle, as for a
+    /// controller's control.
+    ["midi", write] update_mapping => UpdateMapping {
+        /// What it drives now.
+        target: ControlTarget,
+        /// The fields to set.
+        changes: Value,
+    }
+
     /// Forget what drives something by MIDI learn.
     ["midi", write] remove_mapping => RemoveMapping {
         /// What it drove.

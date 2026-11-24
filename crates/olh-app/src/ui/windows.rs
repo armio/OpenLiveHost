@@ -1047,80 +1047,122 @@ pub fn mappings_window(
         .open(&mut open)
         .collapsible(false)
         .default_pos([320.0, 120.0])
-        .default_size([480.0, 400.0])
+        .default_size([520.0, 560.0])
         .show(ctx, |ui| {
-            midi_inputs_notice(ui, midi_ports);
-            ui.add_space(8.0);
-
-            kit::section(ui, "Assign a control", |ui| {
-                ui.add(
-                    Label::new(RichText::new(
-                        "Choose MIDI learn in the menu of a chain, gain, plugin, parameter, \
-                         snapshot or cue, then move the control. These have no menu of \
-                         their own:",
-                    ))
-                    .wrap(),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (label, target) in [
-                        ("GO", ControlTarget::NextCue),
-                        ("Back", ControlTarget::PreviousCue),
-                        ("Tap tempo", ControlTarget::TapTempo),
-                        ("Play/stop", ControlTarget::TransportPlay),
-                        ("Return to zero", ControlTarget::ReturnToZero),
-                        ("Clock sync", ControlTarget::ClockSync),
-                        ("Stop all notes", ControlTarget::StopAllNotes),
-                    ] {
-                        if Pill::new(label).show(ui).clicked() {
-                            actions.push(Action::Learn(target));
-                        }
-                    }
-                });
-            });
-
-            ui.label(kit::caption(match mappings.len() {
-                0 => "Assigned controls".to_string(),
-                n => format!("Assigned controls · {n}"),
-            }));
-            ui.add_space(2.0);
+            // One scroll for it all, so the list of controls, whose
+            // transforms open in place, can use the whole window.
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if mappings.is_empty() {
-                        kit::empty_state(
-                            ui,
-                            "No controls assigned yet",
-                            "Assigned controls are saved with the session.",
-                        );
-                    }
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for (mapping, label) in mappings {
-                        kit::row_frame(false, false).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.set_height(theme::ROW_HEIGHT);
-                                ui.add_sized(
-                                    [120.0, 18.0],
-                                    Label::new(kit::figure(mapping.trigger.label())),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if Pill::new("Remove")
-                                        .kind(Kind::Ghost)
-                                        .show(ui)
-                                        .on_hover_text("Stop this control from driving it")
-                                        .clicked()
-                                    {
-                                        actions.push(Action::RemoveMapping(mapping.target));
-                                    }
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        ui.add(Label::new(label).truncate());
-                                    });
-                                });
-                            });
-                        });
-                    }
+                    mappings_contents(ui, mappings, midi_ports, actions)
                 });
         });
     state.show_mappings = open;
+}
+
+fn mappings_contents(
+    ui: &mut Ui,
+    mappings: &[(MidiMapping, String)],
+    midi_ports: &[String],
+    actions: &mut Vec<Action>,
+) {
+    midi_inputs_notice(ui, midi_ports);
+    ui.add_space(8.0);
+
+    kit::section(ui, "Assign a control", |ui| {
+        ui.add(
+            Label::new(RichText::new(
+                "Choose MIDI learn in the menu of a chain, gain, plugin, parameter, \
+                         snapshot or cue, then move the control. These have no menu of \
+                         their own:",
+            ))
+            .wrap(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (label, target) in [
+                ("GO", ControlTarget::NextCue),
+                ("Back", ControlTarget::PreviousCue),
+                ("Tap tempo", ControlTarget::TapTempo),
+                ("Play/stop", ControlTarget::TransportPlay),
+                ("Return to zero", ControlTarget::ReturnToZero),
+                ("Clock sync", ControlTarget::ClockSync),
+                ("Stop all notes", ControlTarget::StopAllNotes),
+            ] {
+                if Pill::new(label).show(ui).clicked() {
+                    actions.push(Action::Learn(target));
+                }
+            }
+        });
+    });
+
+    ui.label(kit::caption(match mappings.len() {
+        0 => "Assigned controls".to_string(),
+        n => format!("Assigned controls · {n}"),
+    }));
+    ui.add_space(2.0);
+    if mappings.is_empty() {
+        kit::empty_state(
+            ui,
+            "No controls assigned yet",
+            "Assigned controls are saved with the session.",
+        );
+    }
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for (mapping, label) in mappings {
+        kit::row_frame(false, false).show(ui, |ui| {
+            ui.push_id(mapping.target, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(theme::ROW_HEIGHT);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(150.0, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(150.0);
+                            ui.label(kit::figure(mapping.trigger.label()))
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Pill::new("Remove")
+                            .kind(Kind::Ghost)
+                            .show(ui)
+                            .on_hover_text("Stop this control from driving it")
+                            .clicked()
+                        {
+                            actions.push(Action::RemoveMapping(mapping.target));
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(Label::new(label).truncate());
+                        });
+                    });
+                });
+                // An action such as GO fires when pressed:
+                // nothing to change on the way.
+                if !mapping.target.is_one_shot() {
+                    transform_row(ui, mapping, actions);
+                }
+            });
+        });
+    }
+}
+
+/// How a learned control's value is changed on the way, in a few words
+/// that open into the editor.
+fn transform_row(ui: &mut Ui, mapping: &MidiMapping, actions: &mut Vec<Action>) {
+    let summary =
+        super::controllers::mapping_transform_summary(mapping.trigger, &mapping.transform);
+    egui::CollapsingHeader::new(kit::hint(summary))
+        .id_salt("transform")
+        .show(ui, |ui| {
+            let mut transform = mapping.transform;
+            if super::controllers::mapping_transform_editor(
+                ui,
+                mapping.trigger,
+                mapping.target,
+                &mut transform,
+            ) {
+                actions.push(Action::SetMappingTransform(mapping.target, transform));
+            }
+        });
 }
 
 #[cfg(test)]

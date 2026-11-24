@@ -1215,6 +1215,12 @@ impl App {
                 self.engine.remove_mapping(target);
                 Ok(None)
             }
+            Action::SetMappingTransform(target, transform) => {
+                self.engine
+                    .set_mapping_transform(target, transform)
+                    .map_err(|e| e.to_string())?;
+                Ok(None)
+            }
 
             Action::ShowMidiRouting(slot) => {
                 self.state.show_midi_routing = true;

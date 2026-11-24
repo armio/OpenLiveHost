@@ -147,9 +147,12 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   tempo cue can set it.
 - **MIDI control** — MIDI learn for gains, mutes, bypasses, plugin
   parameters, snapshot recall, cues, tap tempo, the transport and stop all
-  notes. MIDI
-  assigned to a control plays no plugin. Controllers plugged in mid-session
-  are picked up automatically.
+  notes. Each learned control can be reversed, limited to part of its
+  travel (*Input*) and of what it drives (*Output*), put on a curve, read as
+  a relative encoder, or made a toggle: a pad or pedal that switches what it
+  drives each press, or holds it while down. MIDI assigned to a control
+  plays no plugin. Controllers plugged in mid-session are picked up
+  automatically.
 - **Hardware controllers** — *Setup → Controllers* defines each piece of
   hardware once: a MIDI controller (its input, and an output for feedback),
   a Mackie Control surface (its faders, V-pots, buttons and scribble strips
@@ -349,7 +352,9 @@ Notes for macOS:
    with **GO**. The button says which cue it is about to fire.
 9. Most controls have *MIDI learn* in their menu (the `⋯` of a chain, plugin,
    parameter, snapshot or the cue list, and the panel of a gain): choose it
-   and move a control.
+   and move a control. *Setup → MIDI control* lists what is learned, and
+   under each one how it is changed on the way: *Reverse*, *Toggle*,
+   *Curve*, the *Encoder* kind, and the *Input* and *Output* ranges.
 10. Add an instrument (or the built-in *Test Synth*) to a chain: it plays
     from every MIDI input straight away. *Setup → MIDI routing* (or the
     instrument's `⋯` menu) lists the routes. Add more from one keyboard to

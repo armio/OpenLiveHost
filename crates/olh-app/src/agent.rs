@@ -723,6 +723,7 @@ pub fn command_for(action: &ui::Action) -> Option<&'static str> {
         A::Learn(_) => "midi_learn",
         A::CancelLearn => "cancel_midi_learn",
         A::RemoveMapping(_) => "remove_mapping",
+        A::SetMappingTransform(..) => "update_mapping",
         A::ShowMidiRouting(_) => "show_window",
         A::AddMidiRoute(..) => "add_midi_route",
         A::UpdateMidiRoute(_) => "update_midi_route",

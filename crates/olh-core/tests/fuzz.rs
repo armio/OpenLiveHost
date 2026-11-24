@@ -328,9 +328,43 @@ impl Show {
             .add_midi_route(MidiSource::AllInputs, MidiDest::Plugin { slot: synth_slot })
             .unwrap();
 
-        // A MIDI-learned fader on the vocal's output gain.
+        // A MIDI-learned fader on the vocal's output gain, a relative
+        // encoder on the synth's first parameter, and a pedal toggling the
+        // keys' bypass.
         engine.start_midi_learn(ControlTarget::ChainOutputGain { chain: vox });
         engine.handle_midi(&[0xB0, 7, 64]);
+        let encoder = ControlTarget::Param {
+            slot: synth_slot,
+            param: 0,
+        };
+        engine.start_midi_learn(encoder);
+        engine.handle_midi(&[0xB0, 16, 1]);
+        engine
+            .set_mapping_transform(
+                encoder,
+                olh_core::controllers::Transform {
+                    relative: Some(olh_core::controllers::Relative::SignedBit),
+                    output_min: 0.1,
+                    output_max: 0.9,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let pedal = ControlTarget::ChainBypass { chain: keys };
+        engine.start_midi_learn(pedal);
+        engine.handle_midi(&[0xB0, 64, 127]);
+        engine
+            .set_mapping_transform(
+                pedal,
+                olh_core::controllers::Transform {
+                    toggle: true,
+                    reverse: true,
+                    input_min: 0.9,
+                    input_max: 0.1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
 
         // A controller with a learned fader and button, in a map.
         let controller = engine.add_controller(
@@ -1156,6 +1190,9 @@ fn control_seeds(show: &Show) -> Vec<serde_json::Value> {
         json!({"command": "send_midi", "port": "Faders", "data": "B1 01 7F; 91 3C 7F"}),
         json!({"command": "stop_all_notes"}),
         json!({"command": "set_mapping", "trigger": {"type": "cc", "channel": 0, "controller": 10}, "target": {"type": "chain_mute", "chain": keys}}),
+        json!({"command": "update_mapping", "target": {"type": "chain_mute", "chain": keys}, "changes": {"transform": {"toggle": true, "output_max": 0.2}}}),
+        json!({"command": "update_mapping", "target": {"type": "chain_output_gain", "chain": vox}, "changes": {"transform": {"relative": "binary_offset", "logarithmic": true, "input_min": 1.0, "input_max": 1.0}}}),
+        json!({"command": "update_mapping", "target": {"type": "chain_output_gain", "chain": vox}, "changes": {"target": {"type": "chain_mute", "chain": keys}}}),
         json!({"command": "remove_mapping", "target": {"type": "chain_output_gain", "chain": vox}}),
         json!({"command": "assign_control", "control": fader, "target": {"type": "param", "slot": synth, "param": 0}}),
         json!({"command": "update_assignment", "map": "Song 1", "index": 0, "changes": {"transform": {"output_min": 0.2, "reverse": true}}}),

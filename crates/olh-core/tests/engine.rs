@@ -1161,6 +1161,257 @@ fn midi_learn_and_mappings_drive_the_session() {
 }
 
 #[test]
+fn learned_controls_are_scaled_reversed_and_switched() {
+    use olh_core::controllers::{Relative, Transform};
+
+    let mut engine = engine();
+    let chain = stereo_chain(&mut engine, "Main");
+    let trim = engine
+        .add_plugin(chain, None, &builtin::descriptor("gain").unwrap())
+        .unwrap();
+    let param = ControlTarget::Param {
+        slot: trim,
+        param: gain::GAIN,
+    };
+    let level = |engine: &mut Engine| engine.param_value(trim, gain::GAIN).unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-4;
+    let transform_of = |engine: &Engine, target: ControlTarget| {
+        engine
+            .mappings()
+            .iter()
+            .find(|m| m.target == target)
+            .unwrap()
+            .transform
+    };
+
+    // A knob, reversed and limited to the middle half of the parameter.
+    let knob = MidiTrigger::Cc {
+        channel: 0,
+        controller: 20,
+    };
+    engine.set_mapping(knob, param);
+    assert!(transform_of(&engine, param).is_default());
+    engine
+        .set_mapping_transform(
+            param,
+            Transform {
+                reverse: true,
+                output_min: 0.25,
+                output_max: 0.75,
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    engine.handle_midi(&[0xB0, 20, 127]);
+    assert!(near(level(&mut engine), 0.25));
+    engine.handle_midi(&[0xB0, 20, 0]);
+    assert!(near(level(&mut engine), 0.75));
+
+    // Only the top half of the knob's travel, on a curve.
+    engine
+        .set_mapping_transform(
+            param,
+            Transform {
+                input_min: 0.5,
+                logarithmic: true,
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    engine.handle_midi(&[0xB0, 20, 40]);
+    assert!(near(level(&mut engine), 0.0));
+    engine.handle_midi(&[0xB0, 20, 95]);
+    let x = (95.0f32 / 127.0 - 0.5) / 0.5;
+    assert!(near(level(&mut engine), f64::from(x * x)));
+    engine.handle_midi(&[0xB0, 20, 127]);
+    assert!(near(level(&mut engine), 1.0));
+
+    // A relative encoder moves it from where it is.
+    engine.set_param(trim, gain::GAIN, 0.5).unwrap();
+    engine
+        .set_mapping_transform(
+            param,
+            Transform {
+                relative: Some(Relative::TwosComplement),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    engine.handle_midi(&[0xB0, 20, 3]);
+    assert!(near(level(&mut engine), 0.53));
+    engine.handle_midi(&[0xB0, 20, 127]);
+    assert!(near(level(&mut engine), 0.52));
+    // Learned again from another knob, it keeps its transform.
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 21,
+        },
+        param,
+    );
+    assert_eq!(
+        transform_of(&engine, param).relative,
+        Some(Relative::TwosComplement)
+    );
+
+    // A pad switches a mute each press, as learned; momentary, it mutes
+    // while held; reversed, it mutes until held.
+    let mute = ControlTarget::ChainMute { chain };
+    let muted = |engine: &Engine| engine.chain(chain).unwrap().mute();
+    engine.set_mapping(
+        MidiTrigger::Note {
+            channel: 0,
+            note: 36,
+        },
+        mute,
+    );
+    assert!(transform_of(&engine, mute).toggle);
+    engine.handle_midi(&[0x90, 36, 100]);
+    engine.handle_midi(&[0x80, 36, 0]);
+    assert!(muted(&engine));
+    engine
+        .set_mapping_transform(mute, Transform::default())
+        .unwrap();
+    engine.set_chain_mute(chain, false).unwrap();
+    engine.handle_midi(&[0x90, 36, 100]);
+    assert!(muted(&engine));
+    engine.handle_midi(&[0x80, 36, 0]);
+    assert!(!muted(&engine));
+    engine
+        .set_mapping_transform(
+            mute,
+            Transform {
+                reverse: true,
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    engine.handle_midi(&[0x90, 36, 100]);
+    assert!(!muted(&engine));
+    engine.handle_midi(&[0x80, 36, 0]);
+    assert!(muted(&engine));
+
+    // A sustain pedal as a toggle: each push past the middle switches the
+    // bypass from where it is, whatever changed it in between.
+    let bypass = ControlTarget::SlotBypass { slot: trim };
+    let bypassed = |engine: &Engine| engine.slot(trim).unwrap().bypass();
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 64,
+        },
+        bypass,
+    );
+    engine
+        .set_mapping_transform(
+            bypass,
+            Transform {
+                toggle: true,
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    engine.handle_midi(&[0xB0, 64, 127]);
+    assert!(bypassed(&engine));
+    engine.handle_midi(&[0xB0, 64, 120]);
+    assert!(bypassed(&engine), "still down is not another press");
+    engine.handle_midi(&[0xB0, 64, 0]);
+    assert!(bypassed(&engine), "letting go does nothing");
+    engine.handle_midi(&[0xB0, 64, 127]);
+    assert!(!bypassed(&engine));
+    engine.handle_midi(&[0xB0, 64, 0]);
+    engine.set_bypass(trim, true).unwrap();
+    engine.handle_midi(&[0xB0, 64, 127]);
+    assert!(!bypassed(&engine));
+
+    // A pad toggling a parameter between two settings.
+    engine.set_mapping(
+        MidiTrigger::Note {
+            channel: 0,
+            note: 38,
+        },
+        param,
+    );
+    assert!(
+        transform_of(&engine, param).relative.is_none(),
+        "a knob's transform does not carry over to a pad"
+    );
+    engine
+        .set_mapping_transform(
+            param,
+            Transform {
+                toggle: true,
+                output_min: 0.2,
+                output_max: 0.6,
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    engine.set_param(trim, gain::GAIN, 0.2).unwrap();
+    engine.handle_midi(&[0x90, 38, 100]);
+    assert!(near(level(&mut engine), 0.6));
+    engine.handle_midi(&[0x80, 38, 0]);
+    assert!(near(level(&mut engine), 0.6));
+    engine.handle_midi(&[0x90, 38, 100]);
+    assert!(near(level(&mut engine), 0.2));
+
+    // Nothing is learned to the output gain.
+    assert!(engine
+        .set_mapping_transform(
+            ControlTarget::ChainOutputGain { chain },
+            Transform::default()
+        )
+        .is_err());
+
+    // Saved and loaded, every transform is kept; one as learned is not
+    // written at all, which is what files from before transforms mean.
+    let session = engine.to_session();
+    let json: serde_json::Value = serde_json::from_str(&session.to_json().unwrap()).unwrap();
+    let stored = json["midi_mappings"].as_array().unwrap();
+    assert_eq!(stored.len(), 3);
+    let of = |target: &str| {
+        stored
+            .iter()
+            .find(|m| m["target"]["type"] == target)
+            .unwrap()
+            .get("transform")
+            .cloned()
+    };
+    assert_eq!(
+        of("chain_mute"),
+        Some(serde_json::json!({ "reverse": true }))
+    );
+    assert_eq!(
+        of("slot_bypass"),
+        Some(serde_json::json!({ "toggle": true }))
+    );
+    let mut other = crate::engine();
+    assert!(other.load_session(session.clone()).is_empty());
+    assert_eq!(other.mappings(), engine.mappings());
+
+    // A pad that does what learning gives is not written with a transform,
+    // and loads as a toggle again.
+    engine
+        .set_mapping_transform(
+            mute,
+            Transform {
+                toggle: true,
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&engine.to_session().to_json().unwrap()).unwrap();
+    let pad = json["midi_mappings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["target"]["type"] == "chain_mute")
+        .unwrap();
+    assert!(pad.get("transform").is_none(), "{pad}");
+}
+
+#[test]
 fn sessions_round_trip_and_keep_missing_plugins() {
     let (mut engine, _probe) = engine_with_probe();
     engine.set_name("Friday night");

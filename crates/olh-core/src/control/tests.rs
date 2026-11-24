@@ -641,3 +641,54 @@ fn absurd_positions_and_steps_are_held_in_range() {
     let text = crate::transport::TimeSignature::default().position_text(f64::MAX);
     assert!(!text.is_empty());
 }
+
+#[test]
+fn a_learned_control_is_changed_field_by_field() {
+    let (mut engine, mut host) = show();
+    let added = run(
+        &mut engine,
+        &mut host,
+        json!({"command": "add_chain", "name": "Vox"}),
+    );
+    let mute = json!({"type": "chain_mute", "chain": added["chain"]});
+    run(
+        &mut engine,
+        &mut host,
+        json!({"command": "set_mapping", "trigger": {"type": "note", "channel": 0, "note": 36}, "target": mute}),
+    );
+    // As learned, a pad switches what it drives each press.
+    let midi = run(&mut engine, &mut host, json!({"command": "get_midi"}));
+    assert_eq!(midi["mappings"][0]["transform"], json!({"toggle": true}));
+
+    let changed = run(
+        &mut engine,
+        &mut host,
+        json!({"command": "update_mapping", "target": mute, "changes": {"transform": {"reverse": true, "curve": true}}}),
+    );
+    assert!(
+        changed["not_applied"].to_string().contains("curve"),
+        "{changed}"
+    );
+    let midi = run(&mut engine, &mut host, json!({"command": "get_midi"}));
+    assert_eq!(
+        midi["mappings"][0]["transform"],
+        json!({"toggle": true, "reverse": true}),
+        "the rest of the transform is kept"
+    );
+
+    run(
+        &mut engine,
+        &mut host,
+        json!({"command": "update_mapping", "target": mute, "changes": {"trigger": {"type": "cc", "channel": 0, "controller": 64}}}),
+    );
+    let midi = run(&mut engine, &mut host, json!({"command": "get_midi"}));
+    assert_eq!(midi["mappings"][0]["trigger"]["type"], "cc");
+    assert_eq!(midi["mappings"].as_array().unwrap().len(), 1);
+
+    let err = fails(
+        &mut engine,
+        &mut host,
+        json!({"command": "update_mapping", "target": {"type": "chain_bypass", "chain": added["chain"]}, "changes": {}}),
+    );
+    assert!(err.contains("set_mapping"), "{err}");
+}

@@ -1885,6 +1885,22 @@ fn carry_out(engine: &mut Engine, host: &mut dyn Host, command: &Command) -> Res
             engine.set_mapping(*trigger, *target);
             done()
         }
+        C::UpdateMapping { target, changes } => {
+            let current = engine
+                .mappings()
+                .iter()
+                .find(|m| m.target == *target)
+                .copied()
+                .ok_or_else(|| "Nothing is learned to that; set_mapping makes one".to_string())?;
+            let (new, notes): (view::Mapping, _) =
+                changed(&view::Mapping::from(current), changes, "mapping")?;
+            let new = crate::midi::MidiMapping::from(new);
+            if new.target != *target {
+                r::target(engine, &new.target)?;
+            }
+            engine.update_mapping(*target, new).map_err(engine_err)?;
+            with_notes(done(), notes)
+        }
         C::RemoveMapping { target } => {
             engine.remove_mapping(*target);
             done()

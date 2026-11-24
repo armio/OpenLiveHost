@@ -574,6 +574,8 @@ pub enum Action {
     Learn(ControlTarget),
     CancelLearn,
     RemoveMapping(ControlTarget),
+    /// How a MIDI-learned control's value is changed on the way.
+    SetMappingTransform(ControlTarget, olh_core::controllers::Transform),
 
     /// Open the MIDI routing window; with a plugin, on its first route, or
     /// a new one from every input if it has none.
