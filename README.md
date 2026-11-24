@@ -139,11 +139,14 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   that plays and stops (Space, or *Play* in the header), returns to zero
   and shows where it is as bar, beat and sixteenth. Plugins are told all
   of it, so arpeggiators, drum machines and loopers start and stop with
-  it. *Setup → Tempo and transport* follows a MIDI beat clock from a
-  chosen input (its tempo, and its start, stop and song position unless
-  told to take the tempo only), with an offset and how many ticks to
-  average, and sets how many taps tap tempo averages and whether it waits
-  for them all. Snapshots keep the time signature with the tempo, and a
+  it. Pressing the position in the header (or *Setup → Tempo and
+  transport*) follows a MIDI beat clock from a chosen input, listed by the
+  names given to MIDI devices (its tempo, and its start, stop and song
+  position unless told to take the tempo only), with an offset and how many
+  ticks to average; the window also sets how many taps tap tempo averages
+  and whether it waits for them all. MIDI's song position reaches bar 1024
+  (in 4/4) at most: a sequencer started further on sends bar 1, still on
+  the beat; played through bar 1024, the count goes on. Snapshots keep the time signature with the tempo, and a
   tempo cue can set it.
 - **MIDI control** — MIDI learn for gains, mutes, bypasses, plugin
   parameters, snapshot recall, cues, tap tempo, the transport and stop all

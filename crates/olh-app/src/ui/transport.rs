@@ -1,7 +1,9 @@
 //! The Tempo and transport window: the time signature, following a MIDI
 //! beat clock, and how tap tempo averages.
 
-use eframe::egui::{self, ComboBox, Label, ScrollArea, Window};
+use std::collections::BTreeMap;
+
+use eframe::egui::{self, Label, ScrollArea, Window};
 use olh_core::transport::{MidiClockSettings, TapSettings, TimeSignature};
 
 use super::kit::{self, Led, Pill, Tone};
@@ -18,6 +20,8 @@ pub struct TransportInfo<'a> {
     pub tempo: f64,
     /// The MIDI inputs there are.
     pub inputs: &'a [String],
+    /// The names of their own MIDI devices have been given.
+    pub labels: &'a BTreeMap<String, String>,
 }
 
 /// The denominators a time signature may have.
@@ -203,7 +207,22 @@ pub fn signature_editor(ui: &mut egui::Ui, signature: TimeSignature, actions: &m
     });
 }
 
-fn clock_settings(ui: &mut egui::Ui, info: &TransportInfo<'_>, actions: &mut Vec<Action>) {
+/// Following a MIDI clock, as both the Tempo and transport window and the
+/// position in the top bar show it.
+pub struct ClockInfo<'a> {
+    pub clock: &'a MidiClockSettings,
+    /// A clock is arriving from the source now.
+    pub arriving: bool,
+    pub tempo: f64,
+    /// The MIDI inputs there are.
+    pub inputs: &'a [String],
+    /// The names of their own MIDI devices have been given.
+    pub labels: &'a BTreeMap<String, String>,
+}
+
+/// Whether the transport follows a MIDI clock, which input it takes it
+/// from, and whether one is arriving.
+pub fn clock_source(ui: &mut egui::Ui, info: &ClockInfo<'_>, actions: &mut Vec<Action>) {
     let clock = info.clock;
     let set = |actions: &mut Vec<Action>, settings: MidiClockSettings| {
         actions.push(Action::SetMidiClock(settings));
@@ -224,42 +243,57 @@ fn clock_settings(ui: &mut egui::Ui, info: &TransportInfo<'_>, actions: &mut Vec
             },
         );
     }
-    ui.horizontal(|ui| {
-        ui.label("From");
-        let shown = clock.source.clone().unwrap_or_else(|| "Any input".into());
-        ComboBox::from_id_salt("clock-source")
-            .selected_text(shown)
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(clock.source.is_none(), "Any input")
-                    .clicked()
-                {
-                    set(
-                        actions,
-                        MidiClockSettings {
-                            source: None,
-                            ..clock.clone()
-                        },
-                    );
-                }
-                for name in info.inputs {
-                    let chosen = clock.source.as_deref() == Some(name.as_str());
-                    if ui.selectable_label(chosen, name).clicked() {
-                        set(
-                            actions,
-                            MidiClockSettings {
-                                source: Some(name.clone()),
-                                ..clock.clone()
-                            },
-                        );
-                    }
-                }
-                if let Some(missing) = clock.source.as_ref().filter(|s| !info.inputs.contains(s)) {
-                    ui.label(kit::hint(format!("{missing} (not connected)")));
-                }
-            });
-    });
+
+    ui.add_space(4.0);
+    ui.label(kit::caption("From"));
+    // Every input, by the name it was given: the one chosen is the only
+    // one the clock is taken from.
+    let width = ui.available_width().max(240.0);
+    let mut choice = |ui: &mut egui::Ui, chosen: bool, text: String, source: Option<String>| {
+        let row = ui.add(egui::Button::selectable(chosen, text).min_size(egui::vec2(width, 0.0)));
+        if row.clicked() && !chosen {
+            set(
+                actions,
+                MidiClockSettings {
+                    source,
+                    ..clock.clone()
+                },
+            );
+        }
+    };
+    choice(ui, clock.source.is_none(), "Any input".to_string(), None);
+    for port in info.inputs {
+        let text = match info
+            .labels
+            .get(port)
+            .filter(|l| !l.is_empty() && *l != port)
+        {
+            Some(label) => format!("{label} · {port}"),
+            None => port.clone(),
+        };
+        choice(
+            ui,
+            clock.source.as_deref() == Some(port.as_str()),
+            text,
+            Some(port.clone()),
+        );
+    }
+    if let Some(missing) = clock.source.as_ref().filter(|s| !info.inputs.contains(s)) {
+        let label = info
+            .labels
+            .get(missing)
+            .map_or(missing.as_str(), String::as_str);
+        choice(
+            ui,
+            true,
+            format!("{label} (not connected)"),
+            Some(missing.clone()),
+        );
+    }
+    if info.inputs.is_empty() {
+        ui.label(kit::hint("No MIDI inputs are connected."));
+    }
+
     if clock.sync {
         kit::notice(
             ui,
@@ -279,7 +313,36 @@ fn clock_settings(ui: &mut egui::Ui, info: &TransportInfo<'_>, actions: &mut Vec
                 });
             },
         );
+        if !clock.ignore_transport {
+            ui.add(
+                Label::new(kit::hint(
+                    "MIDI's song position reaches bar 1024 (in 4/4) at most: started \
+                     further on, a sequencer's position arrives as bar 1, with the beat \
+                     and the bar still in time. Played through bar 1024, the count goes \
+                     on.",
+                ))
+                .wrap(),
+            );
+        }
     }
+}
+
+fn clock_settings(ui: &mut egui::Ui, info: &TransportInfo<'_>, actions: &mut Vec<Action>) {
+    let clock = info.clock;
+    let set = |actions: &mut Vec<Action>, settings: MidiClockSettings| {
+        actions.push(Action::SetMidiClock(settings));
+    };
+    clock_source(
+        ui,
+        &ClockInfo {
+            clock,
+            arriving: info.arriving,
+            tempo: info.tempo,
+            inputs: info.inputs,
+            labels: info.labels,
+        },
+        actions,
+    );
     ui.horizontal(|ui| {
         ui.label("Offset");
         let mut offset = clock.offset_ms.round() as i32;

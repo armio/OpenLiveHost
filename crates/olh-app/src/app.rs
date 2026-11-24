@@ -2594,8 +2594,13 @@ impl eframe::App for App {
             playing: self.engine.is_playing(),
             position: self.engine.position_text(),
             time_signature: self.engine.time_signature(),
-            clock_sync: self.engine.midi_clock().sync,
-            clock_arriving: self.engine.clock_arriving(),
+            clock: ui::transport::ClockInfo {
+                clock: self.engine.midi_clock(),
+                arriving: self.engine.clock_arriving(),
+                tempo: self.engine.tempo(),
+                inputs: &midi_ports,
+                labels: self.engine.midi_port_labels(),
+            },
         };
 
         // Every panel is ground with cards on it; the cards carry the edges.
@@ -2840,6 +2845,7 @@ impl eframe::App for App {
                 position: self.engine.position_text(),
                 tempo: self.engine.tempo(),
                 inputs: &inputs,
+                labels: self.engine.midi_port_labels(),
             };
             ui::transport::transport_window(&ctx, &info, &mut self.state, &mut actions);
         }

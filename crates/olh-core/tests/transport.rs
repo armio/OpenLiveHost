@@ -471,3 +471,28 @@ fn midi_controls_and_osc_drive_the_transport() {
     rig.engine.run_remote(&command).unwrap();
     assert_eq!(rig.run(1).beats, 0.0);
 }
+
+/// MIDI's song position counts sixteenths in 14 bits: the furthest it can
+/// say is the last sixteenth of bar 1024 in 4/4, and a sequencer started
+/// further on sends a position that has wrapped round to bar 1. Played
+/// through that point, the transport counts on from the clock's ticks.
+#[test]
+fn a_clock_played_past_bar_1024_is_followed_past_it() {
+    let mut rig = Rig::new();
+    rig.engine.set_midi_clock(MidiClockSettings {
+        sync: true,
+        ..MidiClockSettings::default()
+    });
+    // The last position MIDI can send: 16383 sixteenths.
+    rig.engine
+        .handle_midi_realtime("Any", &[0xF2, 0x7F, 0x7F], 0);
+    rig.engine.handle_midi_realtime("Any", &[0xFB], 0);
+    assert_eq!(rig.engine.position_text(), "1024.4.4");
+    let mut next = 0;
+    for _ in 0..2 {
+        next = ticks(&mut rig.engine, "Any", 120.0, next, 24);
+        rig.run(BEAT_BLOCKS);
+    }
+    let position = rig.engine.position_text();
+    assert!(position.starts_with("1025."), "{position}");
+}
