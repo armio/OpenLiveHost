@@ -124,6 +124,8 @@ impl SlotView {
 pub struct ChainView {
     pub id: ChainId,
     pub name: String,
+    /// The colour it is known by on screen, if any.
+    pub color: Option<olh_core::ChainColor>,
     /// How wide it is: at its output, and from its stereo point on.
     pub channels: usize,
     /// How wide its input is: `channels`, or one for a mono-in chain.
@@ -399,6 +401,8 @@ pub enum Action {
     AddChain(Shape),
     RemoveChain(ChainId),
     RenameChain(ChainId, String),
+    /// Give a chain a colour, or none.
+    SetChainColor(ChainId, Option<olh_core::ChainColor>),
     /// Make a muted copy of a chain, right after it.
     DuplicateChain(ChainId),
     /// Make a chain this wide in and out (see [`Shape`]).
@@ -840,6 +844,7 @@ mod tests {
         ChainView {
             id: ChainId(1),
             name: "Keys".into(),
+            color: None,
             channels,
             input_channels,
             stereo_from: None,
