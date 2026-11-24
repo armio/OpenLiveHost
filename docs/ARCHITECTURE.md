@@ -84,9 +84,17 @@ raises and the interface reads and resets a few times a second
 A chain's latency is the sum of what its running plugins report. A
 bypassed plugin keeps its latency: its dry signal is passed through a delay
 line as long as that latency, so bypassing never shifts the timing and the
-bypass crossfade blends two signals that line up. A plugin skipped while
-fully bypassed still holds what it had; coming back, it is fed for as long
-as its latency before it is faded in, so none of that is heard.
+bypass crossfade blends two signals that line up.
+
+A fully bypassed plugin is fed silence instead of the signal, and what it
+gives back is thrown away: a delay's echoes and a reverb's tail die away
+where nobody hears them, and it comes back empty, hearing only what comes
+after it is engaged, like a pedal. Once it has given back five seconds of
+silence in a row (longer than the gap between a long delay's echoes) it is
+not processed at all, so a long bypass costs no CPU; parameter changes,
+MIDI and edits in its editor still reach it. Coming back, it is fed for as
+long as its latency before it is faded in, so what it held for its latency
+is not heard either.
 
 A gain runs from silence (−60 dB and below) to +24 dB. Sessions written
 before chains had two gains open with their one level as the output gain.

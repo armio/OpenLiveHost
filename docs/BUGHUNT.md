@@ -147,6 +147,7 @@ a failing test before it was fixed.
 | BH-010 | S1 | Parameter changes sent just before or during a plugin restart (a recall that also changes a sidechain) were lost. | review |
 | BH-011 | S1 | Edits made in a bypassed VST3 plugin's editor overflowed a queue and replayed stale values when it was engaged. | review |
 | BH-012 | S1 | A pedal or fader on GO fired once per value above the middle (dozens of GOs per push); a press both MIDI-learned and controller-mapped to GO fired twice. | review |
+| BH-025 | S1 | A fully bypassed plugin was not processed at all, so a delay or reverb played the previous song's tail when it was engaged again. Bypassed, a plugin is now fed silence (its tail dies away unheard) until it has been silent for five seconds, then rests. | review |
 | BH-013 | S2 | GO did nothing after the next cue was moved away. | review |
 | BH-014 | S2 | A cue waiting in a running group fired after it was deleted, and fired its old version after it was edited. | review |
 | BH-015 | S2 | A cue id twice in a file made GO loop; an absurd id counter in a file wrapped round to ids in use. | review |
@@ -169,7 +170,6 @@ and not yet checked.
 | ID | | What | Status |
 |---|---|---|---|
 | BH-024 | S0? | Audio Unit v3 instantiation and its view request spin the main run loop in its default mode inside the interface's event handler. A window-focus event arriving meanwhile makes winit panic, taking the app down; at best the interface freezes for up to 20 s. | reported; needs a Mac to reproduce |
-| BH-025 | S1 | A fully bypassed plugin is not processed at all, so a delay or reverb plays the previous song's tail when engaged later. | seen; fix by resetting a plugin when it comes back from a full bypass (a design choice) |
 | BH-026 | S1 | Bad-audio protection only catches non-finite samples, only at the end of a chain: a plugin blowing up to huge finite values reaches the PA, and a NaN can poison the plugins after it. Nothing limits what gains add up to either: a route at +20 dB into a chain at +24 dB in and +24 dB out reached +61 dBFS (found by `fuzz_control`, which now counts only non-finite output for that reason). | seen; per-plugin checks and an output safety limiter to decide |
 | BH-001 | S2 | OSC control listens on every network interface with no authentication when it is on: anyone on the network can fire cues, recall snapshots or stop all notes, read the snapshot and cue names, and flood the show with "add snapshot" (which slows feedback down as snapshots pile up). | seen; off by default |
 | BH-027 | S2 | Routing changes swap the graph without ramps (clicks), and two swaps before one block skip the latency-compensation crossfade. | reported |

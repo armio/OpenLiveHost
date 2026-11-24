@@ -194,7 +194,8 @@ fn parameter_changes_survive_a_plugin_restart() {
 
 /// A bypassed VST3 plugin whose own editor is being used: its edits reach
 /// its processing as they are made, instead of piling up until it is
-/// engaged. With nothing waiting, a bypassed plugin is not processed.
+/// engaged. With nothing waiting, a bypassed plugin whose tail has died (it
+/// is fed silence for five seconds) is not processed.
 #[test]
 fn a_bypassed_plugin_with_editor_edits_waiting_is_still_processed() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -211,8 +212,8 @@ fn a_bypassed_plugin_with_editor_edits_waiting_is_still_processed() {
         })
         .unwrap();
     engine.set_bypass(slot, true).unwrap();
-    // Past the bypass fade.
-    for _ in 0..200 {
+    // Past the bypass fade, and five seconds of silence from it.
+    for _ in 0..(48_000 * 6 / 64) {
         rt.begin_block(64);
         rt.process_block();
     }

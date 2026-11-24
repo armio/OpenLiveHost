@@ -878,9 +878,18 @@ fn bypass_crossfades_and_keeps_delivering_parameters() {
     let out = run(&mut rt, 1.0, 10);
     assert_level(&out[0], 1.0);
 
-    // A fully bypassed plugin is not processed...
+    // A fully bypassed plugin is fed silence until its tail has died (five
+    // seconds of silence from it), and from then on is not processed...
     engine.set_bypass(slot, true).unwrap();
     run(&mut rt, 1.0, 10);
+    let fed = probe.processed_blocks.load(Ordering::SeqCst);
+    run(&mut rt, 1.0, 100);
+    assert_eq!(
+        probe.processed_blocks.load(Ordering::SeqCst),
+        fed + 100,
+        "fed while its tail could still be ringing"
+    );
+    run(&mut rt, 1.0, BLOCKS_PER_SECOND * 5);
     let blocks = probe.processed_blocks.load(Ordering::SeqCst);
     run(&mut rt, 1.0, 5);
     assert_eq!(probe.processed_blocks.load(Ordering::SeqCst), blocks);
@@ -2443,9 +2452,9 @@ fn a_bypassed_plugin_passes_its_input_on_as_late_as_its_output() {
     run(&mut rt, 0.0, 20);
     assert_eq!(arrivals(&impulse_response(&mut rt, 0, 4)), [(16, 1.0)]);
 
-    // The plugin is skipped while bypassed, so whatever it held stays in
-    // it. Coming back, that must not be heard: it is fed before it is
-    // faded in.
+    // Bypassed, the plugin is fed silence, so what it held for its latency
+    // is gone by the time it comes back; and it is fed again before it is
+    // faded in, so none of that is heard either way.
     engine.set_bypass(lag, false).unwrap();
     run(&mut rt, 0.5, 20);
     // Bypassed with signal going through, so the plugin is skipped still
@@ -2518,6 +2527,57 @@ fn the_compensation_setting_is_saved_with_the_session() {
 }
 
 /// Run `blocks` blocks of a constant input and return all of output 1.
+/// Blocks of [`BLOCK`] frames in a second at 48 kHz, rounded up.
+const BLOCKS_PER_SECOND: usize = 48_000_usize.div_ceil(BLOCK);
+
+/// BH-025: a delay bypassed in one song was not processed at all, so its
+/// echoes of that song stayed in it and were heard when it was engaged in
+/// the next. Bypassed, it is fed silence, and comes back empty.
+#[test]
+fn a_bypassed_delay_comes_back_without_the_last_songs_echoes() {
+    use olh_core::builtin::delay;
+    let mut engine = engine();
+    let chain = engine.add_chain("Vox", 1);
+    engine.set_chain_input(chain, Some(0)).unwrap();
+    engine.set_chain_output(chain, Some(0)).unwrap();
+    let echo = engine
+        .add_plugin(chain, None, &builtin::descriptor("delay").unwrap())
+        .unwrap();
+    engine
+        .set_param(echo, delay::TIME, delay::ms_to_normalized(100.0))
+        .unwrap();
+    let mut rt = engine.start(config(1, 1)).unwrap();
+    // Somebody sings into it, and it is bypassed while they still do.
+    run(&mut rt, 0.5, BLOCKS_PER_SECOND);
+    engine.set_bypass(echo, true).unwrap();
+    let bypassed = run_blocks(&mut rt, 0.5, 20);
+    assert!(
+        bypassed[bypassed.len() - BLOCK..]
+            .iter()
+            .all(|s| (s - 0.5).abs() < 1e-4),
+        "bypassed, the dry signal is heard"
+    );
+
+    // Engaged again in a quiet moment a second later, and again after a
+    // whole song: either way nothing from before comes out of it.
+    for silence in [BLOCKS_PER_SECOND, BLOCKS_PER_SECOND * 30] {
+        run(&mut rt, 0.0, silence);
+        engine.set_bypass(echo, false).unwrap();
+        let back = run_blocks(&mut rt, 0.0, BLOCKS_PER_SECOND / 2);
+        assert!(
+            back.iter().all(|s| s.abs() < 1e-6),
+            "after {silence} blocks, echoes of what was played before came back: {:?}",
+            arrivals(&back).first()
+        );
+        // It still echoes what it hears now.
+        let now = run_blocks(&mut rt, 0.5, BLOCKS_PER_SECOND / 2);
+        assert!(now.iter().any(|s| s.abs() > 0.4), "the delay is working");
+        run(&mut rt, 0.0, BLOCKS_PER_SECOND);
+        engine.set_bypass(echo, true).unwrap();
+        run(&mut rt, 0.5, 20);
+    }
+}
+
 fn run_blocks(rt: &mut RtProcessor, input: f32, blocks: usize) -> Vec<f32> {
     let inputs = rt.config().inputs;
     let mut all = Vec::with_capacity(blocks * BLOCK);
