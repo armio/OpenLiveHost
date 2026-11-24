@@ -248,11 +248,79 @@ pub struct SlotState {
     pub active_snapshot: Option<PluginSnapshotId>,
 }
 
+/// The colour a chain is known by on screen: one of a few muted hues, kept
+/// away from the green that means live and the amber and red that mean
+/// trouble, so a colour is never read as a state.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainColor {
+    Blue,
+    Teal,
+    Indigo,
+    Violet,
+    Pink,
+    Sand,
+    Sage,
+    Slate,
+}
+
+impl ChainColor {
+    pub const ALL: [ChainColor; 8] = [
+        ChainColor::Blue,
+        ChainColor::Teal,
+        ChainColor::Indigo,
+        ChainColor::Violet,
+        ChainColor::Pink,
+        ChainColor::Sand,
+        ChainColor::Sage,
+        ChainColor::Slate,
+    ];
+
+    /// Its name, as a person reads it.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChainColor::Blue => "Blue",
+            ChainColor::Teal => "Teal",
+            ChainColor::Indigo => "Indigo",
+            ChainColor::Violet => "Violet",
+            ChainColor::Pink => "Pink",
+            ChainColor::Sand => "Sand",
+            ChainColor::Sage => "Sage",
+            ChainColor::Slate => "Slate",
+        }
+    }
+
+    /// Its name as files and commands write it: `blue`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ChainColor::Blue => "blue",
+            ChainColor::Teal => "teal",
+            ChainColor::Indigo => "indigo",
+            ChainColor::Violet => "violet",
+            ChainColor::Pink => "pink",
+            ChainColor::Sand => "sand",
+            ChainColor::Sage => "sage",
+            ChainColor::Slate => "slate",
+        }
+    }
+
+    /// The colour of this name, in any case.
+    pub fn from_name(name: &str) -> Option<ChainColor> {
+        let name = name.trim();
+        ChainColor::ALL
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(name))
+    }
+}
+
 /// A serial chain of plugins with a gain before them and a gain after.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ChainState {
     pub id: ChainId,
     pub name: String,
+    /// The colour it is known by on screen; none, the neutral strip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ChainColor>,
     pub channels: u32,
     /// Channels of its input when fewer than `channels`: 1 for a mono in,
     /// stereo out chain. Absent: as wide in as out.
@@ -673,6 +741,7 @@ mod tests {
             chains: vec![ChainState {
                 id: ChainId(1),
                 name: "Lead Vox".into(),
+                color: None,
                 channels: 1,
                 input_channels: None,
                 stereo_from: None,

@@ -428,6 +428,21 @@ fn strip(
             format!("Chain {}", chain.name),
         )
     });
+    // Its colour: a band across the top of the card, inside its edge or
+    // ring, following the rounded corners.
+    if let Some(color) = chain.color {
+        let edge = stroke.width;
+        let inner = response.rect.shrink(edge);
+        let band = Rect::from_min_max(
+            inner.min,
+            egui::pos2(inner.max.x, inner.min.y + theme::CHAIN_BAND),
+        );
+        ui.painter().with_clip_rect(band).rect_filled(
+            inner,
+            CornerRadius::same(theme::RADIUS_CARD.saturating_sub(edge.ceil() as u8)),
+            theme::chain_color(color),
+        );
+    }
     // A click on the card itself, away from its controls, selects the chain.
     if response.clicked() {
         state.selected_chain = Some(chain.id);
@@ -792,6 +807,22 @@ fn chain_menu(ui: &mut Ui, strip: &Strip<'_>, state: &mut UiState, actions: &mut
         actions.push(Action::DuplicateChain(chain.id));
         ui.close();
     }
+    ui.menu_button("Colour", |ui| {
+        kit::menu_spacing(ui);
+        for color in olh_core::ChainColor::ALL {
+            let chosen = chain.color == Some(color);
+            if kit::swatch_choice(ui, chosen, Some(theme::chain_color(color)), color.label())
+                .clicked()
+            {
+                actions.push(Action::SetChainColor(chain.id, Some(color)));
+                ui.close();
+            }
+        }
+        if kit::swatch_choice(ui, chain.color.is_none(), None, "No colour").clicked() {
+            actions.push(Action::SetChainColor(chain.id, None));
+            ui.close();
+        }
+    });
     ui.menu_button("Width", |ui| {
         kit::menu_spacing(ui);
         for shape in [
@@ -1276,12 +1307,12 @@ fn slot_row(
     let stroke = if slot.error.is_some() {
         Stroke::new(1.0, theme::ALERT)
     } else if slot.editor_open {
-        Stroke::new(1.0, theme::RING)
+        Stroke::new(1.5, theme::RING_LOUD)
     } else {
-        Stroke::NONE
+        Stroke::new(1.0, theme::TILE_EDGE)
     };
     let key = sidechain_label(slot.sidechain, slot.sidechain_inputs, strip.chains);
-    let row = kit::row_frame(false, out_of_play)
+    let row = kit::tile_frame(out_of_play)
         .stroke(stroke)
         .inner_margin(Margin::ZERO)
         .show(ui, |ui| {
@@ -1468,7 +1499,7 @@ fn slot_name(
         };
         let painter = ui.painter();
         if response.is_pointer_button_down_on() && !response.dragged() {
-            painter.rect_filled(rect, 6.0, theme::ROW_HOVER);
+            painter.rect_filled(rect, 6.0, theme::TILE_PRESS);
         }
         let width = rect.width() - 2.0;
         let name = kit::truncated(
@@ -2264,6 +2295,7 @@ mod tests {
         ChainView {
             id: ChainId(id),
             name: name.to_string(),
+            color: None,
             channels: 2,
             input_channels: 2,
             stereo_from: None,

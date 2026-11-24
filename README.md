@@ -21,6 +21,9 @@ in the spirit of LiveProfessor, with a codebase anyone can read and extend.
   them, a level meter at each end, a mute, and a bypass that takes every
   plugin out at once (each keeps its own bypass for when the chain goes back
   in). Mono, stereo, mono in and stereo out, or up to 64 channels wide.
+  Each chain has a colour to know it by, a band across the top of its
+  strip: one of eight muted hues (never the green, amber or red that mean
+  live or trouble), or none.
 - **Plugin thumbnails** — each plugin's row in a chain shows a picture of
   the top of its editor, so a chain reads at a glance. The picture is taken
   when the editor opens and every 20 seconds while it stays open (or by

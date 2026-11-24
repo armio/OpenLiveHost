@@ -941,6 +941,37 @@ pub fn row_frame(selected: bool, quiet: bool) -> Frame {
         .inner_margin(Margin::symmetric(6, 1))
 }
 
+/// A plugin's card on a chain: lighter than the strip, with an edge of its
+/// own, quieter when the plugin is out of play.
+pub fn tile_frame(quiet: bool) -> Frame {
+    Frame::new()
+        .fill(if quiet {
+            theme::TILE_QUIET
+        } else {
+            theme::TILE
+        })
+        .stroke(Stroke::new(1.0, theme::TILE_EDGE))
+        .corner_radius(CornerRadius::same(theme::RADIUS_ROW))
+        .inner_margin(Margin::symmetric(6, 1))
+}
+
+/// A choice of colour in a menu: a swatch, its name, and a tick when it is
+/// the one chosen. The name says what the swatch shows.
+pub fn swatch_choice(ui: &mut Ui, chosen: bool, color: Option<Color32>, label: &str) -> Response {
+    let response = ui.add(egui::Button::selectable(chosen, format!("        {label}")));
+    let center = egui::pos2(response.rect.left() + 18.0, response.rect.center().y);
+    let painter = ui.painter();
+    match color {
+        Some(color) => {
+            painter.circle_filled(center, 7.0, color);
+        }
+        None => {
+            painter.circle_stroke(center, 6.5, Stroke::new(1.0, theme::INK_GHOST));
+        }
+    }
+    response
+}
+
 /// Rows of a menu sit closer together than separate controls: each is
 /// already a fingertip high. Call this first in a menu's contents.
 pub fn menu_spacing(ui: &mut Ui) {

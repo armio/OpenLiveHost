@@ -579,6 +579,20 @@ fn parse_format(text: &str) -> Result<PluginFormat, String> {
     }
 }
 
+/// A chain colour by its name; `none` for no colour.
+fn parse_color(name: &str) -> Result<Option<crate::session::ChainColor>, String> {
+    use crate::session::ChainColor;
+    if name.trim().eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    ChainColor::from_name(name).map(Some).ok_or_else(|| {
+        format!(
+            "“{name}” is not a chain colour: {}, or none",
+            ChainColor::ALL.map(ChainColor::name).join(", ")
+        )
+    })
+}
+
 pub(crate) fn format_code(format: PluginFormat) -> &'static str {
     match format {
         PluginFormat::Builtin => "builtin",
@@ -802,10 +816,12 @@ fn carry_out(engine: &mut Engine, host: &mut dyn Host, command: &Command) -> Res
         C::GetChain { chain } => view::chain(engine, r::chain(engine, chain)?),
         C::AddChain {
             name,
+            color,
             outputs,
             inputs,
             index,
         } => {
+            let color = color.as_deref().map(parse_color).transpose()?;
             let outputs = outputs.unwrap_or(2);
             let inputs = inputs.unwrap_or(outputs);
             if outputs == 0 || inputs == 0 {
@@ -829,6 +845,9 @@ fn carry_out(engine: &mut Engine, host: &mut dyn Host, command: &Command) -> Res
             }
             if let Some(index) = index {
                 engine.move_chain(id, *index).map_err(engine_err)?;
+            }
+            if let Some(color) = color {
+                engine.set_chain_color(id, color).map_err(engine_err)?;
             }
             json!({ "chain": id, "name": name, "message": format!("Added chain {name}") })
         }
@@ -874,8 +893,13 @@ fn carry_out(engine: &mut Engine, host: &mut dyn Host, command: &Command) -> Res
             bypass,
             midi_mute,
             snapshot_safe,
+            color,
         } => {
             let id = r::chain(engine, chain)?;
+            let color = color.as_deref().map(parse_color).transpose()?;
+            if let Some(color) = color {
+                engine.set_chain_color(id, color).map_err(engine_err)?;
+            }
             if let Some(db) = input_gain_db {
                 engine
                     .set_chain_input_gain_db(id, *db)

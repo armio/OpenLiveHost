@@ -110,6 +110,7 @@ pub fn chain_summary(engine: &Engine, id: ChainId) -> Value {
     json!({
         "chain": id,
         "name": chain.name(),
+        "color": chain.color().map(|c| c.name()),
         "inputs": chain.input_channels(),
         "outputs": chain.channels(),
         "input": patch(engine.chain_input(id)),

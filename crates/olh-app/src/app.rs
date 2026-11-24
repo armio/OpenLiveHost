@@ -641,6 +641,7 @@ impl App {
                 }
             }
             Action::RenameChain(id, name) => done(self.engine.rename_chain(id, name)),
+            Action::SetChainColor(id, color) => done(self.engine.set_chain_color(id, color)),
             Action::SetChainShape(id, shape) => done(self.engine.set_chain_shape(id, shape)),
             Action::SetStereoFrom(id, slot) => done(self.engine.set_stereo_from(id, slot)),
             Action::MoveChain(id, delta) => {
@@ -1599,6 +1600,7 @@ impl App {
             views.push(ChainView {
                 id,
                 name: chain.name().to_string(),
+                color: chain.color(),
                 channels: chain.channels(),
                 input_channels: chain.input_channels(),
                 stereo_from: chain.stereo_from(),

@@ -38,6 +38,7 @@ read. Five things follow.
 | `CARD` | `#242424` | Panels, chain strips |
 | `POPOVER` | `#2C2C2C` | Menus, tooltips, dialogs |
 | `ROW` / `ROW_HOVER` / `ROW_QUIET` | `#2F2F2F` / `#3C3C3C` / `#282828` | Rows and controls on a card: at rest, lifted, out of play |
+| `TILE` / `TILE_QUIET` / `TILE_EDGE` | `#3A3A3A` / `#2D2D2D` / `#4C4C4C` | A plugin on a chain: a card on a card, lighter than the strip and edged; quieter out of play |
 | `WELL` | `#111111` | Recessed: meters, graphs |
 | `INK` … `INK_FAINT` | `#F8F8F8` at 95, 85, 72, 64, 58 % | Text, strongest to faintest |
 | `INK_GHOST` | `#F8F8F8` at 38 % | Shapes and disabled states only |
@@ -64,6 +65,20 @@ light.
 **Colour never carries the meaning alone.** Every light has its word beside
 it; a bypassed plugin is a hollow ring, not a dimmer green; the selected
 chain has a ring as well as a lighter card.
+
+**Chains have colours of their own, and they are names, not states.** A
+chain can be blue, teal, indigo, violet, pink, sand, sage or slate, or have
+none: muted hues kept away from the signal green, the caution amber and
+the alert red, so a colour is never read as something live or wrong. It is
+a band across the top of the strip, inside its edge, and never a fill
+behind words. A new chain takes the colour fewest chains have; a duplicate
+keeps its chain's. The *Colour* menu writes each colour's name beside its
+swatch.
+
+**A plugin stands apart from its strip.** Each plugin on a chain is a card
+on the strip's card: lighter (`TILE`), with an edge of its own, so the
+plugins of a chain read as separate things at a glance, on the selected
+strip too. Out of play it is quieter (`TILE_QUIET`) but keeps its edge.
 
 ## Type
 
