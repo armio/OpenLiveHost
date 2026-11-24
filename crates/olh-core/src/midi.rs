@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::controllers::Transform;
 use crate::session::{ChainId, CueId, SlotId, SnapshotId};
 
 /// A decoded channel voice message. Channels are 0-based.
@@ -262,11 +263,103 @@ pub enum ControlTarget {
     ClockSync,
 }
 
-/// A controller assignment.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+impl ControlTarget {
+    /// Whether it is on or off (a mute, a bypass), rather than somewhere
+    /// along a range.
+    pub fn is_switch(&self) -> bool {
+        matches!(
+            self,
+            ControlTarget::ChainMute { .. }
+                | ControlTarget::ChainBypass { .. }
+                | ControlTarget::ChainMidiMute { .. }
+                | ControlTarget::SlotBypass { .. }
+                | ControlTarget::SlotMidiMute { .. }
+                | ControlTarget::SlotOff { .. }
+                | ControlTarget::SlotMute { .. }
+        )
+    }
+
+    /// Whether it is an action that happens (a recall, GO) rather than
+    /// something with a place (a gain, a switch, a parameter).
+    pub fn is_one_shot(&self) -> bool {
+        !self.is_switch()
+            && !matches!(
+                self,
+                ControlTarget::ChainInputGain { .. }
+                    | ControlTarget::ChainOutputGain { .. }
+                    | ControlTarget::Param { .. }
+            )
+    }
+}
+
+/// A control assigned by MIDI learn: the message, what it drives, and how
+/// its value is changed on the way (scaled, reversed, limited, curved, a
+/// relative encoder, a toggle), as for a hardware controller's controls.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(from = "StoredMapping", into = "StoredMapping")]
 pub struct MidiMapping {
     pub trigger: MidiTrigger,
     pub target: ControlTarget,
+    pub transform: Transform,
+}
+
+impl MidiMapping {
+    /// A mapping as MIDI learn makes it.
+    pub fn new(trigger: MidiTrigger, target: ControlTarget) -> Self {
+        Self {
+            trigger,
+            target,
+            transform: Self::learned_transform(trigger),
+        }
+    }
+
+    /// How a newly learned control changes its value: not at all for a
+    /// knob or fader; a key, a pad or a program change switches what it
+    /// drives each time it is pressed, as it always has.
+    pub fn learned_transform(trigger: MidiTrigger) -> Transform {
+        match trigger {
+            MidiTrigger::Cc { .. } => Transform::default(),
+            MidiTrigger::Note { .. } | MidiTrigger::Program { .. } => Transform {
+                toggle: true,
+                ..Transform::default()
+            },
+        }
+    }
+
+    /// Whether the mapping does what a newly learned one does.
+    pub fn as_learned(&self) -> bool {
+        self.transform == Self::learned_transform(self.trigger)
+    }
+}
+
+/// A mapping as a session file has it: no transform when it is the one MIDI
+/// learn gives, which is also what files from before transforms mean.
+#[derive(Serialize, Deserialize)]
+struct StoredMapping {
+    trigger: MidiTrigger,
+    target: ControlTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transform: Option<Transform>,
+}
+
+impl From<StoredMapping> for MidiMapping {
+    fn from(stored: StoredMapping) -> Self {
+        let mut mapping = MidiMapping::new(stored.trigger, stored.target);
+        if let Some(transform) = stored.transform {
+            mapping.transform = transform;
+        }
+        mapping
+    }
+}
+
+impl From<MidiMapping> for StoredMapping {
+    fn from(mapping: MidiMapping) -> Self {
+        StoredMapping {
+            trigger: mapping.trigger,
+            target: mapping.target,
+            transform: (!mapping.as_learned()).then_some(mapping.transform),
+        }
+    }
 }
 
 /// Interpret a trigger value for an on/off target, given its current state.

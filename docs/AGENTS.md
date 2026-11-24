@@ -184,9 +184,9 @@ Its types: `group` (with `mode`: `fire_all` or `step_into`, and `cues`),
 
 ## Changing something with many fields
 
-`update_cue`, `update_midi_route`, `update_controller`, `update_assignment`
-and `update_osc_destination` take only the fields to change, merged into
-what is there:
+`update_cue`, `update_midi_route`, `update_mapping`, `update_controller`,
+`update_assignment` and `update_osc_destination` take only the fields to
+change, merged into what is there:
 
 ```json
 {"command": "update_midi_route", "route": 7, "changes": {"filter": {"notes": [48, 72]}, "transform": {"transpose": 12}}}
@@ -200,6 +200,19 @@ A MIDI route's `filter` has `channels` (a list, 0–15), `kinds` (`notes`,
 `velocities` (`[low, high]`), and `controllers` (a list); its `transform` has
 `transpose`, `velocities`, `controller_values`, `controller` and `channel`.
 Left out, a filter lets everything through and a transform changes nothing.
+
+The `transform` of a MIDI learn mapping (and of a controller's control or
+assignment) has `reverse`, `toggle`, `relative` (`twos_complement`,
+`signed_bit` or `binary_offset`, for an encoder that sends how far it was
+turned), `input_min` and `input_max` (the part of what the hardware sends
+that is used, 0–1), `output_min` and `output_max` (the part of what it drives
+it moves through, 0–1) and `logarithmic`. A learned key, pad or program change
+starts as a `toggle`; without it, it is held. A sustain pedal with `toggle`
+switches what it drives each time it is pushed down:
+
+```json
+{"command": "update_mapping", "target": {"type": "param", "slot": 3, "param": 0}, "changes": {"transform": {"reverse": true, "output_min": 0.2, "output_max": 0.8}}}
+```
 
 ## The socket, for other programs
 
@@ -394,6 +407,7 @@ as it came:
 | `midi_learn` | `target` | MIDI learn: the next MIDI control message that arrives drives this. |
 | `cancel_midi_learn` | — | Stop waiting for a MIDI learn message. |
 | `set_mapping` | `trigger`, `target` | Make a MIDI message drive something, without learning it. |
+| `update_mapping` | `target`, `changes` | Change a MIDI learn mapping: `changes` holds the fields to set, as get_midi shows them (trigger, target, transform). The transform scales, reverses, limits and curves the value, or makes a knob a relative encoder or a key, pad or pedal a toggle, as for a controller's control. |
 | `remove_mapping` | `target` | Forget what drives something by MIDI learn. |
 
 ### Hardware controllers

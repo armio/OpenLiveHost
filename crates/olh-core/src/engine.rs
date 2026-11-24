@@ -84,6 +84,8 @@ pub enum EngineError {
     NoMidiInput(String),
     #[error("the plugin in this slot is not loaded")]
     PluginMissing,
+    #[error("nothing is learned to that")]
+    NoSuchMapping,
     /// A plugin and a chain whose widths do not match: the message says
     /// which, in plain words.
     #[error("{0}")]
@@ -258,6 +260,14 @@ impl Engine {
             ));
         }
     }
+}
+
+/// Where a MIDI learn mapping that acts as a button is: held down, and
+/// switched on (for a toggle).
+#[derive(Clone, Copy, Debug, Default)]
+struct MappingState {
+    held: bool,
+    on: bool,
 }
 
 /// Where a continuous value driving a one-shot action comes from.
@@ -944,6 +954,8 @@ pub struct Engine {
     /// Targets a controller's control drove from the MIDI message being
     /// handled, which MIDI learn mappings of it then leave alone.
     driven: Vec<ControlTarget>,
+    /// Held and toggled state of MIDI learn mappings that act as buttons.
+    mapping_state: HashMap<(MidiTrigger, ControlTarget), MappingState>,
     /// The time signature, following a MIDI clock, tap tempo's settings.
     time_signature: crate::transport::TimeSignature,
     midi_clock: crate::transport::MidiClockSettings,
@@ -1014,6 +1026,7 @@ impl Engine {
             param_cache: HashMap::new(),
             one_shot_high: HashMap::new(),
             driven: Vec::new(),
+            mapping_state: HashMap::new(),
             time_signature: Default::default(),
             midi_clock: Default::default(),
             clock_state: Default::default(),
@@ -3432,13 +3445,70 @@ impl Engine {
     }
 
     /// Assign a controller to a target, replacing the target's previous
-    /// assignment.
+    /// assignment. A target learned again from the same kind of control (a
+    /// knob for a knob, a key for a key) keeps its transform.
     pub fn set_mapping(&mut self, trigger: MidiTrigger, target: ControlTarget) {
+        let mut mapping = MidiMapping::new(trigger, target);
+        if let Some(old) = self.mappings.iter().find(|m| m.target == target) {
+            if std::mem::discriminant(&old.trigger) == std::mem::discriminant(&trigger) {
+                mapping.transform = old.transform;
+            }
+        }
+        self.mapping_state.retain(|(_, t), _| *t != target);
         self.mappings.retain(|m| m.target != target);
-        self.mappings.push(MidiMapping { trigger, target });
+        self.mappings.push(mapping);
         // MIDI that drives a control no longer plays plugins.
         self.commit();
         self.modified = true;
+    }
+
+    /// Change how a mapping's value is transformed on its way to what it
+    /// drives.
+    pub fn set_mapping_transform(
+        &mut self,
+        target: ControlTarget,
+        transform: crate::controllers::Transform,
+    ) -> Result<(), EngineError> {
+        let mut mapping = *self
+            .mappings
+            .iter()
+            .find(|m| m.target == target)
+            .ok_or(EngineError::NoSuchMapping)?;
+        mapping.transform = transform;
+        self.update_mapping(target, mapping)
+    }
+
+    /// Change a mapping: its message, what it drives, how it transforms.
+    /// Something else learned to the new target is no longer.
+    pub fn update_mapping(
+        &mut self,
+        target: ControlTarget,
+        mapping: MidiMapping,
+    ) -> Result<(), EngineError> {
+        let old = *self
+            .mappings
+            .iter()
+            .find(|m| m.target == target)
+            .ok_or(EngineError::NoSuchMapping)?;
+        if old == mapping {
+            return Ok(());
+        }
+        if mapping.target != target {
+            self.mappings.retain(|m| m.target != mapping.target);
+        }
+        // In its place, so lists of mappings keep their order.
+        if let Some(place) = self.mappings.iter_mut().find(|m| m.target == target) {
+            *place = mapping;
+        }
+        let trigger_changed = old.trigger != mapping.trigger;
+        self.mapping_state
+            .retain(|(_, t), _| *t != target && *t != mapping.target);
+        if trigger_changed {
+            // MIDI that drives a control no longer plays plugins.
+            self.commit();
+        }
+        self.modified = true;
+        Ok(())
     }
 
     pub fn remove_mapping(&mut self, target: ControlTarget) {
@@ -3477,26 +3547,36 @@ impl Engine {
             if let Some(trigger) = MidiTrigger::from_message(&message) {
                 self.learn = None;
                 self.set_mapping(trigger, target);
-                self.events.push(EngineEvent::MidiLearned {
-                    mapping: MidiMapping { trigger, target },
-                });
+                let mapping = self
+                    .mappings
+                    .iter()
+                    .find(|m| m.target == target)
+                    .copied()
+                    .expect("just set");
+                self.events.push(EngineEvent::MidiLearned { mapping });
             }
             return;
         }
-        let hits: Vec<(MidiTrigger, ControlTarget, TriggerValue)> = self
+        let hits: Vec<(MidiMapping, TriggerValue)> = self
             .mappings
             .iter()
-            .filter_map(|m| {
-                m.trigger
-                    .matches(&message)
-                    .map(|v| (m.trigger, m.target, v))
-            })
+            .filter_map(|m| m.trigger.matches(&message).map(|v| (*m, v)))
             .collect();
-        for (trigger, target, value) in hits {
+        for (mapping, value) in hits {
+            let (trigger, target) = (mapping.trigger, mapping.target);
             // A controller's control already drove it from this message.
             if self.driven.contains(&target) {
                 continue;
             }
+            // As learned, a mapping does what mappings always have.
+            let value = if mapping.as_learned() {
+                value
+            } else {
+                match self.transformed(&mapping, &message, value) {
+                    Some(value) => value,
+                    None => continue,
+                }
+            };
             // A pedal or fader on a GO, a recall or a tap: once per push
             // past the middle.
             if let TriggerValue::Continuous(v) = value {
@@ -3509,6 +3589,103 @@ impl Engine {
             if let Err(err) = self.apply_control(target, value) {
                 log::debug!("MIDI mapping target unavailable: {err}");
             }
+        }
+    }
+
+    /// What a mapping's transform makes of a value, as a hardware
+    /// controller's control and its assignment would: a knob or fader
+    /// scaled, reversed, limited and curved, or a relative encoder moving
+    /// what it drives from where it is; a key, a button or (with Toggle) a
+    /// pedal held or toggled between the ends of the output range. `None`:
+    /// nothing to do (a release of a toggle, a pedal that has not crossed
+    /// its middle).
+    fn transformed(
+        &mut self,
+        mapping: &MidiMapping,
+        message: &MidiMessage,
+        value: TriggerValue,
+    ) -> Option<TriggerValue> {
+        let transform = mapping.transform;
+        let key = (mapping.trigger, mapping.target);
+        if controller_runtime::is_one_shot(mapping.target) {
+            // A GO or a recall fires; only where it fires can change.
+            return Some(match value {
+                TriggerValue::Continuous(v) => TriggerValue::Continuous(transform.shape(v)),
+                other => other,
+            });
+        }
+        // Pressed or not, for a key, a button, a program change, or (with
+        // Toggle) a pedal treated as a switch: past the middle of its input
+        // range. Reverse is for what it gives, below.
+        let down = match value {
+            TriggerValue::Press => Some(true),
+            TriggerValue::Release => Some(false),
+            TriggerValue::Continuous(v) if transform.toggle => {
+                Some(transform.pressed(v) != transform.reverse)
+            }
+            TriggerValue::Continuous(_) => None,
+        };
+        if let Some(down) = down {
+            // A pedal sends many values past the middle; only crossing it
+            // is a press. Keys and program changes are one message a press.
+            let pressed = match value {
+                TriggerValue::Continuous(_) => {
+                    let state = self.mapping_state.entry(key).or_default();
+                    let was = std::mem::replace(&mut state.held, down);
+                    down && !was
+                }
+                _ => down,
+            };
+            // What gives "on" and "off", Reverse taken in.
+            let on_value = transform.button_value(!transform.reverse);
+            let off_value = transform.button_value(transform.reverse);
+            let on = if transform.toggle {
+                // Each press switches it from where it is now, which the
+                // screen or a snapshot may have changed; releases do
+                // nothing.
+                if !pressed {
+                    return None;
+                }
+                let was_on = match self.position(mapping.target) {
+                    Some(now) => (now - on_value).abs() <= (now - off_value).abs(),
+                    None => self.mapping_state.get(&key).is_some_and(|s| s.on),
+                };
+                !was_on
+            } else {
+                down
+            };
+            self.mapping_state.entry(key).or_default().on = on;
+            return Some(TriggerValue::Continuous(if on {
+                on_value
+            } else {
+                off_value
+            }));
+        }
+        let TriggerValue::Continuous(v) = value else {
+            return None;
+        };
+        match (transform.relative, message) {
+            // A relative encoder moves what it drives from where it is,
+            // within the output range.
+            (Some(mode), MidiMessage::ControlChange { value: raw, .. }) => {
+                let mut delta = mode.steps(*raw) as f32 * crate::controllers::RELATIVE_STEP;
+                if transform.reverse {
+                    delta = -delta;
+                }
+                let now = self.position(mapping.target).filter(|v| v.is_finite())?;
+                let low = transform.output_min.min(transform.output_max);
+                let high = transform.output_min.max(transform.output_max);
+                Some(TriggerValue::Continuous((now + delta).max(low).min(high)))
+            }
+            _ => Some(TriggerValue::Continuous(transform.shape(v))),
+        }
+    }
+
+    /// Where a target is now, 0..=1, asking the plugin for a parameter.
+    fn position(&mut self, target: ControlTarget) -> Option<f32> {
+        match target {
+            ControlTarget::Param { slot, param } => self.param_value(slot, param).map(|v| v as f32),
+            _ => self.control_value(target),
         }
     }
 

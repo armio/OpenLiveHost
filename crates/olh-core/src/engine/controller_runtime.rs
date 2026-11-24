@@ -853,17 +853,5 @@ impl Engine {
 /// Whether a target is an action that happens (a recall, GO) rather than
 /// something with a place (a gain, a switch, a parameter).
 pub(super) fn is_one_shot(target: ControlTarget) -> bool {
-    !matches!(
-        target,
-        ControlTarget::ChainInputGain { .. }
-            | ControlTarget::ChainOutputGain { .. }
-            | ControlTarget::ChainMute { .. }
-            | ControlTarget::ChainBypass { .. }
-            | ControlTarget::ChainMidiMute { .. }
-            | ControlTarget::SlotBypass { .. }
-            | ControlTarget::SlotMidiMute { .. }
-            | ControlTarget::SlotOff { .. }
-            | ControlTarget::SlotMute { .. }
-            | ControlTarget::Param { .. }
-    )
+    target.is_one_shot()
 }

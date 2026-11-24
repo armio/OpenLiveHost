@@ -1,10 +1,13 @@
 //! The show as JSON, for the commands that read it: plain values an agent
 //! can act on, with the ids the other commands take.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{format_code, Host};
+use crate::controllers::Transform;
 use crate::engine::{ChainMeters, Engine, HardwarePatch, SidechainPatch, SidechainSource};
+use crate::midi::{ControlTarget, MidiMapping, MidiTrigger};
 use crate::plugin::{ParamInfo, PluginDescriptor};
 use crate::session::{ChainId, CueListId, SlotId, SnapshotId};
 use crate::snapshots::SnapshotItem;
@@ -426,11 +429,47 @@ pub fn transport(engine: &Engine) -> Value {
     })
 }
 
+/// A MIDI learn mapping with its whole transform, which a session file
+/// leaves out when it is the one MIDI learn gives.
+#[derive(Serialize, Deserialize)]
+pub struct Mapping {
+    pub trigger: MidiTrigger,
+    pub target: ControlTarget,
+    #[serde(default)]
+    pub transform: Transform,
+}
+
+impl From<MidiMapping> for Mapping {
+    fn from(m: MidiMapping) -> Self {
+        Mapping {
+            trigger: m.trigger,
+            target: m.target,
+            transform: m.transform,
+        }
+    }
+}
+
+impl From<Mapping> for MidiMapping {
+    fn from(m: Mapping) -> Self {
+        MidiMapping {
+            trigger: m.trigger,
+            target: m.target,
+            transform: m.transform,
+        }
+    }
+}
+
 pub fn midi(engine: &Engine) -> Value {
+    let mappings: Vec<Mapping> = engine
+        .mappings()
+        .iter()
+        .copied()
+        .map(Mapping::from)
+        .collect();
     json!({
         "routes": engine.midi_routes(),
         "port_labels": engine.midi_port_labels(),
-        "mappings": engine.mappings(),
+        "mappings": mappings,
         "learning": engine.midi_learn_target(),
     })
 }

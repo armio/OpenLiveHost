@@ -7,7 +7,7 @@ use olh_core::controllers::{
     Assignment, Control, ControlKind, Controller, ControllerKind, ControllerMap, Relative,
     Transform,
 };
-use olh_core::midi::ControlTarget;
+use olh_core::midi::{ControlTarget, MidiTrigger};
 use olh_core::session::{ChainId, ControlId, ControllerMapId, SlotId, SnapshotId};
 
 use super::kit::{self, Kind, Led, Pill};
@@ -672,25 +672,126 @@ fn transform_editor(
     transform: &mut Transform,
     hardware: bool,
 ) -> bool {
+    let button = kind == ControlKind::Button;
+    transform_fields(
+        ui,
+        Fields {
+            toggle: button,
+            curve: !button,
+            encoder: hardware && kind == ControlKind::Knob,
+            input: true,
+            output: true,
+        },
+        transform,
+    )
+}
+
+/// The transform of a control learned by MIDI learn, with what fits the
+/// message and what it drives: none for an action such as a recall or GO,
+/// which fires when pressed. Returns whether it changed.
+pub fn mapping_transform_editor(
+    ui: &mut Ui,
+    trigger: MidiTrigger,
+    target: ControlTarget,
+    transform: &mut Transform,
+) -> bool {
+    if target.is_one_shot() {
+        return false;
+    }
+    let knob = matches!(trigger, MidiTrigger::Cc { .. });
+    let range = !target.is_switch();
+    transform_fields(
+        ui,
+        Fields {
+            toggle: true,
+            curve: knob && range,
+            encoder: knob && range,
+            input: knob,
+            output: range,
+        },
+        transform,
+    )
+}
+
+/// A learned control's transform in a few words, for a list: "Toggle",
+/// "Reverse · Out 20–70 %", "Unchanged".
+pub fn mapping_transform_summary(trigger: MidiTrigger, transform: &Transform) -> String {
+    let percent = |v: f32| (v * 100.0).round() as i32;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(mode) = transform.relative {
+        parts.push(
+            match mode {
+                Relative::TwosComplement => "Relative encoder",
+                Relative::SignedBit => "Signed-bit encoder",
+                Relative::BinaryOffset => "Offset-64 encoder",
+            }
+            .into(),
+        );
+    }
+    if transform.reverse {
+        parts.push("Reverse".into());
+    }
+    match (transform.toggle, trigger) {
+        (true, _) => parts.push("Toggle".into()),
+        (false, MidiTrigger::Note { .. } | MidiTrigger::Program { .. }) => {
+            parts.push("Held".into())
+        }
+        (false, MidiTrigger::Cc { .. }) => {}
+    }
+    if transform.logarithmic {
+        parts.push("Curve".into());
+    }
+    if (transform.input_min, transform.input_max) != (0.0, 1.0) {
+        parts.push(format!(
+            "In {}–{} %",
+            percent(transform.input_min),
+            percent(transform.input_max)
+        ));
+    }
+    if (transform.output_min, transform.output_max) != (0.0, 1.0) {
+        parts.push(format!(
+            "Out {}–{} %",
+            percent(transform.output_min),
+            percent(transform.output_max)
+        ));
+    }
+    if parts.is_empty() {
+        "Unchanged".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Which parts of a transform an editor shows.
+struct Fields {
+    toggle: bool,
+    curve: bool,
+    encoder: bool,
+    input: bool,
+    output: bool,
+}
+
+fn transform_fields(ui: &mut Ui, fields: Fields, transform: &mut Transform) -> bool {
+    // An encoder says how far it was turned: there is no part of its
+    // travel to use, nor a curve along it.
+    let relative = transform.relative.is_some();
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         changed |= kit::check(ui, &mut transform.reverse, "Reverse")
             .on_hover_text("All the way down is all the way up; a button is on until pressed")
             .changed();
-        match kind {
-            ControlKind::Button => {
-                changed |= kit::check(ui, &mut transform.toggle, "Toggle")
-                    .on_hover_text("Each press switches what it drives; releases do nothing")
-                    .changed();
-            }
-            ControlKind::Knob | ControlKind::Fader => {
-                changed |= kit::check(ui, &mut transform.logarithmic, "Curve")
-                    .on_hover_text("A logarithmic curve, for levels")
-                    .changed();
-            }
+        if fields.toggle {
+            changed |= kit::check(ui, &mut transform.toggle, "Toggle")
+                .on_hover_text("Each press switches what it drives; releases do nothing")
+                .changed();
+        }
+        if fields.curve && !relative {
+            changed |= kit::check(ui, &mut transform.logarithmic, "Curve")
+                .on_hover_text("A logarithmic curve, for levels")
+                .changed();
         }
     });
-    if hardware && kind == ControlKind::Knob {
+    if fields.encoder {
         ui.horizontal(|ui| {
             ui.label("Encoder");
             if let Some(mode) = kit::segmented(
@@ -747,20 +848,24 @@ fn transform_editor(
         });
         changed
     };
-    changed |= range(
-        ui,
-        "Input",
-        &mut transform.input_min,
-        &mut transform.input_max,
-        "The part of what the hardware sends that is used",
-    );
-    changed |= range(
-        ui,
-        "Output",
-        &mut transform.output_min,
-        &mut transform.output_max,
-        "The part of what it drives it moves through",
-    );
+    if fields.input && !relative {
+        changed |= range(
+            ui,
+            "Input",
+            &mut transform.input_min,
+            &mut transform.input_max,
+            "The part of what the hardware sends that is used",
+        );
+    }
+    if fields.output {
+        changed |= range(
+            ui,
+            "Output",
+            &mut transform.output_min,
+            &mut transform.output_max,
+            "The part of what it drives it moves through",
+        );
+    }
     changed
 }
 
