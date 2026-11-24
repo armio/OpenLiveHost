@@ -55,6 +55,7 @@ further
 | | Built-in trim, alignment delay, ducker, tone and noise generator | ➕ |
 | | `olh` on the command line: devices, plugins, check a session, run without the interface | ➕ |
 | | Session files are plain JSON, readable and diffable | ➕ |
+| | Plugin thumbnails: a picture of each plugin's editor in its row | ➕ |
 
 ## Still to do, in order
 

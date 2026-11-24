@@ -90,10 +90,12 @@ pub enum Window {
     Timeline,
     PluginList,
     PluginSnapshots,
+    /// The pictures of plugin editors in the chains.
+    Thumbnails,
 }
 
 impl Window {
-    pub const ALL: [Window; 11] = [
+    pub const ALL: [Window; 12] = [
         Window::AudioSettings,
         Window::Routing,
         Window::Mappings,
@@ -105,6 +107,7 @@ impl Window {
         Window::Timeline,
         Window::PluginList,
         Window::PluginSnapshots,
+        Window::Thumbnails,
     ];
 
     pub fn name(self) -> &'static str {
@@ -120,6 +123,7 @@ impl Window {
             Window::Timeline => "timeline",
             Window::PluginList => "plugin_list",
             Window::PluginSnapshots => "plugin_snapshots",
+            Window::Thumbnails => "thumbnails",
         }
     }
 }
@@ -140,6 +144,8 @@ pub enum Ui {
     OpenEditor(SlotId),
     CloseEditor(SlotId),
     OpenParams(SlotId),
+    TakeThumbnail(SlotId),
+    RemoveThumbnail(SlotId),
     ShowWindow {
         window: Window,
         show: bool,
@@ -1137,6 +1143,14 @@ fn carry_out(engine: &mut Engine, host: &mut dyn Host, command: &Command) -> Res
         C::OpenParams { slot } => {
             let id = r::slot(engine, slot)?;
             host.ui(engine, Ui::OpenParams(id))?
+        }
+        C::TakeThumbnail { slot } => {
+            let id = r::slot(engine, slot)?;
+            host.ui(engine, Ui::TakeThumbnail(id))?
+        }
+        C::RemoveThumbnail { slot } => {
+            let id = r::slot(engine, slot)?;
+            host.ui(engine, Ui::RemoveThumbnail(id))?
         }
 
         // --- parameters --------------------------------------------------

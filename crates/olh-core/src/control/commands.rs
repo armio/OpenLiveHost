@@ -506,6 +506,19 @@ commands! {
         slot: Ref,
     }
 
+    /// Take a new picture of a plugin's open editor, for the thumbnail of
+    /// its kind in the chains (in the app).
+    ["plugins", write] take_thumbnail => TakeThumbnail {
+        /// The plugin: its slot id, its name, or "Chain/Plugin".
+        slot: Ref,
+    }
+
+    /// Forget the thumbnail of a plugin's kind (in the app).
+    ["plugins", write] remove_thumbnail => RemoveThumbnail {
+        /// The plugin: its slot id, its name, or "Chain/Plugin".
+        slot: Ref,
+    }
+
     // --- parameters ----------------------------------------------------------
 
     /// A plugin's parameters: id, name, unit, group, normalized value (0–1),

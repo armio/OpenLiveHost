@@ -2,9 +2,12 @@
 
 mod agent;
 mod app;
+#[cfg(target_os = "macos")]
+mod capture;
 mod editor_window;
 mod logging;
 mod settings;
+mod thumbnails;
 mod ui;
 
 use std::path::PathBuf;

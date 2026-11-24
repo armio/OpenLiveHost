@@ -173,6 +173,7 @@ pub struct AppHost<'a> {
     pub rescan: &'a mut Option<Rescan>,
     pub midi: &'a MidiInputs,
     pub midi_out: &'a MidiOutputs,
+    pub thumbnails: &'a mut crate::thumbnails::Thumbnails,
     /// The engine's figures as the window last read them.
     pub last_stats: Option<olh_core::EngineStats>,
 }
@@ -491,6 +492,21 @@ impl Host for AppHost<'_> {
                 self.state.param_windows.retain(|w| w.slot != slot);
             }
             Ui::OpenParams(slot) => self.open_params(engine, slot)?,
+            Ui::TakeThumbnail(slot) => {
+                if !self.editors.take_picture(slot) {
+                    return Err(
+                        "Open the plugin's editor (open_editor) to take a picture of it".into(),
+                    );
+                }
+                return Ok(json!({ "message": "Taking a picture of the editor" }));
+            }
+            Ui::RemoveThumbnail(slot) => {
+                let plugin = engine
+                    .slot(slot)
+                    .map(|s| s.descriptor().clone())
+                    .ok_or("That plugin is gone")?;
+                self.thumbnails.remove(&crate::app::thumbnail_key(&plugin));
+            }
             Ui::ShowWindow {
                 window,
                 show,
@@ -523,6 +539,7 @@ impl Host for AppHost<'_> {
                     Window::Transport => state.show_transport = show,
                     Window::Timeline => state.show_timeline = show,
                     Window::PluginList => state.show_browser = show,
+                    Window::Thumbnails => state.show_thumbnails = show,
                     Window::PluginSnapshots => {
                         state.plugin_snapshots = if show {
                             Some(slot.ok_or("Name the plugin whose snapshots to show")?)
@@ -657,6 +674,8 @@ pub fn command_for(action: &ui::Action) -> Option<&'static str> {
         A::RestartPlugin(_) => "restart_plugin",
         A::SetSidechain(..) => "set_sidechain",
         A::OpenEditor(_) => "open_editor",
+        A::TakeThumbnail(_) => "take_thumbnail",
+        A::RemoveThumbnail(_) => "remove_thumbnail",
         A::OpenParams(_) => "open_params",
         A::CaptureSnapshot(_) => "capture_snapshot",
         A::UpdateSnapshot(_) | A::UpdateLastSnapshot => "update_snapshot",

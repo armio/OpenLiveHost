@@ -276,6 +276,8 @@ as it came:
 | `open_editor` | `slot` | Open a plugin's own editor window (in the app). |
 | `close_editor` | `slot` | Close a plugin's editor window (in the app). |
 | `open_params` | `slot` | Open the window that lists a plugin's parameters as sliders (in the app). |
+| `take_thumbnail` | `slot` | Take a new picture of a plugin's open editor, for the thumbnail of its kind in the chains (in the app). |
+| `remove_thumbnail` | `slot` | Forget the thumbnail of a plugin's kind (in the app). |
 
 ### Parameters
 
