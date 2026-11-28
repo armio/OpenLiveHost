@@ -54,9 +54,9 @@ pub fn start(window: &Window) -> Result<Taking, String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let id = match handle {
+        let id: u64 = match handle {
             RawWindowHandle::Xcb(handle) => u64::from(handle.window.get()),
-            RawWindowHandle::Xlib(handle) => handle.window as u64,
+            RawWindowHandle::Xlib(handle) => handle.window,
             _ => return Err("Pictures of the window need X11 here".into()),
         };
         Ok(Taking {

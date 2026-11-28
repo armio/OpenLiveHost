@@ -104,7 +104,7 @@ impl Picture {
         let first = self.pixel(0, 0);
         let mut differs = 0usize;
         let mut opaque = 0usize;
-        for p in self.rgba.chunks_exact(4) {
+        for p in self.rgba.as_chunks::<4>().0 {
             if p[3] > 16 {
                 opaque += 1;
             }
@@ -150,7 +150,7 @@ impl Picture {
     /// The picture as GPUI draws it: blue, green, red, alpha.
     fn render_image(&self) -> Option<RenderImage> {
         let mut bgra = self.rgba.clone();
-        for pixel in bgra.chunks_exact_mut(4) {
+        for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         let buffer = image::RgbaImage::from_raw(self.width as u32, self.height as u32, bgra)?;

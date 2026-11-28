@@ -895,11 +895,16 @@ pub struct Field {
     bound: Entity<Bound>,
 }
 
+/// What a field does as it is typed in.
+type OnText = Rc<dyn Fn(&mut UiState, String)>;
+/// What Return does in a field.
+type OnEnter = Rc<dyn Fn(&mut UiState, &mut Vec<Action>, String)>;
+
 struct Bound {
     input: Entity<InputState>,
     act: Act,
-    on_change: Rc<dyn Fn(&mut UiState, String)>,
-    on_enter: Option<Rc<dyn Fn(&mut UiState, &mut Vec<Action>, String)>>,
+    on_change: OnText,
+    on_enter: Option<OnEnter>,
     _subscription: Subscription,
 }
 
@@ -955,7 +960,7 @@ pub fn text_field(
             _subscription: subscription,
         }
     });
-    let on_change: Rc<dyn Fn(&mut UiState, String)> = Rc::new(on_change);
+    let on_change: OnText = Rc::new(on_change);
     bound.update(f.cx, |b, _| {
         b.on_change = on_change;
         b.on_enter = None;
@@ -976,7 +981,7 @@ impl Field {
         f: &mut Frame,
         handler: impl Fn(&mut UiState, &mut Vec<Action>, String) + 'static,
     ) -> Self {
-        let handler: Rc<dyn Fn(&mut UiState, &mut Vec<Action>, String)> = Rc::new(handler);
+        let handler: OnEnter = Rc::new(handler);
         self.bound.update(f.cx, |b, _| b.on_enter = Some(handler));
         self
     }

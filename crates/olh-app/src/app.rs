@@ -2625,7 +2625,7 @@ impl Render for App {
 
         let mut f = Frame {
             window,
-            cx: &mut **cx,
+            cx,
             act: self.act.clone(),
         };
 
