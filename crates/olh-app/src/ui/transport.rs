@@ -729,6 +729,7 @@ pub(crate) fn typed_stepper(
     });
     let figure = if editing {
         let input = typing.read(f.cx).input.clone();
+        f.text_field(&input);
         if focus {
             let window = &mut *f.window;
             input.update(f.cx, |i, cx| {
@@ -1001,6 +1002,7 @@ pub(crate) fn live_field(
         b.on_blur = None;
     });
     let input = bound.read(f.cx).input.clone();
+    f.text_field(&input);
     if input.read(f.cx).value().as_ref() != value {
         let value = value.to_string();
         let window = &mut *f.window;

@@ -1254,11 +1254,7 @@ fn transport_block(info: &TopBarInfo<'_>, show_position: bool, f: &mut Frame) ->
                 inputs: &clock.inputs,
                 labels: &clock.labels,
             };
-            let mut frame = Frame {
-                window,
-                cx,
-                act: act.clone(),
-            };
+            let mut frame = Frame::new(window, cx, act.clone());
             let source = super::transport::clock_source(&info, &mut frame);
             kit::column()
                 .w(px(320.0))
@@ -1360,6 +1356,7 @@ fn tempo_block(info: &TopBarInfo<'_>, f: &mut Frame) -> Div {
     let tempo = info.tempo;
     let figure: AnyElement = if edit.read(f.cx).editing {
         let input = edit.read(f.cx).input.clone();
+        f.text_field(&input);
         let cancel = edit.clone();
         div()
             .flex_none()

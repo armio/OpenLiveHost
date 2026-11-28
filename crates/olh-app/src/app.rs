@@ -2627,6 +2627,7 @@ impl Render for App {
             window,
             cx,
             act: self.act.clone(),
+            text_fields: Vec::new(),
         };
 
         let top = TopBarInfo {
@@ -2970,8 +2971,20 @@ impl Render for App {
             .child(div().w(px(260.0)).flex_none().h_full().child(show_panel));
 
         let act = self.act.clone();
+        let text_fields = std::mem::take(&mut f.text_fields);
         div()
             .id("app")
+            // Before anything pressed sees it: a text field that has the
+            // keyboard lets go of it, and takes it back if it was the one
+            // pressed.
+            .capture_any_mouse_down(move |_, window, cx| {
+                if window
+                    .focused(cx)
+                    .is_some_and(|focused| text_fields.contains(&focused))
+                {
+                    window.blur(cx);
+                }
+            })
             .relative()
             .size_full()
             .flex()

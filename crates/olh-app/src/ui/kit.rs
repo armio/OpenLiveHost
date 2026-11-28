@@ -980,6 +980,7 @@ pub fn text_field(
         b.on_enter = None;
     });
     let input = bound.read(f.cx).input.clone();
+    f.text_field(&input);
     if input.read(f.cx).value().as_ref() != value {
         let value = value.to_string();
         let window = &mut *f.window;
