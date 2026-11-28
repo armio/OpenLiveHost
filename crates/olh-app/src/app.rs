@@ -2972,6 +2972,7 @@ impl Render for App {
 
         let act = self.act.clone();
         let text_fields = std::mem::take(&mut f.text_fields);
+        let typing_in = text_fields.clone();
         div()
             .id("app")
             // Before anything pressed sees it: a text field that has the
@@ -2994,7 +2995,12 @@ impl Render for App {
             .font_family(theme::SANS)
             .text_size(px(theme::SIZE_BODY))
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                let typing = window.focused(cx).is_some();
+                // Space is a space while a text field has the keyboard; a
+                // gain figure or a button with it leaves Space to the
+                // transport.
+                let typing = window
+                    .focused(cx)
+                    .is_some_and(|focused| typing_in.contains(&focused));
                 act.with_app(cx, |app| {
                     app.key_down(event, typing);
                 });
