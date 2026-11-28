@@ -79,9 +79,29 @@ pub struct Frame<'a> {
     pub window: &'a mut Window,
     pub cx: &'a mut Gpui,
     pub act: Act,
+    /// The text fields drawn this frame: a press anywhere takes the
+    /// keyboard from them (a press in one gives it straight back), so
+    /// Space plays and stops again once typing is done.
+    pub text_fields: Vec<gpui_kit::FocusHandle>,
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
+    /// A frame for drawing into: the window, the app context, the way back.
+    pub fn new(window: &'a mut Window, cx: &'a mut Gpui, act: Act) -> Self {
+        Self {
+            window,
+            cx,
+            act,
+            text_fields: Vec::new(),
+        }
+    }
+
+    /// Count a text field as one, for [`Frame::text_fields`].
+    pub fn text_field<T: gpui_kit::Focusable>(&mut self, input: &gpui_kit::Entity<T>) {
+        let handle = input.read(self.cx).focus_handle(self.cx);
+        self.text_fields.push(handle);
+    }
+
     /// A handler asking for an action; see [`Act::click`].
     pub fn click(
         &self,

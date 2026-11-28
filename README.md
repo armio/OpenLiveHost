@@ -249,8 +249,9 @@ developer, so the first time, macOS stops it and you open it once with
 *Open Anyway* (the release notes say where).
 [docs/RELEASING.md](docs/RELEASING.md) says how a release is made.
 
-**Building it.** You need a Mac and the Rust toolchain
-([rustup.rs](https://rustup.rs)).
+**Building it.** You need a Mac and a recent Rust toolchain, 1.100 or later
+([rustup.rs](https://rustup.rs); `rustup update` brings an older one up to
+date).
 
 ```bash
 git clone https://github.com/armio/OpenLiveHost.git
@@ -495,7 +496,7 @@ in version control and fixed by hand. See
 | [`olh-core`](crates/olh-core) | The real-time engine: chains, routing, MIDI routing, snapshots, cues, MIDI mappings, sessions, the plugin abstraction, and the commands agents send. No platform dependencies. |
 | [`olh-plugins`](crates/olh-plugins) | Plugin formats: Audio Units and VST3. |
 | [`olh-audio`](crates/olh-audio) | CoreAudio device I/O, a null driver, MIDI input. |
-| [`olh-app`](crates/olh-app) | The desktop application (`openlivehost`). |
+| [`olh-app`](crates/olh-app) | The desktop application (`openlivehost`), drawn with [GPUI](https://www.gpui.rs) and the GPUI Kit components. |
 | [`olh-cli`](crates/olh-cli) | The command line tool (`olh`), and the MCP server for agents. |
 | [`olh-test-vst3`](crates/olh-test-vst3) | A small VST3 plugin the host is tested against. |
 

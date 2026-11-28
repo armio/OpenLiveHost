@@ -577,13 +577,27 @@ impl RenderOnce for Pill {
     }
 }
 
-/// A tooltip builder for `.tooltip(...)` on any element with an id.
+/// A tooltip builder for `.tooltip(...)` on any element with an id: a few
+/// words, wrapped when they run long.
 pub fn tooltip_text(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut Gpui) -> gpui_kit::AnyView + 'static {
     let text: SharedString = text.into();
-    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    move |window, cx| {
+        let text = text.clone();
+        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+            div()
+                .max_w(px(TOOLTIP_WIDTH))
+                .py(px(2.0))
+                .line_height(gpui_kit::relative(1.35))
+                .child(text.clone())
+        })
+        .build(window, cx)
+    }
 }
+
+/// How wide a tooltip grows before its text wraps.
+pub const TOOLTIP_WIDTH: f32 = 340.0;
 
 /// A round button that shows only a symbol. `name` says what it does, in
 /// its tooltip. The symbol is small; what is pressed is a fingertip across.
@@ -895,11 +909,16 @@ pub struct Field {
     bound: Entity<Bound>,
 }
 
+/// What a field does as it is typed in.
+type OnText = Rc<dyn Fn(&mut UiState, String)>;
+/// What Return does in a field.
+type OnEnter = Rc<dyn Fn(&mut UiState, &mut Vec<Action>, String)>;
+
 struct Bound {
     input: Entity<InputState>,
     act: Act,
-    on_change: Rc<dyn Fn(&mut UiState, String)>,
-    on_enter: Option<Rc<dyn Fn(&mut UiState, &mut Vec<Action>, String)>>,
+    on_change: OnText,
+    on_enter: Option<OnEnter>,
     _subscription: Subscription,
 }
 
@@ -955,12 +974,13 @@ pub fn text_field(
             _subscription: subscription,
         }
     });
-    let on_change: Rc<dyn Fn(&mut UiState, String)> = Rc::new(on_change);
+    let on_change: OnText = Rc::new(on_change);
     bound.update(f.cx, |b, _| {
         b.on_change = on_change;
         b.on_enter = None;
     });
     let input = bound.read(f.cx).input.clone();
+    f.text_field(&input);
     if input.read(f.cx).value().as_ref() != value {
         let value = value.to_string();
         let window = &mut *f.window;
@@ -976,7 +996,7 @@ impl Field {
         f: &mut Frame,
         handler: impl Fn(&mut UiState, &mut Vec<Action>, String) + 'static,
     ) -> Self {
-        let handler: Rc<dyn Fn(&mut UiState, &mut Vec<Action>, String)> = Rc::new(handler);
+        let handler: OnEnter = Rc::new(handler);
         self.bound.update(f.cx, |b, _| b.on_enter = Some(handler));
         self
     }
@@ -1079,7 +1099,12 @@ pub struct Panel {
     pub title: SharedString,
     pub width: f32,
     pub default_position: (f32, f32),
+    /// Actions its close button asks for, besides closing it.
+    pub on_close: Option<OnClose>,
 }
+
+/// What else a floating window's close button does.
+pub type OnClose = Rc<dyn Fn(&mut UiState, &mut Vec<Action>)>;
 
 impl Panel {
     pub fn new(id: &'static str, title: impl Into<SharedString>) -> Self {
@@ -1088,6 +1113,7 @@ impl Panel {
             title: title.into(),
             width: 480.0,
             default_position: (320.0, 120.0),
+            on_close: None,
         }
     }
 
@@ -1098,6 +1124,13 @@ impl Panel {
 
     pub fn at(mut self, x: f32, y: f32) -> Self {
         self.default_position = (x, y);
+        self
+    }
+
+    /// What else closing it does: the actions it asks for (a learn it
+    /// started stops).
+    pub fn on_close(mut self, f: impl Fn(&mut UiState, &mut Vec<Action>) + 'static) -> Self {
+        self.on_close = Some(Rc::new(f));
         self
     }
 
@@ -1122,6 +1155,7 @@ impl Panel {
                 .min((viewport.height - px(60.0)).max(px(0.0)));
         let max_height = (viewport.height - y - px(theme::GAP)).max(px(160.0));
         let close_act = act.clone();
+        let on_close = self.on_close.clone();
         let raise_act = act.clone();
         let grab = Rc::new(Cell::new(gpui_kit::point(px(0.0), px(0.0))));
         let title_bar = row()
@@ -1133,8 +1167,14 @@ impl Panel {
             .cursor_grab()
             .child(div().flex_1().child(heading(self.title.clone())))
             .child(
-                IconButton::new((id, 1usize), Glyph::Close, "Close")
-                    .on_click(move |_, _, cx| close_act.state(cx, |state| close(state))),
+                IconButton::new((id, 1usize), Glyph::Close, "Close").on_click(move |_, _, cx| {
+                    close_act.update(cx, |state, actions| {
+                        close(state);
+                        if let Some(also) = &on_close {
+                            also(state, actions);
+                        }
+                    })
+                }),
             )
             .on_drag(
                 PanelDrag {
