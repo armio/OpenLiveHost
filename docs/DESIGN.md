@@ -1,6 +1,7 @@
 # Design
 
-How OpenLiveHost looks, and why. The colours, type and spacing live in
+How OpenLiveHost looks, and why. The interface is drawn with
+[GPUI](https://www.gpui.rs). The colours, type and spacing live in
 [`crates/olh-app/src/ui/theme.rs`](../crates/olh-app/src/ui/theme.rs); the
 parts built from them live in
 [`kit.rs`](../crates/olh-app/src/ui/kit.rs). Screens are assembled from the
@@ -275,18 +276,19 @@ one fails the build:
 
 And by construction:
 
-- Everything that can be pressed can be reached with Tab and pressed with
-  Space or Enter, and shows a green ring while it has the keyboard. A gain
-  whose figure has the keyboard moves with the arrow keys (Shift for tenths
-  of a dB, Home for unity).
-- Every custom control tells a screen reader what it is and what state it is
-  in.
-- The window can be zoomed with ⌘+ and ⌘− for a screen that is further away.
+- Text fields, the gain figures and menus take the keyboard. A gain whose
+  figure has the keyboard moves with the arrow keys (Shift for tenths of a
+  dB, Home for unity). A press anywhere else takes the keyboard back from
+  a text field, so Space plays and stops again as soon as typing is done.
+- Every menu opens from a button: nothing needs a right-click.
 
-Not done yet: nothing has been tried with VoiceOver or on a touch screen on
-a real Mac (the sizes are measured, the feel is not), and the timeline graph
-itself answers only to the pointer (its range buttons cover most of what
-dragging and scrolling do).
+Not done: the interface is drawn with GPUI, which does not yet give the
+app's own controls Tab focus, screen-reader descriptions or zooming the
+whole window; the show does not need them (it is run by sight, on a touch
+screen or with a mouse), so they are not provided. Nothing has been tried
+on a touch screen on a real Mac (the sizes are measured, the feel is not),
+and the timeline graph itself answers only to the pointer (its range
+buttons cover most of what dragging and scrolling do).
 
 ## Where the rules come from
 
