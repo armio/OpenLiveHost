@@ -99,6 +99,18 @@ pub fn status_bar(message: &str, is_error: bool, state: &mut UiState, f: &mut Fr
     crate::ui::kit::hint("Status bar (being ported to GPUI)").into_any_element()
 }
 
+/// What the audio device's latency is made of, each way: a small table of
+/// its parts in frames and milliseconds. `id` keeps two tables apart.
+pub fn latency_parts_grid(
+    id: &str,
+    input: Latency,
+    output: Latency,
+    sample_rate: f64,
+) -> AnyElement {
+    let _ = (id, input, output, sample_rate);
+    crate::ui::kit::hint("Latency parts (being ported to GPUI)").into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

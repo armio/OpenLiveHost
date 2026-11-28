@@ -69,6 +69,88 @@ pub fn landing(from: Option<usize>, gap: usize) -> Option<usize> {
     }
 }
 
+/// What follows the pointer while something is carried: its name (with
+/// "Copy" when ⌥ is held), and why it cannot land here when it cannot.
+/// The view is shared with the screen, which updates `copying` and
+/// `refusal` as the pointer moves.
+pub struct Ghost {
+    pub name: String,
+    pub copying: bool,
+    pub refusal: Option<String>,
+}
+
+impl Ghost {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            copying: false,
+            refusal: None,
+        }
+    }
+}
+
+impl gpui_kit::Render for Ghost {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use gpui_kit::prelude::FluentBuilder;
+        use gpui_kit::{px, ParentElement, Styled};
+        let name = if self.copying {
+            format!("Copy {}", self.name)
+        } else {
+            self.name.clone()
+        };
+        super::kit::column()
+            .ml(px(14.0))
+            .mt(px(-22.0))
+            .gap(px(2.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(theme::POPOVER)
+            .border_1()
+            .border_color(theme::RING)
+            .rounded(px(theme::RADIUS_ROW))
+            .shadow_md()
+            .child(gpui_kit::div().text_color(theme::INK).child(name))
+            .when_some(self.refusal.clone(), |this, refusal| {
+                this.child(
+                    super::kit::text_row()
+                        .child(super::kit::led(super::kit::Led::Alert))
+                        .child(gpui_kit::div().text_color(theme::INK_BODY).child(refusal)),
+                )
+            })
+    }
+}
+
+/// The bar that says where something will land: white, or red where it
+/// cannot. `vertical` for a bar between chains, horizontal between plugins.
+pub fn drop_bar(vertical: bool, refused: bool) -> gpui_kit::Div {
+    use gpui_kit::{px, Styled};
+    let bar = gpui_kit::div().flex_none().rounded(px(2.0)).bg(if refused {
+        theme::ALERT
+    } else {
+        theme::INK
+    });
+    if vertical {
+        bar.w(px(3.0)).h_full()
+    } else {
+        bar.h(px(3.0)).w_full()
+    }
+}
+
+/// What dims something that has been picked up, where it was: lay it over
+/// the item (the item must be `relative`).
+pub fn lifted_veil(radius: f32) -> gpui_kit::Div {
+    use gpui_kit::{px, Styled};
+    gpui_kit::div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .bg(theme::with_alpha(theme::GROUND, 0.6))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

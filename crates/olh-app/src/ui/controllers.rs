@@ -130,3 +130,21 @@ pub fn controllers_window(
     let _ = (info, state, f);
     None
 }
+
+/// The transform of a control learned by MIDI learn, with what fits the
+/// message and what it drives; `None` for an action such as a recall or GO,
+/// which fires when pressed. `change` runs with the transform as changed.
+pub fn mapping_transform_editor(
+    id: &str,
+    trigger: MidiTrigger,
+    target: ControlTarget,
+    transform: Transform,
+    act: &crate::ui::act::Act,
+    change: impl Fn(&mut UiState, &mut Vec<crate::ui::Action>, Transform) + 'static,
+) -> Option<AnyElement> {
+    let _ = (id, trigger, transform, act, change);
+    if target.is_one_shot() {
+        return None;
+    }
+    Some(crate::ui::kit::hint("Transform (being ported to GPUI)").into_any_element())
+}

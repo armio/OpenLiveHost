@@ -38,6 +38,7 @@ pub mod osc;
 pub mod plugin_tools;
 pub mod processing;
 pub mod questions;
+pub mod slot_menus;
 pub mod snapshot_filter;
 pub mod snapshots;
 pub mod theme;

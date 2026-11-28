@@ -64,3 +64,22 @@ pub fn transport_window(
     let _ = (info, state, f);
     None
 }
+
+/// Where the MIDI clock comes from and whether it is followed: the
+/// "Follow a MIDI clock" check, the input it comes from, and what arrives.
+/// Shown in the transport window and in the header's clock popup.
+pub fn clock_source(info: &ClockInfo<'_>, f: &mut Frame) -> AnyElement {
+    let _ = (info, f);
+    crate::ui::kit::hint("Clock source (being ported to GPUI)").into_any_element()
+}
+
+/// The time signature: beats in a bar, and the note that is a beat.
+/// `id` keeps two editors on screen apart.
+pub fn signature_editor(
+    id: &str,
+    signature: TimeSignature,
+    act: &crate::ui::act::Act,
+) -> AnyElement {
+    let _ = (id, signature, act);
+    crate::ui::kit::hint("Time signature (being ported to GPUI)").into_any_element()
+}

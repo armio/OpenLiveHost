@@ -224,6 +224,43 @@ pub fn mappings_window(
     None
 }
 
+/// Which MIDI inputs the app listens to, or that there are none.
+pub fn midi_inputs_notice(ports: &[String]) -> gpui_kit::Div {
+    use gpui_kit::{ParentElement, Styled};
+    use kit::{Led, Tone};
+    if ports.is_empty() {
+        kit::notice(
+            Tone::Neutral,
+            kit::column()
+                .gap(gpui_kit::px(4.0))
+                .child(
+                    kit::text_row()
+                        .child(kit::led(Led::Off))
+                        .child(kit::strong("No MIDI inputs are connected")),
+                )
+                .child(kit::soft(
+                    "A controller is picked up as soon as it is plugged in.",
+                )),
+        )
+    } else {
+        let heard = match ports.len() {
+            1 => "Listening to 1 input".to_string(),
+            n => format!("Listening to {n} inputs"),
+        };
+        kit::notice(
+            Tone::Neutral,
+            kit::column()
+                .gap(gpui_kit::px(4.0))
+                .child(
+                    kit::text_row()
+                        .child(kit::led(Led::On))
+                        .child(kit::strong(heard)),
+                )
+                .child(kit::soft(ports.join(" · "))),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

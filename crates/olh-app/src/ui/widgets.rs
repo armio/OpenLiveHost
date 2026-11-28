@@ -130,6 +130,41 @@ pub fn plugin_meter_levels(levels: &[f32]) -> Vec<f32> {
     }
 }
 
+/// A thin bar for a load between 0 and 1, with a mark at the recent peak.
+pub fn load_bar(load: f32, peak: f32, color: gpui_kit::Rgba) -> impl gpui_kit::IntoElement {
+    use gpui_kit::{canvas, fill, point, px, size, Bounds, Styled};
+    let load = if load.is_finite() {
+        load.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let peak = if peak.is_finite() {
+        peak.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let bar = Bounds::new(
+                point(bounds.origin.x, bounds.center().y - px(2.0)),
+                size(bounds.size.width, px(4.0)),
+            );
+            window.paint_quad(fill(bar, theme::WELL).corner_radii(px(2.0)));
+            let filled = Bounds::new(
+                bar.origin,
+                size((bar.size.width * load).max(px(2.0)), px(4.0)),
+            );
+            window.paint_quad(fill(filled, color).corner_radii(px(2.0)));
+            let x = bar.origin.x + bar.size.width * peak;
+            let mark = Bounds::new(point(x, bar.origin.y - px(2.0)), size(px(1.0), px(8.0)));
+            window.paint_quad(fill(mark, theme::INK_SOFT));
+        },
+    )
+    .w(px(44.0))
+    .h(px(16.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
