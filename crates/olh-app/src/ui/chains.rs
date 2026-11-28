@@ -729,17 +729,19 @@ pub fn chains_panel(
     }
     geometry.borrow_mut().clear();
 
+    // Room under the cards for the sideways scrollbar, only while there is
+    // something to scroll to: otherwise the cards reach as far down as the
+    // columns beside them.
+    let sideways = f32::from(ui.read(f.cx).scroll.max_offset().x) > 0.0;
+    let room = if sideways { SCROLLBAR_ROOM } else { 0.0 };
     let mut strips = div()
         .flex()
         .flex_row()
         .flex_none()
         .gap(px(theme::GAP))
         .h_full()
-        .min_h(px(MIN_INNER_HEIGHT
-            + 2.0 * theme::PAD
-            + 2.0
-            + SCROLLBAR_ROOM))
-        .pb(px(SCROLLBAR_ROOM));
+        .min_h(px(MIN_INNER_HEIGHT + 2.0 * theme::PAD + 2.0 + room))
+        .pb(px(room));
     for (index, chain) in chains.iter().enumerate() {
         let strip = Strip {
             chain,
