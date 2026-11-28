@@ -118,6 +118,9 @@ pub struct App {
     ui_requests: Vec<UiRequest>,
     /// The way back to the app from the screen's event handlers.
     act: Act,
+    /// The window's own keyboard focus: it has the keyboard whenever no
+    /// field or control does, so the shortcuts reach the app.
+    focus: gpui_kit::FocusHandle,
 }
 
 impl App {
@@ -184,6 +187,7 @@ impl App {
             last_stats: None,
             ui_requests: Vec::new(),
             act: Act::new(cx.weak_entity()),
+            focus: cx.focus_handle(),
         };
         if app.settings.agent_control {
             app.agents.set_enabled(true);
@@ -2607,6 +2611,10 @@ impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_requests(window);
         self.update_title(window);
+        // Nothing has the keyboard: the app takes it, for the shortcuts.
+        if window.focused(cx).is_none() {
+            self.focus.focus(window, cx);
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.25);
         self.last_frame = now;
@@ -2973,17 +2981,19 @@ impl Render for App {
         let act = self.act.clone();
         let text_fields = std::mem::take(&mut f.text_fields);
         let typing_in = text_fields.clone();
+        let app_focus = self.focus.clone();
         div()
             .id("app")
+            .track_focus(&self.focus)
             // Before anything pressed sees it: a text field that has the
-            // keyboard lets go of it, and takes it back if it was the one
-            // pressed.
+            // keyboard gives it back to the app, and takes it again if it
+            // was the one pressed.
             .capture_any_mouse_down(move |_, window, cx| {
                 if window
                     .focused(cx)
                     .is_some_and(|focused| text_fields.contains(&focused))
                 {
-                    window.blur(cx);
+                    app_focus.focus(window, cx);
                 }
             })
             .relative()
