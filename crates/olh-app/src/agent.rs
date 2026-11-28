@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eframe::egui;
 use olh_audio::midi::{MidiInputs, MidiOutputs};
 use olh_audio::{AudioManager, StreamRequest};
 use olh_core::control::{self, AudioRequest, Command, Host, Ui, Window};
@@ -24,11 +23,26 @@ use crate::ui::{self, midi::KeyEnd, ParamWindow, UiState};
 pub const SCREENSHOT_SETTLE: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// A picture of the window an agent asked for, to take when it is due.
-#[cfg(unix)]
 pub struct PendingScreenshot {
     pub at: std::time::Instant,
     pub path: PathBuf,
-    pub request: control::server::Request,
+    /// Who to answer once it is written; none for one asked for inside a
+    /// batch.
+    #[cfg(unix)]
+    pub request: Option<control::server::Request>,
+    /// The picture once asked of the system, while it is being taken.
+    pub taking: Option<crate::screenshot::Taking>,
+}
+
+/// Something only the window can do, asked for by a command and done on
+/// the next frame.
+pub enum UiRequest {
+    /// Take a picture of the window and write it here.
+    Screenshot(PathBuf),
+    /// Close the app.
+    Quit,
+    /// Fill the screen with the window, or stop.
+    ToggleFullscreen,
 }
 
 /// The socket agents send commands to, while agent control is on.
@@ -37,7 +51,6 @@ pub struct Agents {
     #[cfg(unix)]
     server: Option<control::server::Server>,
     /// Pictures of the window waiting to be taken.
-    #[cfg(unix)]
     pub screenshots: Vec<PendingScreenshot>,
     /// Why the socket could not be opened, if it could not.
     pub problem: Option<String>,
@@ -45,7 +58,7 @@ pub struct Agents {
 
 impl Agents {
     /// Take commands, or stop taking them.
-    pub fn set_enabled(&mut self, on: bool, ctx: &egui::Context) {
+    pub fn set_enabled(&mut self, on: bool) {
         #[cfg(unix)]
         {
             if !on {
@@ -56,10 +69,10 @@ impl Agents {
             if self.server.is_some() {
                 return;
             }
-            let repaint = ctx.clone();
-            let wake: control::server::Wake = Arc::new(move || repaint.request_repaint());
+            // The interface looks for commands every frame, so nothing
+            // needs waking.
             let path = control::server::default_socket_path();
-            match control::server::Server::start(&path, Some(wake)) {
+            match control::server::Server::start(&path, None) {
                 Ok(server) => {
                     log::info!("taking agent commands at {}", path.display());
                     self.server = Some(server);
@@ -73,7 +86,6 @@ impl Agents {
         }
         #[cfg(not(unix))]
         {
-            let _ = ctx;
             if on {
                 self.problem = Some("agent control needs macOS or Linux for now".into());
             }
@@ -130,24 +142,11 @@ fn file_stem(path: &Path) -> String {
 }
 
 /// A picture of the app's window, saved as PNG.
-pub fn write_png(image: &egui::ColorImage, path: &Path) -> Result<(), String> {
-    let file = std::fs::File::create(path)
+pub fn write_png(picture: &crate::thumbnails::Picture, path: &Path) -> Result<(), String> {
+    let bytes = picture
+        .to_png()
         .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-    let [width, height] = image.size;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width as u32, height as u32);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-    let pixels: Vec<u8> = image
-        .pixels
-        .iter()
-        .flat_map(|p| p.to_srgba_unmultiplied())
-        .collect();
-    writer
-        .write_image_data(&pixels)
-        .map_err(|e| format!("Could not write {}: {e}", path.display()))
+    std::fs::write(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 /// Where a picture of the window goes unless an agent says.
@@ -161,7 +160,8 @@ pub fn screenshot_path(asked: Option<PathBuf>) -> PathBuf {
 /// The parts of the app that lie outside the engine, borrowed for one
 /// command (or one menu choice that shares its code).
 pub struct AppHost<'a> {
-    pub ctx: &'a egui::Context,
+    /// What only the window can do, for the next frame.
+    pub ui_requests: &'a mut Vec<UiRequest>,
     pub plugins: &'a mut Vec<PluginDescriptor>,
     pub editors: &'a mut EditorWindows,
     pub state: &'a mut UiState,
@@ -571,12 +571,7 @@ impl Host for AppHost<'_> {
                 // Within a batch nothing can wait for the picture: it is
                 // written when the next frame has been drawn.
                 let path = screenshot_path(path);
-                let target = path.clone();
-                self.ctx.request_screenshot(move |image| {
-                    if let Err(err) = write_png(&image, &target) {
-                        log::warn!("{err}");
-                    }
-                });
+                self.ui_requests.push(UiRequest::Screenshot(path.clone()));
                 return Ok(json!({ "path": path, "written_after_this_frame": true }));
             }
             Ui::RevealLog => {
@@ -585,7 +580,7 @@ impl Host for AppHost<'_> {
                     .map_err(|e| format!("Could not show {}: {e}", path.display()))?;
             }
             Ui::Quit => {
-                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.ui_requests.push(UiRequest::Quit);
                 return Ok(json!({ "message": "Quitting" }));
             }
         }

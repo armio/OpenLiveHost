@@ -6,13 +6,25 @@
 //! lighter line above it, so short spikes stay visible however far the view
 //! is zoomed out.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use chrono::{Local, TimeZone};
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui};
 use olh_core::load::BUCKET_SECONDS;
 use olh_core::{LoadHistory, LoadMarker, LoadPoint, MarkerKind};
 
 use super::kit::{self, Kind, Led, Pill};
 use super::{theme, Action};
+
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    canvas, div, point, px, quad, size, transparent_black, AnyElement, App as Gpui, AppContext,
+    BorderStyle, Bounds, ContentMask, CursorStyle, Font, FontStyle, FontWeight, HitboxBehavior,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Rgba,
+    ShapedLine, SharedString, StatefulInteractiveElement, Styled, TextAlign, TextRun, Window,
+};
+
+use crate::ui::act::{Act, Frame};
 
 /// Shortest and longest stretch of time the view can show, in seconds.
 const MIN_SPAN: f64 = 10.0;
@@ -33,6 +45,11 @@ pub struct TimelineState {
     pub fit: bool,
     /// Show everything recorded, and keep doing so as the recording grows.
     pub all: bool,
+    /// Where the pointer was when the graph was last dragged sideways.
+    drag_x: Option<f32>,
+    /// Where the plot was drawn last: the graph's handlers read it, and the
+    /// next frame folds the recording into as many columns as it is wide.
+    plot: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl Default for TimelineState {
@@ -42,8 +59,32 @@ impl Default for TimelineState {
             end: None,
             fit: false,
             all: false,
+            drag_x: None,
+            plot: Rc::default(),
         }
     }
+}
+
+/// The right edge of the view after the graph was dragged `dx` pixels
+/// across a plot `width` wide: `None` once it reaches the present, which is
+/// then followed again.
+pub fn dragged_end(end: f64, dx: f32, width: f32, span: f64, now: f64) -> Option<f64> {
+    if width <= 0.0 {
+        return (end < now - 0.5).then_some(end);
+    }
+    let end = end - f64::from(dx) / f64::from(width) * span;
+    (end < now - 0.5).then_some(end)
+}
+
+/// The view after scrolling `scroll` pixels with the pointer `fraction` of
+/// the way across the plot: `(span, end)`. The moment under the pointer
+/// stays where it is; `end` is `None` when the view reaches the present.
+pub fn zoomed(end: f64, span: f64, fraction: f64, scroll: f64, now: f64) -> (f64, Option<f64>) {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let anchor = end - span * (1.0 - fraction);
+    let span = (span * (-scroll * 0.006).exp()).clamp(MIN_SPAN, MAX_SPAN);
+    let end = anchor + span * (1.0 - fraction);
+    (span, (end < now - 0.5).then_some(end))
 }
 
 /// `7.5 %` below ten percent, `42 %` above.
@@ -173,26 +214,6 @@ pub fn efficiency_text(share: f32) -> String {
     }
 }
 
-/// Colour of a load: plain while there is headroom, so that the stretches
-/// worth looking at are the only coloured thing on the graph.
-fn level_color(load: f32) -> Color32 {
-    if load >= 1.0 {
-        theme::ALERT
-    } else if load >= 0.75 {
-        theme::CAUTION
-    } else {
-        theme::INK_SOFT
-    }
-}
-
-fn marker_color(kind: MarkerKind) -> Color32 {
-    match kind {
-        MarkerKind::Dropout => theme::ALERT,
-        MarkerKind::Snapshot | MarkerKind::Cue => theme::INK,
-        MarkerKind::AudioStarted => theme::INK_GHOST,
-    }
-}
-
 /// The recording as CSV: one row per measurement, and one per event.
 pub fn to_csv<'a>(
     points: impl Iterator<Item = &'a LoadPoint>,
@@ -241,397 +262,642 @@ pub fn to_csv<'a>(
     csv
 }
 
+/// Colour of a load: plain while there is headroom, so that the stretches
+/// worth looking at are the only coloured thing on the graph.
+fn level_color(load: f32) -> Rgba {
+    if load >= 1.0 {
+        theme::ALERT
+    } else if load >= 0.75 {
+        theme::CAUTION
+    } else {
+        theme::INK_SOFT
+    }
+}
+
+fn marker_color(kind: MarkerKind) -> Rgba {
+    match kind {
+        MarkerKind::Dropout => theme::ALERT,
+        MarkerKind::Snapshot | MarkerKind::Cue => theme::INK,
+        MarkerKind::AudioStarted => theme::INK_GHOST,
+    }
+}
+
+/// The CPU timeline panel: the stretch of time shown and the figures for
+/// it above, the graph below.
 pub fn timeline_panel(
-    ui: &mut Ui,
     history: &LoadHistory,
-    state: &mut TimelineState,
-    actions: &mut Vec<Action>,
-) {
+    state: &mut crate::ui::UiState,
+    f: &mut Frame,
+) -> AnyElement {
     let now = history.now();
-    if state.all {
+    let timeline = &mut state.timeline;
+    if timeline.all {
         if let Some((first, _)) = history.span() {
-            state.span = (now - first).clamp(60.0, MAX_SPAN);
+            timeline.span = (now - first).clamp(60.0, MAX_SPAN);
         }
     }
-    let end = state.end.unwrap_or(now);
-    let start = end - state.span;
+    let end = timeline.end.unwrap_or(now);
+    let start = end - timeline.span;
     let summary = history.summary(start, end);
 
-    ui.horizontal(|ui| {
-        ui.label(kit::caption("CPU timeline"));
-        ui.add_space(4.0);
-        // The stretch of time on screen. `None` is "all of it".
-        let current = if state.all {
-            Some(None)
-        } else {
-            [60.0, 300.0, 1800.0, 7200.0]
-                .into_iter()
-                .find(|preset| *preset == state.span)
-                .map(Some)
-        };
-        let picked = kit::segmented(
-            ui,
-            current,
-            &[
-                (Some(Some(60.0)), "1 m", ""),
-                (Some(Some(300.0)), "5 m", ""),
-                (Some(Some(1800.0)), "30 m", ""),
-                (Some(Some(7200.0)), "2 h", ""),
-                (Some(None), "All", "Everything recorded so far"),
-            ],
-        );
-        match picked {
-            Some(Some(Some(seconds))) => {
-                state.span = seconds;
-                state.all = false;
-            }
-            Some(Some(None)) => {
-                state.all = true;
-                state.end = None;
-            }
-            _ => {}
-        }
+    kit::card()
+        .size_full()
+        .gap(px(4.0))
+        .child(toolbar(timeline, summary, &f.act))
+        .child(graph(history, timeline, now, &f.act))
+        .into_any_element()
+}
 
-        let live = state.end.is_none();
-        ui.add_space(4.0);
-        // Lit while the graph follows the present.
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            kit::led(ui, if live { Led::On } else { Led::Off });
-            let live_button = Pill::new("Live")
+/// The stretch of time on screen, Live and Fit, the figures for what is on
+/// screen, and Export, Clear and Hide.
+fn toolbar(
+    timeline: &TimelineState,
+    summary: Option<olh_core::LoadSummary>,
+    act: &Act,
+) -> gpui_kit::Div {
+    // The stretch of time on screen. `None` is "all of it"; a stretch that
+    // is none of these (zoomed with the wheel) leaves none chosen.
+    let current = if timeline.all {
+        Some(None)
+    } else {
+        [60.0, 300.0, 1800.0, 7200.0]
+            .into_iter()
+            .find(|preset| *preset == timeline.span)
+            .map(Some)
+    };
+    let range = kit::segmented(
+        "timeline-range",
+        current,
+        &[
+            (Some(Some(60.0)), "1 m", ""),
+            (Some(Some(300.0)), "5 m", ""),
+            (Some(Some(1800.0)), "30 m", ""),
+            (Some(Some(7200.0)), "2 h", ""),
+            (Some(None), "All", "Everything recorded so far"),
+        ],
+        act,
+        |state, _, picked| match picked {
+            Some(Some(seconds)) => {
+                state.timeline.span = seconds;
+                state.timeline.all = false;
+            }
+            Some(None) => {
+                state.timeline.all = true;
+                state.timeline.end = None;
+            }
+            None => {}
+        },
+    );
+
+    let live = timeline.end.is_none();
+    // Lit while the graph follows the present.
+    let live_button = kit::row()
+        .flex_none()
+        .child(kit::led(if live { Led::On } else { Led::Off }))
+        .child(
+            Pill::new("timeline-live", "Live")
                 .kind(Kind::Ghost)
-                .show(ui)
-                .on_hover_text(if live {
+                .tooltip(if live {
                     "Following the present · drag the graph to look back"
                 } else {
                     "Looking back · click to return to the present"
-                });
-            if live_button.clicked() {
-                state.end = None;
-            }
-        });
-        let fit = Pill::new(if state.fit { "Fit: on" } else { "Fit" })
-            .kind(Kind::Ghost)
-            .show(ui)
-            .on_hover_text("Scale the vertical axis to what is on screen instead of 0–100 %");
-        if fit.clicked() {
-            state.fit = !state.fit;
-        }
+                })
+                .on_click(act.click_with(|state, _| state.timeline.end = None)),
+        );
+    let fit = Pill::new("timeline-fit", if timeline.fit { "Fit: on" } else { "Fit" })
+        .kind(Kind::Ghost)
+        .tooltip("Scale the vertical axis to what is on screen instead of 0–100 %")
+        .on_click(act.click_with(|state, _| state.timeline.fit = !state.timeline.fit));
 
-        ui.add_space(6.0);
-        match summary {
-            Some(summary) => {
-                ui.label(kit::hint(format!("Average {}", percent(summary.average))));
-                // The peak is written in ink; a light next to it says when
-                // it was too much.
-                if summary.peak >= 1.0 {
-                    kit::led(ui, Led::Alert);
-                } else if summary.peak >= 0.75 {
-                    kit::led(ui, Led::Caution);
-                }
-                ui.label(
-                    kit::hint(format!(
-                        "Peak {} at {}",
-                        percent(summary.peak),
-                        clock(summary.peak_time, true)
-                    ))
-                    .color(theme::INK_SOFT),
-                );
-                if summary.dropouts > 0 {
-                    kit::led(ui, Led::Alert);
-                    ui.label(
-                        kit::hint(if summary.dropouts == 1 {
-                            "1 dropout".to_string()
-                        } else {
-                            format!("{} dropouts", summary.dropouts)
-                        })
-                        .color(theme::INK),
-                    );
-                }
-                if let Some(share) = summary.efficiency {
-                    ui.label(kit::hint(efficiency_text(share)))
-                        .on_hover_text(EFFICIENCY_HELP);
-                }
-            }
-            None => {
-                ui.label(kit::hint("Nothing recorded in this stretch"));
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if Pill::new("Hide")
-                .kind(Kind::Ghost)
-                .show(ui)
-                .on_hover_text("Hide the timeline; recording continues")
-                .clicked()
-            {
-                actions.push(Action::ToggleTimeline);
-            }
-            if Pill::new("Clear")
-                .kind(Kind::Ghost)
-                .show(ui)
-                .on_hover_text("Forget everything recorded so far")
-                .clicked()
-            {
-                actions.push(Action::ClearLoadHistory);
-            }
-            if Pill::new("Export…")
-                .kind(Kind::Ghost)
-                .show(ui)
-                .on_hover_text("Save the recording as a CSV file")
-                .clicked()
-            {
-                actions.push(Action::ExportLoadHistory);
-            }
-        });
-    });
+    let readout = kit::row()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .gap(px(6.0))
+        .pl(px(6.0));
+    let readout = match summary {
+        Some(summary) => readout
+            .child(kit::hint(format!("Average {}", percent(summary.average))))
+            // The peak is written in ink; a light next to it says when it
+            // was too much.
+            .when(summary.peak >= 1.0, |this| this.child(kit::led(Led::Alert)))
+            .when((0.75..1.0).contains(&summary.peak), |this| {
+                this.child(kit::led(Led::Caution))
+            })
+            .child(
+                kit::hint(format!(
+                    "Peak {} at {}",
+                    percent(summary.peak),
+                    clock(summary.peak_time, true)
+                ))
+                .text_color(theme::INK_SOFT),
+            )
+            .when(summary.dropouts > 0, |this| {
+                this.child(kit::led(Led::Alert)).child(
+                    kit::hint(if summary.dropouts == 1 {
+                        "1 dropout".to_string()
+                    } else {
+                        format!("{} dropouts", summary.dropouts)
+                    })
+                    .text_color(theme::INK),
+                )
+            })
+            .when_some(summary.efficiency, |this, share| {
+                this.child(
+                    div()
+                        .id("timeline-efficiency")
+                        .child(kit::hint(efficiency_text(share)))
+                        .tooltip(kit::tooltip_text(EFFICIENCY_HELP)),
+                )
+            }),
+        None => readout.child(kit::hint("Nothing recorded in this stretch")),
+    };
 
-    graph(ui, history, state, now);
+    kit::row()
+        .flex_none()
+        .gap(px(4.0))
+        .child(kit::caption("CPU timeline").pr(px(4.0)))
+        .child(range)
+        .child(live_button)
+        .child(fit)
+        .child(readout)
+        .child(
+            kit::row()
+                .flex_none()
+                .gap(px(2.0))
+                .child(
+                    Pill::new("timeline-export", "Export…")
+                        .kind(Kind::Ghost)
+                        .tooltip("Save the recording as a CSV file")
+                        .on_click(act.click(|| Action::ExportLoadHistory)),
+                )
+                .child(
+                    Pill::new("timeline-clear", "Clear")
+                        .kind(Kind::Ghost)
+                        .tooltip("Forget everything recorded so far")
+                        .on_click(act.click(|| Action::ClearLoadHistory)),
+                )
+                .child(
+                    Pill::new("timeline-hide", "Hide")
+                        .kind(Kind::Ghost)
+                        .tooltip("Hide the timeline; recording continues")
+                        .on_click(act.click(|| Action::ToggleTimeline)),
+                ),
+        )
 }
 
-fn graph(ui: &mut Ui, history: &LoadHistory, state: &mut TimelineState, now: f64) {
-    let size = egui::vec2(ui.available_width(), ui.available_height().max(48.0));
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let plot = Rect::from_min_max(
-        egui::pos2(rect.left() + LEFT_MARGIN, rect.top() + 4.0),
-        egui::pos2(rect.right() - 4.0, rect.bottom() - BOTTOM_MARGIN),
-    );
-    if plot.width() < 20.0 || plot.height() < 12.0 {
-        return;
-    }
-    let width = plot.width() as f64;
+/// What is carried while the graph is dragged sideways to look back.
+struct GraphGrab;
 
-    // --- navigation: drag to look back, scroll to zoom, double-click for live.
-    let mut end = state.end.unwrap_or(now);
-    let pointer = response.hover_pos().filter(|pos| plot.contains(*pos));
-    if response.double_clicked() {
-        state.end = None;
-        end = now;
-    } else if response.dragged() {
-        end -= response.drag_delta().x as f64 / width * state.span;
-        state.end = (end < now - 0.5).then_some(end);
-        state.all = false;
-        end = end.min(now);
-    }
-    if let Some(pos) = pointer {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y) as f64;
-        if scroll != 0.0 {
-            // Keep the moment under the pointer where it is.
-            let fraction = ((pos.x - plot.left()) as f64 / width).clamp(0.0, 1.0);
-            let anchor = end - state.span * (1.0 - fraction);
-            let span = (state.span * (-scroll * 0.006).exp()).clamp(MIN_SPAN, MAX_SPAN);
-            end = anchor + span * (1.0 - fraction);
-            state.span = span;
-            state.all = false;
-            state.end = (end < now - 0.5).then_some(end);
-            end = end.min(now);
-        }
-    }
-    let span = state.span;
+/// The graph: drag it to look back, scroll over it to zoom, double-click
+/// it to return to the present. A readout follows the pointer.
+fn graph(history: &LoadHistory, timeline: &TimelineState, now: f64, act: &Act) -> impl IntoElement {
+    let span = timeline.span;
+    let end = timeline.end.unwrap_or(now);
     let start = end - span;
-    let x_of = |time: f64| plot.left() + ((time - start) / span * width) as f32;
 
-    // --- fold the visible points into one value pair per pixel column.
-    // A point describes the bucket that ends at its time; include points
-    // whose bucket only begins inside the view.
-    let columns = plot.width().ceil() as usize;
-    let Columns {
-        peaks,
-        sums,
-        counts,
-        efficiency,
-        visible_peak,
-    } = fold(
+    // Fold the visible points into one value pair per pixel column of the
+    // plot as it was last drawn. A point describes the bucket that ends at
+    // its time; include points whose bucket only begins inside the view.
+    let columns = timeline
+        .plot
+        .get()
+        .map_or(0, |plot| plot.size.width.as_f32().ceil().max(0.0) as usize);
+    let folded = fold(
         history.range(start, end + BUCKET_SECONDS),
         start,
         span,
         columns,
     );
-
-    let top = if state.fit {
-        fitted_axis(visible_peak)
+    let top = if timeline.fit {
+        fitted_axis(folded.visible_peak)
     } else {
         // Always show the full headroom; grow only when overloaded.
-        visible_peak.max(1.0)
+        folded.visible_peak.max(1.0)
     };
-    let y_of = |load: f32| plot.bottom() - (load / top).clamp(0.0, 1.0) * plot.height();
+    let picture = Picture {
+        start,
+        span,
+        end,
+        top,
+        folded,
+        markers: history
+            .markers_in(start, end)
+            .map(|m| (m.time, m.kind, m.label.clone()))
+            .collect(),
+        empty: history.is_empty(),
+        looking_back: timeline.end.is_some(),
+    };
 
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(plot, CornerRadius::same(6), theme::WELL);
+    let plot_cell = timeline.plot.clone();
+    let drag_plot = timeline.plot.clone();
+    let scroll_plot = timeline.plot.clone();
+    let press = act.clone();
+    let drag = act.clone();
+    let scroll = act.clone();
+    div()
+        .id("timeline-graph")
+        .flex_1()
+        .min_h(px(48.0))
+        .w_full()
+        .cursor(CursorStyle::Crosshair)
+        .child(
+            canvas(
+                move |bounds, window, _| {
+                    plot_cell.set(plot_rect(bounds));
+                    window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                },
+                move |bounds, hitbox, window, cx| {
+                    let hovered = hitbox.is_hovered(window);
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        picture.paint(bounds, hovered, window, cx)
+                    });
+                },
+            )
+            .size_full(),
+        )
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            let x = event.position.x.as_f32();
+            let double = event.click_count >= 2;
+            press.state(cx, move |state| {
+                state.timeline.drag_x = Some(x);
+                if double {
+                    state.timeline.end = None;
+                }
+            });
+        })
+        .on_drag(GraphGrab, |_, _, _, cx| cx.new(|_| kit::NoGhost))
+        .on_drag_move::<GraphGrab>(move |event, _, cx| {
+            let x = event.event.position.x.as_f32();
+            let width = drag_plot.get().map_or(0.0, |plot| plot.size.width.as_f32());
+            drag.state(cx, move |state| {
+                let timeline = &mut state.timeline;
+                let from = timeline.drag_x.replace(x).unwrap_or(x);
+                let end = timeline.end.unwrap_or(now);
+                timeline.end = dragged_end(end, x - from, width, timeline.span, now);
+                timeline.all = false;
+            });
+        })
+        .on_scroll(move |event, window, cx| {
+            let Some(plot) = scroll_plot.get() else {
+                return;
+            };
+            if !plot.contains(&event.position) {
+                return;
+            }
+            let delta = f64::from(event.delta.pixel_delta(window.line_height()).y.as_f32());
+            if delta == 0.0 {
+                return;
+            }
+            let fraction =
+                f64::from((event.position.x - plot.origin.x).as_f32() / plot.size.width.as_f32());
+            scroll.state(cx, move |state| {
+                let timeline = &mut state.timeline;
+                let end = timeline.end.unwrap_or(now);
+                let (span, end) = zoomed(end, timeline.span, fraction, delta, now);
+                timeline.span = span;
+                timeline.end = end;
+                timeline.all = false;
+            });
+        })
+}
 
-    // --- horizontal grid with percent labels.
-    for quarter in 1..=4 {
-        let level = top * quarter as f32 / 4.0;
-        let y = y_of(level);
-        painter.line_segment(
-            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-            Stroke::new(1.0, theme::HAIRLINE.gamma_multiply(0.7)),
-        );
-        painter.text(
-            egui::pos2(plot.left() - 6.0, y),
-            egui::Align2::RIGHT_CENTER,
-            percent(level),
-            theme::mono(theme::SIZE_MIN),
-            theme::INK_FAINT,
-        );
-    }
-    if top > 1.0 || (top - 1.0).abs() < f32::EPSILON {
-        // The line that must not be crossed.
-        let y = y_of(1.0);
-        painter.line_segment(
-            [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
-            Stroke::new(1.0, theme::ALERT.gamma_multiply(0.6)),
-        );
-    }
+/// The plot inside the graph's area, leaving room for the percent labels
+/// on the left and the clock labels below; `None` when too small to draw.
+fn plot_rect(bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let top_left = point(bounds.origin.x + px(LEFT_MARGIN), bounds.origin.y + px(4.0));
+    let bottom_right = point(
+        bounds.right() - px(4.0),
+        bounds.bottom() - px(BOTTOM_MARGIN),
+    );
+    let plot = Bounds::from_corners(top_left, bottom_right);
+    (plot.size.width >= px(20.0) && plot.size.height >= px(12.0)).then_some(plot)
+}
 
-    // --- clock labels.
-    let with_seconds;
-    {
-        let step = tick_step(span, (width / 90.0).floor());
-        with_seconds = step < 60.0;
-        let offset = utc_offset(end);
-        let mut tick = ((start + offset) / step).ceil() * step - offset;
-        while tick <= end {
-            let x = x_of(tick);
-            painter.line_segment(
-                [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-                Stroke::new(1.0, theme::HAIRLINE.gamma_multiply(0.5)),
+/// Everything the graph draws, gathered while the window is built.
+struct Picture {
+    start: f64,
+    span: f64,
+    end: f64,
+    /// The load at the top of the plot.
+    top: f32,
+    folded: Columns,
+    markers: Vec<(f64, MarkerKind, String)>,
+    /// Nothing recorded at all.
+    empty: bool,
+    looking_back: bool,
+}
+
+/// Line height of the graph's text, as a share of its size.
+const LINE: f32 = 1.3;
+
+/// A line of text shaped to be painted.
+fn shaped(
+    window: &Window,
+    text: String,
+    size: f32,
+    family: &'static str,
+    color: Rgba,
+) -> ShapedLine {
+    let text = SharedString::from(text);
+    let run = TextRun {
+        len: text.len(),
+        font: Font {
+            family: family.into(),
+            features: Default::default(),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            fallbacks: None,
+        },
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text, px(size), &[run], None)
+}
+
+/// Paint a shaped line with its top left corner at `(x, y)`.
+fn paint_text(line: &ShapedLine, x: f32, y: f32, size: f32, window: &mut Window, cx: &mut Gpui) {
+    let _ = line.paint(
+        point(px(x), px(y)),
+        px(size * LINE),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Fill a rectangle.
+fn rect(window: &mut Window, x: f32, y: f32, width: f32, height: f32, color: Rgba) {
+    window.paint_quad(gpui_kit::fill(
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height))),
+        color,
+    ));
+}
+
+impl Picture {
+    fn paint(self, bounds: Bounds<Pixels>, hovered: bool, window: &mut Window, cx: &mut Gpui) {
+        let Some(plot) = plot_rect(bounds) else {
+            return;
+        };
+        let left = plot.origin.x.as_f32();
+        let top_y = plot.origin.y.as_f32();
+        let width = plot.size.width.as_f32();
+        let height = plot.size.height.as_f32();
+        let right = left + width;
+        let bottom = top_y + height;
+        let (start, span, top) = (self.start, self.span, self.top);
+        let x_of = |time: f64| left + ((time - start) / span * f64::from(width)) as f32;
+        let y_of = |load: f32| bottom - (load / top).clamp(0.0, 1.0) * height;
+
+        window.paint_quad(quad(
+            plot,
+            px(6.0),
+            theme::WELL,
+            px(0.0),
+            transparent_black(),
+            BorderStyle::Solid,
+        ));
+
+        // --- horizontal grid with percent labels.
+        for quarter in 1..=4 {
+            let level = top * quarter as f32 / 4.0;
+            let y = y_of(level);
+            let line_color = theme::with_alpha(theme::HAIRLINE, 0.7);
+            rect(window, left, y, width, 1.0, line_color);
+            let label = shaped(
+                window,
+                percent(level),
+                theme::SIZE_MIN,
+                theme::MONO,
+                theme::INK_FAINT,
             );
+            let label_width = label.width().as_f32();
+            paint_text(
+                &label,
+                left - 6.0 - label_width,
+                y - theme::SIZE_MIN * LINE / 2.0,
+                theme::SIZE_MIN,
+                window,
+                cx,
+            );
+        }
+        if top > 1.0 || (top - 1.0).abs() < f32::EPSILON {
+            // The line that must not be crossed.
+            let red = theme::with_alpha(theme::ALERT, 0.6);
+            rect(window, left, y_of(1.0), width, 1.0, red);
+        }
+
+        // --- clock labels.
+        let step = tick_step(span, (f64::from(width) / 90.0).floor());
+        let with_seconds = step < 60.0;
+        let offset = utc_offset(self.end);
+        let mut tick = ((start + offset) / step).ceil() * step - offset;
+        while tick <= self.end {
+            let x = x_of(tick);
+            let line_color = theme::with_alpha(theme::HAIRLINE, 0.5);
+            rect(window, x, top_y, 1.0, height, line_color);
             // Centred under its tick, but kept whole at either end of the
             // graph: the newest tick sits at the right edge in the live view.
-            let galley = painter.layout_no_wrap(
+            let label = shaped(
+                window,
                 clock(tick, with_seconds),
-                theme::mono(theme::SIZE_MIN),
+                theme::SIZE_MIN,
+                theme::MONO,
                 theme::INK_FAINT,
             );
-            let left = label_left(x, galley.size().x, plot.left(), rect.right() - 2.0);
-            painter.galley(
-                egui::pos2(left, plot.bottom() + 3.0),
-                galley,
-                theme::INK_FAINT,
+            let label_x = label_left(
+                x,
+                label.width().as_f32(),
+                left,
+                bounds.right().as_f32() - 2.0,
             );
+            paint_text(&label, label_x, bottom + 3.0, theme::SIZE_MIN, window, cx);
             tick += step;
         }
-    }
 
-    // --- the load itself.
-    for column in 0..columns {
-        if counts[column] == 0 {
-            continue;
+        // --- the load itself.
+        let Columns {
+            peaks,
+            sums,
+            counts,
+            efficiency,
+            ..
+        } = &self.folded;
+        let columns = counts.len();
+        // One column a pixel, unless the plot changed width since the
+        // recording was folded: then the columns are stretched to fit.
+        let column_width = if columns == 0 {
+            1.0
+        } else {
+            width / columns as f32
+        };
+        for column in 0..columns {
+            if counts[column] == 0 {
+                continue;
+            }
+            let x = left + column as f32 * column_width;
+            let w = column_width.max(1.0);
+            let average = sums[column] / counts[column] as f32;
+            let peak = peaks[column];
+            let peak_y = y_of(peak);
+            let peak_color = theme::with_alpha(level_color(peak), 0.4);
+            rect(window, x, peak_y, w, bottom - peak_y, peak_color);
+            let average_y = y_of(average);
+            rect(
+                window,
+                x,
+                average_y,
+                w,
+                bottom - average_y,
+                level_color(average),
+            );
         }
-        let x = plot.left() + column as f32 + 0.5;
-        let average = sums[column] / counts[column] as f32;
-        let peak = peaks[column];
-        painter.line_segment(
-            [egui::pos2(x, y_of(peak)), egui::pos2(x, plot.bottom())],
-            Stroke::new(1.0, level_color(peak).gamma_multiply(0.4)),
-        );
-        painter.line_segment(
-            [egui::pos2(x, y_of(average)), egui::pos2(x, plot.bottom())],
-            Stroke::new(1.0, level_color(average)),
-        );
-    }
 
-    // --- stretches with audio on an efficiency core: a mark along the
-    // floor, so a peak above one stands out.
-    for (column, share) in efficiency.iter().enumerate() {
-        if *share > 0.0 {
-            let x = plot.left() + column as f32;
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(x, plot.bottom() - 3.0),
-                    egui::pos2(x + 1.0, plot.bottom()),
+        // --- stretches with audio on an efficiency core: a mark along the
+        // floor, so a peak above one stands out.
+        for (column, share) in efficiency.iter().enumerate() {
+            if *share > 0.0 {
+                let x = left + column as f32 * column_width;
+                let w = column_width.max(1.0);
+                rect(window, x, bottom - 3.0, w, 3.0, theme::CAUTION);
+            }
+        }
+
+        // --- events.
+        let mouse = window.mouse_position();
+        let pointer = (hovered && plot.contains(&mouse)).then(|| mouse.x.as_f32());
+        let mut hovered_marker: Option<&str> = None;
+        for (time, kind, label) in &self.markers {
+            let x = x_of(*time);
+            let color = marker_color(*kind);
+            rect(window, x, top_y, 1.0, height, theme::with_alpha(color, 0.7));
+            let mut triangle = PathBuilder::fill();
+            triangle.move_to(point(px(x - 3.5), px(top_y)));
+            triangle.line_to(point(px(x + 4.5), px(top_y)));
+            triangle.line_to(point(px(x + 0.5), px(top_y + 6.0)));
+            triangle.close();
+            if let Ok(path) = triangle.build() {
+                window.paint_path(path, color);
+            }
+            if pointer.is_some_and(|p| (p - x).abs() <= 5.0) {
+                hovered_marker = Some(label);
+            }
+        }
+
+        if self.empty {
+            let text = shaped(
+                window,
+                "Recording starts with the audio engine".to_string(),
+                theme::SIZE_SMALL,
+                theme::SANS,
+                theme::INK_FAINT,
+            );
+            paint_text(
+                &text,
+                left + (width - text.width().as_f32()) / 2.0,
+                top_y + (height - theme::SIZE_SMALL * LINE) / 2.0,
+                theme::SIZE_SMALL,
+                window,
+                cx,
+            );
+        }
+
+        // --- readout under the pointer.
+        if let Some(x) = pointer {
+            rect(window, x, top_y, 1.0, height, theme::INK_GHOST);
+            let time = start + f64::from((x - left) / width) * span;
+            let mut text = clock(time, true);
+            if columns > 0 {
+                let column = (((x - left) / column_width).floor() as usize).min(columns - 1);
+                if counts[column] > 0 {
+                    text.push_str(&format!(
+                        "   avg {}   peak {}",
+                        percent(sums[column] / counts[column] as f32),
+                        percent(peaks[column])
+                    ));
+                    if efficiency[column] > 0.0 {
+                        text.push_str(&format!(
+                            "   efficiency cores {}",
+                            percent(efficiency[column])
+                        ));
+                    }
+                }
+            }
+            if let Some(marker) = hovered_marker {
+                text.push_str(&format!("   ·   {marker}"));
+            }
+            let line = shaped(window, text, theme::SIZE_SMALL, theme::MONO, theme::INK);
+            let (anchor_x, anchor_y) = (left + 10.0, top_y + 7.0);
+            let line_height = theme::SIZE_SMALL * LINE;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(anchor_x - 6.0), px(anchor_y - 3.0)),
+                    size(px(line.width().as_f32() + 12.0), px(line_height + 6.0)),
                 ),
-                0.0,
-                theme::CAUTION,
+                px(6.0),
+                theme::POPOVER,
+                px(0.0),
+                transparent_black(),
+                BorderStyle::Solid,
+            ));
+            paint_text(&line, anchor_x, anchor_y, theme::SIZE_SMALL, window, cx);
+        }
+
+        if self.looking_back {
+            let text = shaped(
+                window,
+                "Looking back · double-click for live".to_string(),
+                theme::SIZE_MIN,
+                theme::SANS,
+                theme::INK_SOFT,
+            );
+            paint_text(
+                &text,
+                right - 6.0 - text.width().as_f32(),
+                top_y + 4.0,
+                theme::SIZE_MIN,
+                window,
+                cx,
             );
         }
     }
-
-    // --- events.
-    let mut hovered_marker: Option<&LoadMarker> = None;
-    for marker in history.markers_in(start, end) {
-        let x = x_of(marker.time);
-        let color = marker_color(marker.kind);
-        painter.line_segment(
-            [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
-            Stroke::new(1.0, color.gamma_multiply(0.7)),
-        );
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(x - 4.0, plot.top()),
-                egui::pos2(x + 4.0, plot.top()),
-                egui::pos2(x, plot.top() + 6.0),
-            ],
-            color,
-            Stroke::NONE,
-        ));
-        if pointer.is_some_and(|pos| (pos.x - x).abs() <= 5.0) {
-            hovered_marker = Some(marker);
-        }
-    }
-
-    if history.is_empty() {
-        painter.text(
-            plot.center(),
-            egui::Align2::CENTER_CENTER,
-            "Recording starts with the audio engine",
-            egui::FontId::proportional(theme::SIZE_SMALL),
-            theme::INK_FAINT,
-        );
-    }
-
-    // --- readout under the pointer.
-    if let Some(pos) = pointer {
-        painter.line_segment(
-            [
-                egui::pos2(pos.x, plot.top()),
-                egui::pos2(pos.x, plot.bottom()),
-            ],
-            Stroke::new(1.0, theme::INK_GHOST),
-        );
-        let time = start + (pos.x - plot.left()) as f64 / width * span;
-        let column = ((pos.x - plot.left()).floor() as usize).min(columns - 1);
-        let mut text = clock(time, true);
-        if counts[column] > 0 {
-            text.push_str(&format!(
-                "   avg {}   peak {}",
-                percent(sums[column] / counts[column] as f32),
-                percent(peaks[column])
-            ));
-            if efficiency[column] > 0.0 {
-                text.push_str(&format!(
-                    "   efficiency cores {}",
-                    percent(efficiency[column])
-                ));
-            }
-        }
-        if let Some(marker) = hovered_marker {
-            text.push_str(&format!("   ·   {}", marker.label));
-        }
-        let anchor = egui::pos2(plot.left() + 10.0, plot.top() + 7.0);
-        let galley = painter.layout_no_wrap(text, theme::mono(theme::SIZE_SMALL), theme::INK);
-        let background = Rect::from_min_size(anchor, galley.size()).expand2(egui::vec2(6.0, 3.0));
-        painter.rect_filled(background, 6.0, theme::POPOVER);
-        painter.galley(anchor, galley, theme::INK);
-    }
-
-    if state.end.is_some() {
-        painter.text(
-            egui::pos2(plot.right() - 6.0, plot.top() + 4.0),
-            egui::Align2::RIGHT_TOP,
-            "Looking back · double-click for live",
-            egui::FontId::proportional(theme::SIZE_MIN),
-            theme::INK_SOFT,
-        );
-    }
-
-    response.on_hover_cursor(egui::CursorIcon::Crosshair);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragging_looks_back_and_reaching_the_present_follows_it() {
+        // A plot 600 wide showing a minute: 100 pixels are ten seconds.
+        assert_eq!(dragged_end(1000.0, 100.0, 600.0, 60.0, 1000.0), Some(990.0));
+        // Dragged the other way past the present: live again.
+        assert_eq!(dragged_end(990.0, -200.0, 600.0, 60.0, 1000.0), None);
+        // Within half a second of the present is the present.
+        assert_eq!(dragged_end(1000.0, 2.0, 600.0, 60.0, 1000.0), None);
+        // A plot not drawn yet moves nothing.
+        assert_eq!(dragged_end(900.0, 50.0, 0.0, 60.0, 1000.0), Some(900.0));
+    }
+
+    #[test]
+    fn zooming_keeps_the_moment_under_the_pointer() {
+        // The pointer halfway across a hundred seconds ending at 1000: 950.
+        let (span, end) = zoomed(1000.0, 100.0, 0.5, 100.0, 2000.0);
+        assert!(span < 100.0);
+        let end = end.expect("looking back");
+        assert!((end - span * 0.5 - 950.0).abs() < 1e-9);
+        // Never closer than ten seconds, nor further than twelve hours.
+        assert_eq!(zoomed(1000.0, 12.0, 0.5, 10_000.0, 2000.0).0, MIN_SPAN);
+        assert_eq!(zoomed(1000.0, 40_000.0, 0.5, -10_000.0, 2000.0).0, MAX_SPAN);
+        // At the right edge of the live view it stays live.
+        assert_eq!(zoomed(1000.0, 100.0, 1.0, 50.0, 1000.0).1, None);
+    }
 
     #[test]
     fn percentages_read_naturally() {

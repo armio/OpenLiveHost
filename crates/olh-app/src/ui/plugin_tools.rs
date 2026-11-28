@@ -1,442 +1,24 @@
-//! One plugin at a time: its snapshots, its settings, a name of its own,
-//! and putting another plugin in its place.
+//! One plugin at a time: its snapshots, a name of its own, a preset to
+//! save, and putting another plugin in its place. (The menus a plugin's
+//! card has for its snapshots, presets and settings are in `slot_menus`.)
 
-use eframe::egui::{self, Align, Button, Label, Layout, RichText, ScrollArea, Ui, Window};
-use olh_core::PluginDescriptor;
+use olh_core::{PluginDescriptor, PluginSnapshotId, SlotId};
 
-use super::kit::{self, Icon, Kind, Led, Pill};
-use super::{theme, Action, ChainView, PresetList, SlotView, UiState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::{
+    div, px, Anchor, AnyElement, Div, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    StatefulInteractiveElement, Styled,
+};
+
+use super::act::{Act, Frame};
+use super::cues::{line_field, sized};
+use super::kit::{self, Glyph, IconButton, Kind, Led, Pill};
+use super::{theme, Action, ChainView, SlotView, UiState};
 
 fn find(chains: &[ChainView], slot: olh_core::SlotId) -> Option<(&ChainView, &SlotView)> {
     chains
         .iter()
         .find_map(|c| c.slots.iter().find(|s| s.id == slot).map(|s| (c, s)))
-}
-
-/// The plugin menu's *Snapshots*: recall one, store a new one, update the
-/// active one, or open them all in their window.
-pub fn snapshots_menu(ui: &mut Ui, slot: &SlotView, actions: &mut Vec<Action>) {
-    ui.set_min_width(220.0);
-    if slot.snapshots.is_empty() {
-        ui.label(kit::hint("No snapshots of this plugin yet"));
-    }
-    for (id, name) in &slot.snapshots {
-        let active = slot.active_snapshot == Some(*id);
-        if ui
-            .add(Button::selectable(active, name))
-            .on_hover_text("Recall it")
-            .clicked()
-        {
-            actions.push(Action::RecallPluginSnapshot(slot.id, *id));
-            ui.close();
-        }
-    }
-    ui.separator();
-    if ui
-        .add_enabled(slot.loaded, Button::new("Store new snapshot"))
-        .on_hover_text("Store what it is set to now")
-        .clicked()
-    {
-        actions.push(Action::AddPluginSnapshot(slot.id));
-        ui.close();
-    }
-    let active = slot
-        .active_snapshot
-        .and_then(|id| slot.snapshots.iter().find(|(s, _)| *s == id));
-    let update = match active {
-        Some((_, name)) => format!("Update “{name}”"),
-        None => "Update".to_string(),
-    };
-    if ui
-        .add_enabled(slot.loaded && active.is_some(), Button::new(update))
-        .on_hover_text("Store what it is set to now in the snapshot recalled or stored last")
-        .clicked()
-    {
-        if let Some((id, _)) = active {
-            actions.push(Action::UpdatePluginSnapshot(slot.id, *id));
-        }
-        ui.close();
-    }
-    if ui.button("All snapshots…").clicked() {
-        actions.push(Action::ShowPluginSnapshots(slot.id));
-        ui.close();
-    }
-}
-
-/// The plugin menu's *Presets*: those it comes with, the preset files
-/// found for it, saving one, opening one from anywhere.
-pub fn presets_menu(ui: &mut Ui, slot: &SlotView, presets: &PresetList, actions: &mut Vec<Action>) {
-    ui.set_min_width(240.0);
-    ScrollArea::vertical()
-        .id_salt(("presets", slot.id))
-        .max_height(360.0)
-        .show(ui, |ui| {
-            if !presets.factory.is_empty() {
-                ui.label(kit::caption("Comes with"));
-                for (index, name) in presets.factory.iter().enumerate() {
-                    if ui.button(name).clicked() {
-                        actions.push(Action::LoadFactoryPreset(slot.id, index));
-                        ui.close();
-                    }
-                }
-            }
-            if !presets.files.is_empty() {
-                ui.label(kit::caption("Saved"));
-                for file in &presets.files {
-                    let label = match &file.category {
-                        Some(category) => format!("{category} / {}", file.name),
-                        None => file.name.clone(),
-                    };
-                    if ui
-                        .button(label)
-                        .on_hover_text(file.path.display().to_string())
-                        .clicked()
-                    {
-                        actions.push(Action::LoadPresetFile(slot.id, file.path.clone()));
-                        ui.close();
-                    }
-                }
-            }
-            if presets.factory.is_empty() && presets.files.is_empty() {
-                ui.label(kit::hint("No presets found for it yet"));
-            }
-        });
-    ui.separator();
-    if ui
-        .add_enabled(slot.loaded, Button::new("Save as preset…"))
-        .on_hover_text("Save what it is set to now where its format keeps presets")
-        .clicked()
-    {
-        actions.push(Action::StartSavingPreset(slot.id));
-        ui.close();
-    }
-    if ui
-        .add_enabled(slot.loaded, Button::new("Open preset file…"))
-        .clicked()
-    {
-        actions.push(Action::OpenPresetFile(slot.id));
-        ui.close();
-    }
-    if ui
-        .button("Look again")
-        .on_hover_text("Look for its presets again, after adding some")
-        .clicked()
-    {
-        actions.push(Action::RefreshPresets(slot.id));
-        ui.close();
-    }
-}
-
-/// A small window that names a preset to save.
-pub fn save_preset_window(
-    ctx: &egui::Context,
-    chains: &[ChainView],
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let Some((id, _)) = state.saving_preset.as_ref() else {
-        return;
-    };
-    let Some((_, slot)) = find(chains, *id) else {
-        state.saving_preset = None;
-        return;
-    };
-    let mut open = true;
-    let mut done = None;
-    Window::new("Save preset")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
-        .show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(kit::hint(format!(
-                "What {} is set to now, as a preset of its own format, where other hosts \
-                 find it too.",
-                slot.name
-            )));
-            ui.add_space(theme::GAP);
-            let Some((_, text)) = state.saving_preset.as_mut() else {
-                return;
-            };
-            let edit = ui.add(kit::text_field(text, "Preset name").desired_width(f32::INFINITY));
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
-            }
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(theme::GAP);
-            let name = text.trim().to_string();
-            if (Pill::new("Save")
-                .kind(Kind::Signal)
-                .enabled(!name.is_empty())
-                .show(ui)
-                .clicked()
-                || entered)
-                && !name.is_empty()
-            {
-                done = Some(name);
-            }
-        });
-    if let Some(name) = done {
-        actions.push(Action::SavePreset(slot.id, name));
-        state.saving_preset = None;
-    } else if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.saving_preset = None;
-    }
-}
-
-/// The plugin menu's *Settings*: copy them to another plugin of the same
-/// kind, save them to a file, load them from one.
-pub fn settings_menu(
-    ui: &mut Ui,
-    slot: &SlotView,
-    chains: &[ChainView],
-    actions: &mut Vec<Action>,
-) {
-    ui.set_min_width(220.0);
-    let others: Vec<(&ChainView, &SlotView)> = chains
-        .iter()
-        .flat_map(|c| c.slots.iter().map(move |s| (c, s)))
-        .filter(|(_, s)| s.id != slot.id && s.kind == slot.kind && s.loaded)
-        .collect();
-    ui.add_enabled_ui(slot.loaded && !others.is_empty(), |ui| {
-        ui.menu_button("Copy to", |ui| {
-            kit::menu_spacing(ui);
-            for (chain, other) in &others {
-                if ui
-                    .button(format!("{} · {}", other.name, chain.name))
-                    .clicked()
-                {
-                    actions.push(Action::CopyPluginSettings(slot.id, other.id));
-                    ui.close();
-                }
-            }
-        })
-        .response
-        .on_disabled_hover_text(format!("There is no other {} to copy them to", slot.plugin));
-    });
-    if ui
-        .add_enabled(slot.loaded, Button::new("Save to a file…"))
-        .clicked()
-    {
-        actions.push(Action::SavePluginSettings(slot.id));
-        ui.close();
-    }
-    if ui.button("Load from a file…").clicked() {
-        actions.push(Action::LoadPluginSettings(slot.id));
-        ui.close();
-    }
-}
-
-/// A small window that gives a plugin a name of its own.
-pub fn rename_window(
-    ctx: &egui::Context,
-    chains: &[ChainView],
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let Some((id, _)) = state.renaming_plugin.as_ref() else {
-        return;
-    };
-    let Some((_, slot)) = find(chains, *id) else {
-        state.renaming_plugin = None;
-        return;
-    };
-    let mut open = true;
-    let mut done = None;
-    Window::new("Rename plugin")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0])
-        .show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(kit::hint(format!(
-                "A name of its own, shown instead of “{}”. Leave it empty for the plugin's.",
-                slot.plugin
-            )));
-            ui.add_space(theme::GAP);
-            let Some((_, text)) = state.renaming_plugin.as_mut() else {
-                return;
-            };
-            let edit = ui.add(kit::text_field(text, &slot.plugin).desired_width(f32::INFINITY));
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
-            }
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(theme::GAP);
-            ui.horizontal(|ui| {
-                if Pill::new("Rename").kind(Kind::Signal).show(ui).clicked() || entered {
-                    done = Some(Some(text.clone()));
-                }
-                if Pill::new("Use the plugin's name").show(ui).clicked() {
-                    done = Some(None);
-                }
-            });
-        });
-    if let Some(name) = done {
-        actions.push(Action::RenamePlugin(slot.id, name));
-        state.renaming_plugin = None;
-    } else if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.renaming_plugin = None;
-    }
-}
-
-/// Every snapshot of one plugin: recall, store, update, rename, reorder,
-/// put in a cue, delete.
-pub fn snapshots_window(
-    ctx: &egui::Context,
-    chains: &[ChainView],
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let Some(id) = state.plugin_snapshots else {
-        return;
-    };
-    let Some((chain, slot)) = find(chains, id) else {
-        state.plugin_snapshots = None;
-        return;
-    };
-    let mut open = true;
-    Window::new("Plugin snapshots")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_pos([420.0, 140.0])
-        .show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.label(kit::title(&slot.name));
-            ui.label(kit::hint(format!(
-                "{} on {}. A plugin snapshot holds its settings, to recall here or from a cue.",
-                slot.plugin, chain.name
-            )));
-            ui.add_space(theme::GAP);
-            ScrollArea::vertical()
-                .id_salt("plugin-snapshots")
-                .max_height(320.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    if slot.snapshots.is_empty() {
-                        kit::empty_state(
-                            ui,
-                            "No snapshots yet",
-                            "Set the plugin up and press Store to keep what it is set to.",
-                        );
-                    }
-                    let count = slot.snapshots.len();
-                    for (index, (snapshot, name)) in slot.snapshots.iter().enumerate() {
-                        snapshot_row(ui, slot, index, count, *snapshot, name, state, actions);
-                    }
-                });
-            ui.add_space(theme::GAP);
-            ui.horizontal(|ui| {
-                if Pill::new("Store new")
-                    .kind(Kind::Signal)
-                    .enabled(slot.loaded)
-                    .show(ui)
-                    .on_hover_text("Store what it is set to now")
-                    .clicked()
-                {
-                    actions.push(Action::AddPluginSnapshot(slot.id));
-                }
-            });
-        });
-    if !open {
-        state.plugin_snapshots = None;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn snapshot_row(
-    ui: &mut Ui,
-    slot: &SlotView,
-    index: usize,
-    count: usize,
-    snapshot: olh_core::PluginSnapshotId,
-    name: &str,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    if let Some((renaming, text)) = state.renaming_plugin_snapshot.as_mut() {
-        if *renaming == snapshot {
-            let edit = ui.add(kit::text_field(text, "Name").desired_width(f32::INFINITY));
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
-            }
-            if edit.lost_focus() {
-                let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let text = text.trim().to_string();
-                if !cancelled && !text.is_empty() {
-                    actions.push(Action::RenamePluginSnapshot(slot.id, snapshot, text));
-                }
-                state.renaming_plugin_snapshot = None;
-            }
-            return;
-        }
-    }
-    let active = slot.active_snapshot == Some(snapshot);
-    kit::row_frame(active, false).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.set_height(theme::ROW_HEIGHT);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if active {
-                kit::led(ui, Led::On).on_hover_text("Recalled or stored last");
-            } else {
-                ui.add_space(14.0);
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let more = kit::icon_button(ui, Icon::More, "Snapshot actions");
-                kit::menu(&more, |ui| {
-                    if ui.button("Update with what it is set to now").clicked() {
-                        actions.push(Action::UpdatePluginSnapshot(slot.id, snapshot));
-                        ui.close();
-                    }
-                    if ui.button("Rename").clicked() {
-                        state.renaming_plugin_snapshot = Some((snapshot, name.to_string()));
-                        ui.close();
-                    }
-                    if ui.add_enabled(index > 0, Button::new("Move up")).clicked() {
-                        actions.push(Action::MovePluginSnapshot(slot.id, snapshot, index - 1));
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(index + 1 < count, Button::new("Move down"))
-                        .clicked()
-                    {
-                        actions.push(Action::MovePluginSnapshot(slot.id, snapshot, index + 1));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Add to cue list").clicked() {
-                        actions.push(Action::AddPluginSnapshotCue(slot.id, snapshot));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Delete").clicked() {
-                        actions.push(Action::DeletePluginSnapshot(slot.id, snapshot));
-                        ui.close();
-                    }
-                });
-                if Pill::new("Recall")
-                    .kind(Kind::Ghost)
-                    .enabled(slot.loaded)
-                    .show(ui)
-                    .clicked()
-                {
-                    actions.push(Action::RecallPluginSnapshot(slot.id, snapshot));
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = if active {
-                        kit::strong(name)
-                    } else {
-                        RichText::new(name).color(theme::INK_BODY)
-                    };
-                    ui.add(Label::new(text).truncate());
-                });
-            });
-        });
-    });
 }
 
 /// The plugins another plugin can be replaced with, best matches first:
@@ -467,81 +49,463 @@ pub fn replace_choices<'a>(
     choices
 }
 
-/// Pick the plugin to put in another's place.
+/// How a plugin is listed among those that can replace `slot`.
+pub fn replace_label(plugin: &PluginDescriptor, slot: &SlotView) -> String {
+    if plugin.id == slot.kind {
+        format!("{} · the same plugin", plugin.name)
+    } else if plugin.vendor.is_empty() {
+        plugin.name.clone()
+    } else {
+        format!("{} · {}", plugin.name, plugin.vendor)
+    }
+}
+
+/// How wide the small naming windows are, inside and out.
+const NAMING_WIDTH: f32 = 360.0;
+/// The padding a floating window puts around what is in it.
+const PANEL_PADDING: f32 = 32.0;
+
+/// Where a small window goes: in the middle of the main window, a little
+/// above it, as tall as `height` roughly.
+fn centered(f: &Frame, width: f32, height: f32) -> (f32, f32) {
+    let viewport = f.window.viewport_size();
+    let x = (f32::from(viewport.width) - width) / 2.0;
+    let y = f32::from(viewport.height) / 2.0 - 80.0 - height / 2.0;
+    (x.max(theme::GAP), y.max(theme::GAP))
+}
+
+/// What is in a small window, closed by Escape.
+fn closed_by_escape(act: &Act, close: impl Fn(&mut UiState) + 'static, content: Div) -> Div {
+    let act = act.clone();
+    content.on_key_down(move |event: &KeyDownEvent, _, cx| {
+        if event.keystroke.key == "escape" {
+            act.state(cx, &close);
+            cx.stop_propagation();
+        }
+    })
+}
+
+/// The window that names a plugin, when open.
+pub fn rename_window(
+    chains: &[ChainView],
+    state: &mut UiState,
+    f: &mut Frame,
+) -> Option<(usize, AnyElement)> {
+    let (id, text) = state.renaming_plugin.clone()?;
+    let Some((_, slot)) = find(chains, id) else {
+        state.renaming_plugin = None;
+        return None;
+    };
+    let field = line_field(f, ("rename-plugin", id.0), &text, &slot.plugin, true)
+        .on_change(f, |state, _, text| {
+            if let Some((_, typed)) = state.renaming_plugin.as_mut() {
+                *typed = text;
+            }
+        })
+        .on_enter(f, move |state, actions, text| {
+            actions.push(Action::RenamePlugin(id, Some(text)));
+            state.renaming_plugin = None;
+        });
+    let field = if field.fresh { field.focus(f) } else { field };
+    let content = kit::column()
+        .gap(px(theme::GAP))
+        .child(kit::hint(format!(
+            "A name of its own, shown instead of “{}”. Leave it empty for the plugin's.",
+            slot.plugin
+        )))
+        .child(sized(field.element(f.cx)))
+        .child(
+            kit::row()
+                .gap(px(theme::TOUCH_GAP))
+                .child(
+                    Pill::new("rename-plugin-go", "Rename")
+                        .kind(Kind::Signal)
+                        .on_click(f.click_with(move |state, actions| {
+                            if let Some((_, typed)) = state.renaming_plugin.take() {
+                                actions.push(Action::RenamePlugin(id, Some(typed)));
+                            }
+                        })),
+                )
+                .child(
+                    Pill::new("rename-plugin-own", "Use the plugin's name").on_click(f.click_with(
+                        move |state, actions| {
+                            actions.push(Action::RenamePlugin(id, None));
+                            state.renaming_plugin = None;
+                        },
+                    )),
+                ),
+        );
+    let content = closed_by_escape(&f.act, |state| state.renaming_plugin = None, content);
+    let (x, y) = centered(f, NAMING_WIDTH + PANEL_PADDING, 200.0);
+    Some(
+        kit::Panel::new("rename-plugin", "Rename plugin")
+            .width(NAMING_WIDTH + PANEL_PADDING)
+            .at(x, y)
+            .show(
+                state,
+                f.window,
+                &f.act,
+                |state| state.renaming_plugin = None,
+                content,
+            ),
+    )
+}
+
+/// The window that names a preset to save, when open.
+pub fn save_preset_window(
+    chains: &[ChainView],
+    state: &mut UiState,
+    f: &mut Frame,
+) -> Option<(usize, AnyElement)> {
+    let (id, text) = state.saving_preset.clone()?;
+    let Some((_, slot)) = find(chains, id) else {
+        state.saving_preset = None;
+        return None;
+    };
+    let field = line_field(f, ("save-preset", id.0), &text, "Preset name", true)
+        .on_change(f, |state, _, text| {
+            if let Some((_, typed)) = state.saving_preset.as_mut() {
+                *typed = text;
+            }
+        })
+        .on_enter(f, move |state, actions, text| {
+            let name = text.trim();
+            if !name.is_empty() {
+                actions.push(Action::SavePreset(id, name.to_string()));
+                state.saving_preset = None;
+            }
+        });
+    let field = if field.fresh { field.focus(f) } else { field };
+    let name = text.trim().to_string();
+    let content = kit::column()
+        .gap(px(theme::GAP))
+        .child(kit::hint(format!(
+            "What {} is set to now, as a preset of its own format, where other hosts \
+             find it too.",
+            slot.name
+        )))
+        .child(sized(field.element(f.cx)))
+        .child(
+            kit::row().child(
+                Pill::new("save-preset-go", "Save")
+                    .kind(Kind::Signal)
+                    .enabled(!name.is_empty())
+                    .on_click(f.click_with(move |state, actions| {
+                        let typed = state.saving_preset.as_ref().map(|(_, t)| t.trim());
+                        if let Some(name) = typed.filter(|n| !n.is_empty()) {
+                            actions.push(Action::SavePreset(id, name.to_string()));
+                            state.saving_preset = None;
+                        }
+                    })),
+            ),
+        );
+    let content = closed_by_escape(&f.act, |state| state.saving_preset = None, content);
+    let (x, y) = centered(f, NAMING_WIDTH + PANEL_PADDING, 200.0);
+    Some(
+        kit::Panel::new("save-preset", "Save preset")
+            .width(NAMING_WIDTH + PANEL_PADDING)
+            .at(x, y)
+            .show(
+                state,
+                f.window,
+                &f.act,
+                |state| state.saving_preset = None,
+                content,
+            ),
+    )
+}
+
+/// A plugin's snapshots, when open: recall, store, update, rename, reorder,
+/// put in a cue, delete.
+pub fn snapshots_window(
+    chains: &[ChainView],
+    state: &mut UiState,
+    f: &mut Frame,
+) -> Option<(usize, AnyElement)> {
+    let id = state.plugin_snapshots?;
+    let Some((chain, slot)) = find(chains, id) else {
+        state.plugin_snapshots = None;
+        return None;
+    };
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if slot.snapshots.is_empty() {
+        rows.push(
+            kit::empty_state(
+                "No snapshots yet",
+                "Set the plugin up and press Store to keep what it is set to.",
+            )
+            .into_any_element(),
+        );
+    }
+    let count = slot.snapshots.len();
+    for (index, (snapshot, name)) in slot.snapshots.iter().enumerate() {
+        rows.push(snapshot_row(slot, index, count, *snapshot, name, state, f));
+    }
+    let content = kit::column()
+        .gap(px(theme::GAP))
+        .child(kit::title(slot.name.clone()))
+        .child(kit::hint(format!(
+            "{} on {}. A plugin snapshot holds its settings, to recall here or from a cue.",
+            slot.plugin, chain.name
+        )))
+        .child(
+            div()
+                .id("plugin-snapshots")
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .child(kit::column().gap(px(4.0)).children(rows)),
+        )
+        .child(
+            kit::row().child(
+                Pill::new("plugin-snapshot-store", "Store new")
+                    .kind(Kind::Signal)
+                    .enabled(slot.loaded)
+                    .tooltip("Store what it is set to now")
+                    .on_click(f.click(move || Action::AddPluginSnapshot(id))),
+            ),
+        );
+    Some(
+        kit::Panel::new("plugin-snapshots", "Plugin snapshots")
+            .width(420.0 + PANEL_PADDING)
+            .at(420.0, 140.0)
+            .show(
+                state,
+                f.window,
+                &f.act,
+                |state| state.plugin_snapshots = None,
+                content,
+            ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot_row(
+    slot: &SlotView,
+    index: usize,
+    count: usize,
+    snapshot: PluginSnapshotId,
+    name: &str,
+    state: &UiState,
+    f: &mut Frame,
+) -> AnyElement {
+    let id = slot.id;
+    if let Some((renaming, text)) = state.renaming_plugin_snapshot.as_ref() {
+        if *renaming == snapshot {
+            return rename_snapshot_field(id, snapshot, text, f);
+        }
+    }
+    let active = slot.active_snapshot == Some(snapshot);
+    let menu_act = f.act.clone();
+    let renamed = name.to_string();
+    let more = IconButton::new(
+        ("plugin-snapshot-actions", snapshot.0),
+        Glyph::More,
+        "Snapshot actions",
+    )
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+        let act = &menu_act;
+        let renamed = renamed.clone();
+        menu.item(
+            PopupMenuItem::new("Update with what it is set to now")
+                .on_click(act.click(move || Action::UpdatePluginSnapshot(id, snapshot))),
+        )
+        .item(
+            PopupMenuItem::new("Rename").on_click(act.click_with(move |state, _| {
+                state.renaming_plugin_snapshot = Some((snapshot, renamed.clone()));
+            })),
+        )
+        .item(PopupMenuItem::new("Move up").disabled(index == 0).on_click(
+            act.click(move || Action::MovePluginSnapshot(id, snapshot, index.saturating_sub(1))),
+        ))
+        .item(
+            PopupMenuItem::new("Move down")
+                .disabled(index + 1 >= count)
+                .on_click(act.click(move || Action::MovePluginSnapshot(id, snapshot, index + 1))),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Add to cue list")
+                .on_click(act.click(move || Action::AddPluginSnapshotCue(id, snapshot))),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Delete")
+                .on_click(act.click(move || Action::DeletePluginSnapshot(id, snapshot))),
+        )
+    });
+    let light = div()
+        .id(("plugin-snapshot-light", snapshot.0))
+        .w(px(14.0))
+        .flex_none()
+        .flex()
+        .justify_center();
+    let light = if active {
+        light
+            .child(kit::led(Led::On))
+            .tooltip(kit::tooltip_text("Recalled or stored last"))
+    } else {
+        light
+    };
+    let text = if active {
+        kit::strong(name.to_string())
+    } else {
+        kit::body(name.to_string())
+    };
+    kit::row_frame(active, false)
+        .gap(px(4.0))
+        .child(light)
+        .child(
+            text.flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis(),
+        )
+        .child(
+            Pill::new(("plugin-snapshot-recall", snapshot.0), "Recall")
+                .kind(Kind::Ghost)
+                .enabled(slot.loaded)
+                .on_click(f.click(move || Action::RecallPluginSnapshot(id, snapshot))),
+        )
+        .child(more)
+        .into_any_element()
+}
+
+/// The field a plugin snapshot is renamed in, in place of its row. Return
+/// or leaving it renames; Escape leaves the name as it was.
+fn rename_snapshot_field(
+    slot: SlotId,
+    snapshot: PluginSnapshotId,
+    text: &str,
+    f: &mut Frame,
+) -> AnyElement {
+    // Done once: whether by Return or by leaving the field, and not after
+    // Escape.
+    let finish = move |state: &mut UiState, actions: &mut Vec<Action>, text: String| {
+        if state.renaming_plugin_snapshot.as_ref().map(|(id, _)| *id) != Some(snapshot) {
+            return;
+        }
+        let text = text.trim().to_string();
+        if !text.is_empty() {
+            actions.push(Action::RenamePluginSnapshot(slot, snapshot, text));
+        }
+        state.renaming_plugin_snapshot = None;
+    };
+    let field = line_field(
+        f,
+        ("rename-plugin-snapshot", snapshot.0),
+        text,
+        "Name",
+        true,
+    )
+    .on_change(f, |state, _, text| {
+        if let Some((_, typed)) = state.renaming_plugin_snapshot.as_mut() {
+            *typed = text;
+        }
+    })
+    .on_enter(f, finish)
+    .on_blur(f, finish);
+    let field = if field.fresh { field.focus(f) } else { field };
+    let act = f.act.clone();
+    let content = div()
+        // A press anywhere else renames, as leaving the field does.
+        .on_mouse_down_out(move |_, _, cx| {
+            act.update(cx, move |state, actions| {
+                let typed = state.renaming_plugin_snapshot.as_ref();
+                let typed = typed.map(|(_, text)| text.clone()).unwrap_or_default();
+                finish(state, actions, typed)
+            })
+        })
+        .child(sized(field.element(f.cx)));
+    closed_by_escape(
+        &f.act,
+        |state| state.renaming_plugin_snapshot = None,
+        content,
+    )
+    .into_any_element()
+}
+
+/// The window that picks a plugin to replace one, when open.
 pub fn replace_window(
-    ctx: &egui::Context,
     chains: &[ChainView],
     plugins: &[PluginDescriptor],
     state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let Some(id) = state.replacing_plugin else {
-        return;
-    };
+    f: &mut Frame,
+) -> Option<(usize, AnyElement)> {
+    let id = state.replacing_plugin?;
     let Some((chain, slot)) = find(chains, id) else {
         state.replacing_plugin = None;
-        return;
+        return None;
     };
-    let mut open = true;
-    let mut chosen = None;
-    Window::new("Replace plugin")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_pos([420.0, 120.0])
-        .show(ctx, |ui| {
-            ui.set_width(440.0);
-            ui.label(kit::title(format!("Replace {}", slot.name)));
-            ui.add(
-                Label::new(kit::hint(format!(
-                    "On {}. The new plugin takes its place, name, bypass, mutes, safety and \
-                     routing. The same plugin found again gets its settings and snapshots too; \
-                     another starts as it comes.",
-                    chain.name
-                )))
-                .wrap(),
-            );
-            ui.add_space(theme::GAP);
-            kit::search_field(ui, &mut state.replace_filter, "Search plugins");
-            ui.add_space(theme::GAP);
-            ScrollArea::vertical()
-                .id_salt("replace-plugins")
-                .max_height(360.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let choices = replace_choices(plugins, slot, &state.replace_filter);
-                    if choices.is_empty() {
-                        ui.label(kit::hint("No plugin matches."));
-                    }
-                    for plugin in choices {
-                        let same = plugin.id == slot.kind;
-                        let label = if same {
-                            format!("{} · the same plugin", plugin.name)
-                        } else if plugin.vendor.is_empty() {
-                            plugin.name.clone()
-                        } else {
-                            format!("{} · {}", plugin.name, plugin.vendor)
-                        };
-                        if ui
-                            .add(
-                                Button::new(label)
-                                    .min_size(egui::vec2(ui.available_width(), theme::ROW_HEIGHT)),
-                            )
-                            .on_hover_text(plugin.format.label())
-                            .clicked()
-                        {
-                            chosen = Some(plugin.clone());
-                        }
-                    }
-                });
-        });
-    if let Some(plugin) = chosen {
-        actions.push(Action::ReplacePlugin(slot.id, plugin));
-        state.replacing_plugin = None;
-    } else if !open {
-        state.replacing_plugin = None;
+    // The kit's search field, a fingertip high.
+    let search = kit::text_field(
+        f,
+        "replace-plugin-search",
+        &state.replace_filter,
+        "Search plugins",
+        |state, text| state.replace_filter = text,
+    );
+    let search = sized(
+        search
+            .element(f.cx)
+            .prefix(kit::glyph(Glyph::Search, theme::INK_FAINT, 14.0))
+            .cleanable(true),
+    );
+    let choices = replace_choices(plugins, slot, &state.replace_filter);
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if choices.is_empty() {
+        rows.push(kit::hint("No plugin matches.").into_any_element());
     }
+    for (index, plugin) in choices.into_iter().enumerate() {
+        let chosen = plugin.clone();
+        rows.push(
+            kit::row_frame(false, false)
+                .id(("replace-plugin-choice", index))
+                .cursor_pointer()
+                .child(
+                    kit::body(replace_label(plugin, slot))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis(),
+                )
+                .tooltip(kit::tooltip_text(plugin.format.label()))
+                .on_click(f.click_with(move |state, actions| {
+                    actions.push(Action::ReplacePlugin(id, chosen.clone()));
+                    state.replacing_plugin = None;
+                }))
+                .into_any_element(),
+        );
+    }
+    let content = kit::column()
+        .gap(px(theme::GAP))
+        .child(kit::title(format!("Replace {}", slot.name)))
+        .child(kit::hint(format!(
+            "On {}. The new plugin takes its place, name, bypass, mutes, safety and \
+             routing. The same plugin found again gets its settings and snapshots too; \
+             another starts as it comes.",
+            chain.name
+        )))
+        .child(search)
+        .child(
+            div()
+                .id("replace-plugins")
+                .max_h(px(360.0))
+                .overflow_y_scroll()
+                .child(kit::column().gap(px(2.0)).children(rows)),
+        );
+    Some(
+        kit::Panel::new("replace-plugin", "Replace plugin")
+            .width(440.0 + PANEL_PADDING)
+            .at(420.0, 120.0)
+            .show(
+                state,
+                f.window,
+                &f.act,
+                |state| state.replacing_plugin = None,
+                content,
+            ),
+    )
 }
 
 #[cfg(test)]
@@ -588,5 +552,24 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, ["Bus Comp"]);
+    }
+
+    #[test]
+    fn replacements_say_which_is_the_same_plugin() {
+        let slot = SlotView {
+            plugin: "Lost Comp".into(),
+            kind: "x".into(),
+            vendor: "Acme".into(),
+            ..super::super::tests::slot_view()
+        };
+        assert_eq!(
+            replace_label(&plugin("x", "Lost Comp", "Acme"), &slot),
+            "Lost Comp · the same plugin"
+        );
+        assert_eq!(
+            replace_label(&plugin("b", "Bus Comp", "Other"), &slot),
+            "Bus Comp · Other"
+        );
+        assert_eq!(replace_label(&plugin("t", "Trim", ""), &slot), "Trim");
     }
 }

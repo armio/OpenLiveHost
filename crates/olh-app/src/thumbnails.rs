@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Rect, TextureHandle, TextureId, TextureOptions, Vec2};
+use std::sync::Arc;
+
+use gpui_kit::RenderImage;
 use olh_core::plugin::PluginFormat;
 
 /// How wide a picture is kept: twice the width of a strip, so it stays
@@ -102,7 +104,7 @@ impl Picture {
         let first = self.pixel(0, 0);
         let mut differs = 0usize;
         let mut opaque = 0usize;
-        for p in self.rgba.chunks_exact(4) {
+        for p in self.rgba.as_chunks::<4>().0 {
             if p[3] > 16 {
                 opaque += 1;
             }
@@ -145,8 +147,16 @@ impl Picture {
         Self::new(info.width as usize, info.height as usize, buffer)
     }
 
-    fn color_image(&self) -> egui::ColorImage {
-        egui::ColorImage::from_rgba_unmultiplied([self.width, self.height], &self.rgba)
+    /// The picture as GPUI draws it: blue, green, red, alpha.
+    fn render_image(&self) -> Option<RenderImage> {
+        let mut bgra = self.rgba.clone();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        let buffer = image::RgbaImage::from_raw(self.width as u32, self.height as u32, bgra)?;
+        Some(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            buffer
+        )]))
     }
 }
 
@@ -163,24 +173,21 @@ pub fn content_rows(image_height: usize, frame_height: f64, content_height: f64)
     (top.min(image_height), image_height - top.min(image_height))
 }
 
-/// The part of a picture `image` big to show in a band `band` big: the
-/// whole width, from the top, as much as the band's shape takes. In the
-/// texture's coordinates (0 to 1).
-pub fn band_uv(image: Vec2, band: Vec2) -> Rect {
-    if image.x <= 0.0 || image.y <= 0.0 || band.x <= 0.0 || band.y <= 0.0 {
-        return Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+/// The part of a picture `image` big to show in a band `band` big (width,
+/// height): the whole width, from the top, as much as the band's shape
+/// takes. As fractions of the picture: left, top, right, bottom.
+pub fn band_uv(image: (f32, f32), band: (f32, f32)) -> [f32; 4] {
+    if image.0 <= 0.0 || image.1 <= 0.0 || band.0 <= 0.0 || band.1 <= 0.0 {
+        return [0.0, 0.0, 1.0, 1.0];
     }
-    let shown_height = image.x * band.y / band.x;
-    if shown_height <= image.y {
-        Rect::from_min_max(
-            egui::pos2(0.0, 0.0),
-            egui::pos2(1.0, shown_height / image.y),
-        )
+    let shown_height = image.0 * band.1 / band.0;
+    if shown_height <= image.1 {
+        [0.0, 0.0, 1.0, shown_height / image.1]
     } else {
         // Wider than the picture's shape: the middle of its width.
-        let shown_width = image.y * band.x / band.y;
-        let side = (1.0 - shown_width / image.x) / 2.0;
-        Rect::from_min_max(egui::pos2(side, 0.0), egui::pos2(1.0 - side, 1.0))
+        let shown_width = image.1 * band.0 / band.1;
+        let side = (1.0 - shown_width / image.0) / 2.0;
+        [side, 0.0, 1.0 - side, 1.0]
     }
 }
 
@@ -217,23 +224,20 @@ enum Entry {
     /// Looked for, and there is none.
     None,
     Shown {
-        texture: TextureHandle,
-        size: Vec2,
+        image: Arc<RenderImage>,
         picture: Picture,
     },
 }
 
 /// Every plugin kind's picture, loaded when first asked for.
 pub struct Thumbnails {
-    ctx: egui::Context,
     folder: Option<PathBuf>,
     entries: HashMap<String, Entry>,
 }
 
 impl Thumbnails {
-    pub fn new(ctx: egui::Context, folder: Option<PathBuf>) -> Self {
+    pub fn new(folder: Option<PathBuf>) -> Self {
         Self {
-            ctx,
             folder,
             entries: HashMap::new(),
         }
@@ -251,24 +255,18 @@ impl Thumbnails {
     }
 
     fn show(&mut self, key: &str, picture: Picture) {
-        let texture = self.ctx.load_texture(
-            format!("thumbnail-{key}"),
-            picture.color_image(),
-            TextureOptions::LINEAR,
-        );
-        let size = Vec2::new(picture.width as f32, picture.height as f32);
-        self.entries.insert(
-            key.to_string(),
-            Entry::Shown {
-                texture,
-                size,
+        let entry = match picture.render_image() {
+            Some(image) => Entry::Shown {
+                image: Arc::new(image),
                 picture,
             },
-        );
+            None => Entry::None,
+        };
+        self.entries.insert(key.to_string(), entry);
     }
 
-    /// The picture of a kind of plugin, as a texture and its size.
-    pub fn get(&mut self, key: &str) -> Option<(TextureId, Vec2)> {
+    /// The picture of a kind of plugin, and its size in pixels.
+    pub fn get(&mut self, key: &str) -> Option<(Arc<RenderImage>, (f32, f32))> {
         if !self.entries.contains_key(key) {
             let loaded = self
                 .file(key)
@@ -282,7 +280,9 @@ impl Thumbnails {
             }
         }
         match self.entries.get(key)? {
-            Entry::Shown { texture, size, .. } => Some((texture.id(), *size)),
+            Entry::Shown { image, picture } => {
+                Some((image.clone(), (picture.width as f32, picture.height as f32)))
+            }
             Entry::None => None,
         }
     }
@@ -413,14 +413,13 @@ mod tests {
     fn a_band_shows_the_top_of_a_picture() {
         // 400 by 300 in a band 200 by 50: the band's shape takes 100 of
         // the 300 rows, the top third.
-        let uv = band_uv(Vec2::new(400.0, 300.0), Vec2::new(200.0, 50.0));
-        assert_eq!(uv.min, egui::pos2(0.0, 0.0));
-        assert!((uv.max.y - 1.0 / 3.0).abs() < 1e-6, "{uv:?}");
-        assert_eq!(uv.max.x, 1.0);
+        let [left, top, right, bottom] = band_uv((400.0, 300.0), (200.0, 50.0));
+        assert_eq!((left, top, right), (0.0, 0.0, 1.0));
+        assert!((bottom - 1.0 / 3.0).abs() < 1e-6, "{bottom}");
         // A wide, short picture: the middle of its width.
-        let uv = band_uv(Vec2::new(1000.0, 50.0), Vec2::new(200.0, 50.0));
-        assert!((uv.min.x - 0.4).abs() < 1e-6 && (uv.max.x - 0.6).abs() < 1e-6);
-        assert_eq!((uv.min.y, uv.max.y), (0.0, 1.0));
+        let [left, top, right, bottom] = band_uv((1000.0, 50.0), (200.0, 50.0));
+        assert!((left - 0.4).abs() < 1e-6 && (right - 0.6).abs() < 1e-6);
+        assert_eq!((top, bottom), (0.0, 1.0));
     }
 
     #[test]
@@ -442,13 +441,12 @@ mod tests {
     fn pictures_are_kept_on_disk_per_kind() {
         let folder = std::env::temp_dir().join(format!("olh-thumbs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
-        let ctx = egui::Context::default();
         let key = picture_key(PluginFormat::Vst3, "ABCDEF");
-        let mut thumbnails = Thumbnails::new(ctx.clone(), Some(folder.clone()));
+        let mut thumbnails = Thumbnails::new(Some(folder.clone()));
         assert!(thumbnails.get(&key).is_none());
         assert!(thumbnails.store(&key, &editor(800, 500)));
         let (_, size) = thumbnails.get(&key).unwrap();
-        assert_eq!(size, Vec2::new(400.0, 250.0));
+        assert_eq!(size, (400.0, 250.0));
         // The same again is not kept again; a blank one never is.
         assert!(!thumbnails.store(&key, &editor(800, 500)));
         let black = Picture::new(50, 50, [0, 0, 0, 255].repeat(2500)).unwrap();
@@ -461,7 +459,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let mut again = Thumbnails::new(ctx, Some(folder.clone()));
+        let mut again = Thumbnails::new(Some(folder.clone()));
         assert_eq!(again.get(&key).map(|(_, s)| s), Some(size));
         again.remove(&key);
         assert!(again.get(&key).is_none());

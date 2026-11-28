@@ -1,18 +1,30 @@
 //! The show column: the cue list with its GO button, and the snapshots the
 //! cues recall.
 
-use eframe::egui::{
-    self, Align, Button, Label, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
-};
+use std::cell::Cell;
+use std::rc::Rc;
+
 use olh_core::session::{CueId, RecallMode, Snapshot, SnapshotFolderId, SnapshotId};
 use olh_core::{
     ControlTarget, NewPluginFilter, SnapshotFilter, SnapshotFolder, SnapshotItem, SnapshotOptions,
     UnknownPlugins,
 };
 
-use super::kit::{self, Icon, Kind, Led, Pill};
+use super::kit::{self, Glyph, Led, Pill};
 use super::snapshot_filter::FilterTarget;
 use super::{drag, theme, Action, UiState};
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    canvas, div, px, Anchor, AnyElement, App as Gpui, AppContext, Bounds, Context, Div, ElementId,
+    Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    Pixels, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+};
+
+use crate::ui::act::{Act, Frame};
 
 /// A step of the armed cue list, as the show column lists it.
 pub struct ShowCue {
@@ -57,7 +69,7 @@ const GO_HEIGHT: f32 = 52.0;
 const ROW: f32 = theme::ROW_HEIGHT;
 const ROW_GAP: f32 = 4.0;
 /// A card's own padding, top and bottom together.
-const CARD_PAD: f32 = 2.0 * theme::PAD as f32;
+const CARD_PAD: f32 = 2.0 * theme::PAD;
 /// The least the snapshots card needs: its heading, two rows, and its two
 /// rows of controls.
 const SNAPSHOTS_MIN: f32 = CARD_PAD
@@ -104,447 +116,6 @@ pub fn snapshots_share(total: f32, cues_used: f32, gap: f32) -> f32 {
     (total - gap - cues_used).max(SNAPSHOTS_MIN)
 }
 
-pub fn show_panel(
-    ui: &mut Ui,
-    info: &ShowInfo<'_>,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let total = ui.available_height();
-    let (cues_height, _) = share_height(total, info.cues.len(), theme::GAP);
-    ScrollArea::vertical()
-        .id_salt("show-column")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = theme::GAP;
-            let width = ui.available_width();
-            // The cue card can come out taller than planned (its empty
-            // state is a few lines of text): the snapshots get what it
-            // actually leaves, so their controls stay in view.
-            let cues_used = ui
-                .allocate_ui(egui::vec2(width, cues_height), |ui| {
-                    kit::card(ui, |ui| cues_card(ui, info, actions));
-                })
-                .response
-                .rect
-                .height();
-            let snapshots_height = snapshots_share(total, cues_used, theme::GAP);
-            ui.allocate_ui(egui::vec2(width, snapshots_height), |ui| {
-                kit::card(ui, |ui| snapshots_card(ui, info, state, actions));
-            });
-        });
-}
-
-fn cues_card(ui: &mut Ui, info: &ShowInfo<'_>, actions: &mut Vec<Action>) {
-    let index_of = |id: Option<CueId>| id.and_then(|id| info.cues.iter().position(|c| c.id == id));
-    let next = index_of(info.next_cue);
-    let last = index_of(info.last_cue);
-    let place = match (info.cue_list, last) {
-        (Some(list), Some(index)) => Some(format!("{list} · {} of {}", index + 1, info.cues.len())),
-        (Some(list), None) => Some(list.to_string()),
-        (None, _) => None,
-    };
-    let more = kit::card_heading(ui, "Cues", place.as_deref(), Some("Cue list actions"));
-    if let Some(more) = more {
-        kit::menu(&more, |ui| {
-            if ui.button("Cue lists…").clicked() {
-                actions.push(Action::ShowCueLists(None));
-                ui.close();
-            }
-            if ui
-                .add_enabled(!info.cues.is_empty(), Button::new("Go to top"))
-                .clicked()
-            {
-                actions.push(Action::GoToTop);
-                ui.close();
-            }
-            if ui
-                .button("Stop all cues")
-                .on_hover_text("Stop every wait and fade the cues have going, where it is")
-                .clicked()
-            {
-                actions.push(Action::StopAllCues);
-                ui.close();
-            }
-            ui.separator();
-            ui.menu_button("MIDI learn", |ui| {
-                kit::menu_spacing(ui);
-                for (label, target) in [
-                    ("GO", ControlTarget::NextCue),
-                    ("Back", ControlTarget::PreviousCue),
-                    ("Step up", ControlTarget::CueStepUp),
-                    ("Step down", ControlTarget::CueStepDown),
-                    ("Go to top", ControlTarget::CueGoToTop),
-                    ("Stop all cues", ControlTarget::StopAllCues),
-                ] {
-                    if ui.button(label).clicked() {
-                        actions.push(Action::Learn(target));
-                        ui.close();
-                    }
-                }
-            });
-        });
-    }
-
-    ui.horizontal(|ui| {
-        let back_width = 76.0;
-        let go_width = ui.available_width() - back_width - ui.spacing().item_spacing.x;
-        // The one lit control on screen. It says what it is about to do.
-        let detail = next.map(|index| info.cues[index].title.clone());
-        let mut go = Pill::new("GO")
-            .kind(Kind::Signal)
-            .height(GO_HEIGHT)
-            .min_width(go_width)
-            .font(theme::semibold(18.0))
-            .enabled(next.is_some());
-        if let Some(detail) = &detail {
-            go = go.detail(detail);
-        }
-        let go = go
-            .show(ui)
-            .on_hover_text(match (next, info.cues.is_empty()) {
-                (Some(_), _) => "Fire the next cue (⌥↩)",
-                (None, true) => "There are no cues to fire yet",
-                (None, false) => "The last cue has fired",
-            });
-        if go.clicked() {
-            actions.push(Action::NextCue);
-        }
-        if Pill::new("Back")
-            .height(GO_HEIGHT)
-            .min_width(back_width)
-            .enabled(last.is_some_and(|index| index > 0))
-            .show(ui)
-            .on_hover_text("Fire the cue before the one fired last (⌥←)")
-            .clicked()
-        {
-            actions.push(Action::PreviousCue);
-        }
-    });
-
-    ScrollArea::vertical()
-        .id_salt("cues")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = ROW_GAP;
-            if info.cues.is_empty() {
-                kit::empty_state(
-                    ui,
-                    "No cues yet",
-                    "Add a snapshot to the cue list from its menu, or build cues in \
-                     Cue lists (the menu above).",
-                );
-            }
-            for (index, cue) in info.cues.iter().enumerate() {
-                cue_row(ui, cue, last == Some(index), next == Some(index), actions);
-            }
-        });
-}
-
-fn cue_row(ui: &mut Ui, cue: &ShowCue, is_last: bool, is_next: bool, actions: &mut Vec<Action>) {
-    let frame = kit::row_frame(is_last, !is_last).inner_margin(Margin {
-        left: 8 + 12 * cue.depth.min(4) as i8,
-        ..Margin::ZERO
-    });
-    frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.set_height(ROW);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            // Lit: fired last. A ring: GO fires it next. Pulsing: running.
-            let light = if cue.running {
-                Some(Led::Pending)
-            } else if is_last {
-                Some(Led::On)
-            } else if is_next {
-                Some(Led::Off)
-            } else {
-                None
-            };
-            match light {
-                Some(light) => {
-                    kit::led(ui, light).on_hover_text(match light {
-                        Led::Pending => "Running: waiting or fading",
-                        Led::On => "The cue fired last",
-                        _ => "GO fires this cue next",
-                    });
-                }
-                None => {
-                    ui.add_space(14.0);
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let more = kit::icon_button(ui, Icon::More, "Cue actions");
-                kit::menu(&more, |ui| {
-                    if ui.button("Fire now").clicked() {
-                        actions.push(Action::GoCue(cue.id));
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(!is_next, Button::new("Set as next"))
-                        .clicked()
-                    {
-                        actions.push(Action::SetNextCue(cue.id));
-                        ui.close();
-                    }
-                    if ui.button("Edit…").clicked() {
-                        actions.push(Action::ShowCueLists(Some(cue.id)));
-                        ui.close();
-                    }
-                    if ui.button("MIDI learn: fire").clicked() {
-                        actions.push(Action::Learn(ControlTarget::GoCue { cue: cue.id }));
-                        ui.close();
-                    }
-                });
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let text = if is_last {
-                        kit::strong(&cue.title)
-                    } else {
-                        RichText::new(&cue.title).color(theme::INK_SOFT)
-                    };
-                    let row = ui.add(
-                        Label::new(text)
-                            .truncate()
-                            .selectable(false)
-                            .sense(Sense::click()),
-                    );
-                    if row.double_clicked() {
-                        actions.push(Action::GoCue(cue.id));
-                    }
-                    row.on_hover_text(format!("{} · Fire now is in the menu", cue.detail));
-                });
-            });
-        });
-    });
-}
-
-fn snapshots_card(
-    ui: &mut Ui,
-    info: &ShowInfo<'_>,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let snapshots = info.snapshots;
-    if state
-        .selected_snapshot
-        .is_some_and(|id| !snapshots.iter().any(|s| s.id == id))
-    {
-        state.selected_snapshot = None;
-    }
-
-    // How a recall is done is set once and then left alone: it is said in
-    // the heading and changed from its menu.
-    let more = kit::card_heading(
-        ui,
-        "Snapshots",
-        Some(recall_mode_label(info.recall_mode)),
-        Some("Snapshot settings"),
-    );
-    if let Some(more) = more {
-        kit::menu(&more, |ui| settings_menu(ui, info, state, actions));
-    }
-
-    // The controls are laid out from the bottom up, so they always fit; the
-    // list gets what is left above them.
-    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            let store_width = 76.0;
-            let edit = ui.add(
-                kit::text_field(&mut state.new_snapshot_name, "Name for a new snapshot")
-                    .desired_width(
-                        ui.available_width() - store_width - ui.spacing().item_spacing.x,
-                    ),
-            );
-            let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let store = Pill::new("Store")
-                .min_width(store_width)
-                .show(ui)
-                .on_hover_text("Store what is set now as a new snapshot");
-            if store.clicked() || entered {
-                let name = state.new_snapshot_name.trim().to_string();
-                let name = if name.is_empty() {
-                    format!("Snapshot {}", snapshots.len() + 1)
-                } else {
-                    name
-                };
-                actions.push(Action::CaptureSnapshot(name));
-                state.new_snapshot_name.clear();
-            }
-        });
-        ui.horizontal(|ui| recall_controls(ui, info, state, actions));
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ScrollArea::vertical()
-                .id_salt("snapshots")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = ROW_GAP;
-                    if snapshots.is_empty() && info.folders.is_empty() {
-                        kit::empty_state(
-                            ui,
-                            "No snapshots yet",
-                            "A snapshot stores every plugin's settings with the gains, mutes, \
-                             bypasses, routing and tempo. Set things up, name it below and \
-                             press Store.",
-                        );
-                    }
-                    snapshot_list(ui, info, state, actions);
-                });
-        });
-    });
-}
-
-/// Previous, Recall, Update, Next.
-fn recall_controls(ui: &mut Ui, info: &ShowInfo<'_>, state: &UiState, actions: &mut Vec<Action>) {
-    let selected = state.selected_snapshot;
-    let gap = ui.spacing().item_spacing.x;
-    let width = (ui.available_width() - 2.0 * theme::TOUCH - 3.0 * gap) / 2.0;
-    let at = info
-        .last_recalled
-        .and_then(|id| info.snapshots.iter().position(|s| s.id == id));
-    let previous = ui.add_enabled_ui(at.is_some_and(|i| i > 0), |ui| {
-        kit::icon_button(ui, Icon::Left, "Recall the snapshot before (⌘[)")
-    });
-    if previous.inner.clicked() {
-        actions.push(Action::RecallPreviousSnapshot);
-    }
-    if Pill::new("Recall")
-        .enabled(selected.is_some())
-        .min_width(width)
-        .show(ui)
-        .on_hover_text("Apply the selected snapshot, as its filter says")
-        .clicked()
-    {
-        if let Some(id) = selected {
-            actions.push(Action::RecallSnapshot(id));
-        }
-    }
-    // The selected snapshot, or else the one recalled last.
-    let to_update = selected.or(info.last_recalled);
-    let update_hint = match (selected, info.last_recalled) {
-        (Some(_), _) => "Overwrite the selected snapshot with what is set now",
-        (None, Some(_)) => "Overwrite the snapshot recalled last with what is set now (⌘U)",
-        (None, None) => "Select a snapshot to overwrite it with what is set now",
-    };
-    if Pill::new("Update")
-        .enabled(to_update.is_some())
-        .min_width(width)
-        .show(ui)
-        .on_hover_text(update_hint)
-        .clicked()
-    {
-        if let Some(id) = to_update {
-            actions.push(Action::UpdateSnapshot(id));
-        }
-    }
-    let has_next = match at {
-        Some(i) => i + 1 < info.snapshots.len(),
-        None => !info.snapshots.is_empty(),
-    };
-    let next = ui.add_enabled_ui(has_next, |ui| {
-        kit::icon_button(ui, Icon::Right, "Recall the snapshot after (⌘])")
-    });
-    if next.inner.clicked() {
-        actions.push(Action::RecallNextSnapshot);
-    }
-}
-
-fn settings_menu(ui: &mut Ui, info: &ShowInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
-    ui.set_max_width(320.0);
-    ui.label(kit::caption("A recall restores"));
-    for (mode, explanation) in [
-        (
-            RecallMode::Parameters,
-            "Fast and glitch-free. Use this during a show.",
-        ),
-        (
-            RecallMode::FullState,
-            "Covers more, but a plugin may interrupt audio while it reloads.",
-        ),
-    ] {
-        let chosen = info.recall_mode == mode;
-        if ui
-            .add(Button::selectable(chosen, recall_mode_label(mode)))
-            .on_hover_text(explanation)
-            .clicked()
-        {
-            actions.push(Action::SetRecallMode(mode));
-            ui.close();
-        }
-        ui.add(Label::new(kit::hint(explanation)).wrap());
-    }
-    ui.separator();
-    if ui
-        .button("Default filter…")
-        .on_hover_text("What new snapshots recall, and leave alone")
-        .clicked()
-    {
-        state.snapshot_filter = Some(FilterTarget::Default);
-        ui.close();
-    }
-    ui.menu_button("Plugins added later", |ui| {
-        kit::menu_spacing(ui);
-        ui.set_max_width(300.0);
-        let options = info.options;
-        ui.label(kit::caption("Recalling a snapshot taken before them"));
-        for (choice, label) in [
-            (UnknownPlugins::Leave, "Leaves them as they are"),
-            (UnknownPlugins::Bypass, "Bypasses them"),
-        ] {
-            if ui
-                .add(Button::selectable(options.unknown_plugins == choice, label))
-                .clicked()
-            {
-                actions.push(Action::SetSnapshotOptions(SnapshotOptions {
-                    unknown_plugins: choice,
-                    ..options
-                }));
-                ui.close();
-            }
-        }
-        ui.add(
-            Label::new(kit::hint(
-                "Bypassing them gives the signal path the snapshot was taken with.",
-            ))
-            .wrap(),
-        );
-        ui.separator();
-        ui.label(kit::caption("In the snapshots there are, a new plugin is"));
-        for (choice, label) in [
-            (NewPluginFilter::Recalled, "Recalled"),
-            (NewPluginFilter::Filtered, "Left out"),
-            (NewPluginFilter::SameAsChain, "Left out where its chain is"),
-        ] {
-            if ui
-                .add(Button::selectable(options.new_plugins == choice, label))
-                .clicked()
-            {
-                actions.push(Action::SetSnapshotOptions(SnapshotOptions {
-                    new_plugins: choice,
-                    ..options
-                }));
-                ui.close();
-            }
-        }
-    });
-    if ui.button("New folder").clicked() {
-        actions.push(Action::AddSnapshotFolder(None));
-        ui.close();
-    }
-    ui.separator();
-    ui.menu_button("MIDI learn", |ui| {
-        kit::menu_spacing(ui);
-        for (label, target) in [
-            ("Next snapshot", ControlTarget::NextSnapshot),
-            ("Previous snapshot", ControlTarget::PreviousSnapshot),
-            ("Update the last recalled", ControlTarget::UpdateSnapshot),
-        ] {
-            if ui.button(label).clicked() {
-                actions.push(Action::Learn(target));
-                ui.close();
-            }
-        }
-    });
-}
-
 /// A snapshot being dragged to another place in the list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CarriedSnapshot {
@@ -570,6 +141,7 @@ pub struct Placement {
 }
 
 /// A line of the list as drawn, for working out where a drag lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Line {
     /// A snapshot or a folder at this line of the list.
     Top(usize),
@@ -580,165 +152,60 @@ enum Line {
     Folder(SnapshotFolderId, usize, usize),
 }
 
-fn snapshot_list(ui: &mut Ui, info: &ShowInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
-    let carried = egui::DragAndDrop::payload::<CarriedSnapshot>(ui.ctx()).map(|c| (*c).clone());
-    if carried.is_none() {
-        state.snapshot_drop = None;
-    }
-    let number = |id: SnapshotId| info.snapshots.iter().position(|s| s.id == id);
-    let mut lines: Vec<(Rect, Line)> = Vec::new();
-    let top_len = info.items.len();
-    for (index, item) in info.items.iter().enumerate() {
-        match item {
-            SnapshotItem::Snapshot(id) => {
-                let (Some(n), Some(snapshot)) = (number(*id), info.snapshot(*id)) else {
-                    continue;
-                };
-                let place = Placement {
-                    folder: None,
-                    index,
-                    len: top_len,
-                };
-                let rect = snapshot_row(ui, info, n, snapshot, place, state, actions);
-                lines.push((rect, Line::Top(index)));
-            }
-            SnapshotItem::Folder(folder_id, members) => {
-                let Some(folder) = info.folders.iter().find(|f| f.id == *folder_id) else {
-                    continue;
-                };
-                let place = Placement {
-                    folder: None,
-                    index,
-                    len: top_len,
-                };
-                let rect = folder_row(ui, folder, members.len(), place, state, actions);
-                lines.push((rect, Line::Folder(folder.id, members.len(), index)));
-                if folder.collapsed {
-                    continue;
-                }
-                for (m, id) in members.iter().enumerate() {
-                    let (Some(n), Some(snapshot)) = (number(*id), info.snapshot(*id)) else {
-                        continue;
-                    };
-                    let place = Placement {
-                        folder: Some(folder.id),
-                        index: m,
-                        len: members.len(),
-                    };
-                    let rect = snapshot_row(ui, info, n, snapshot, place, state, actions);
-                    lines.push((rect, Line::Member(folder.id, m)));
-                }
-            }
+impl Line {
+    /// Letting go in the gap just above this line.
+    fn gap_above(self) -> SnapshotDrop {
+        match self {
+            Line::Top(index) | Line::Folder(_, _, index) => SnapshotDrop {
+                folder: None,
+                gap: index,
+            },
+            Line::Member(folder, m) => SnapshotDrop {
+                folder: Some(folder),
+                gap: m,
+            },
         }
     }
 
-    let Some(carried) = carried else {
-        return;
-    };
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        egui::DragAndDrop::clear_payload(ui.ctx());
-        state.snapshot_drop = None;
-        return;
-    }
-    // A finger just lifted has no position: the last target stands.
-    if let Some(pointer) = ui.ctx().pointer_latest_pos() {
-        state.snapshot_drop = drop_at(&lines, top_len, pointer);
-        if let Some(target) = state.snapshot_drop {
-            paint_drop(ui, &lines, target);
-        }
-    }
-    drag::ghost(ui.ctx(), &carried.name, false, None);
-    if ui.input(|i| i.pointer.any_released()) {
-        egui::DragAndDrop::clear_payload(ui.ctx());
-        if let Some(target) = state.snapshot_drop.take() {
-            if let Some(action) = drop_action(info, &carried, target) {
-                actions.push(action);
-            }
+    /// Letting go on the line itself, for a folder: at its end.
+    fn onto(self) -> Option<SnapshotDrop> {
+        match self {
+            Line::Folder(folder, members, _) => Some(SnapshotDrop {
+                folder: Some(folder),
+                gap: members,
+            }),
+            _ => None,
         }
     }
 }
 
-/// Where letting go at `pointer` puts a snapshot: on a folder's own line,
-/// at its end; elsewhere, in the gap the pointer is in.
-fn drop_at(lines: &[(Rect, Line)], top_len: usize, pointer: egui::Pos2) -> Option<SnapshotDrop> {
-    let (first, _) = lines.first()?;
-    let (last, _) = lines.last()?;
-    if pointer.y < first.top() - ROW || pointer.y > last.bottom() + ROW {
-        return None;
-    }
-    let onto = lines.iter().find_map(|(rect, line)| match line {
-        Line::Folder(folder, members, _)
-            if rect.shrink2(egui::vec2(0.0, 8.0)).contains(pointer) =>
-        {
-            Some(SnapshotDrop {
-                folder: Some(*folder),
-                gap: *members,
-            })
-        }
-        _ => None,
-    });
-    if onto.is_some() {
-        return onto;
-    }
-    let gap = drag::gap_for(lines.iter().map(|(r, _)| r.center().y), pointer.y);
-    Some(match lines.get(gap).map(|(_, line)| line) {
-        Some(Line::Top(index)) | Some(Line::Folder(_, _, index)) => SnapshotDrop {
-            folder: None,
-            gap: *index,
-        },
-        Some(Line::Member(folder, m)) => SnapshotDrop {
-            folder: Some(*folder),
-            gap: *m,
-        },
-        None => SnapshotDrop {
+/// Where letting go over line `index` of `lines` puts a snapshot: in the
+/// gap above it when the pointer is in its upper half, else in the gap
+/// below it (above the next line, or at the end of the list).
+fn drop_beside(lines: &[Line], top_len: usize, index: usize, lower_half: bool) -> SnapshotDrop {
+    let line = if lower_half { index + 1 } else { index };
+    lines.get(line).map_or(
+        SnapshotDrop {
             folder: None,
             gap: top_len,
         },
-    })
+        |line| line.gap_above(),
+    )
 }
 
-/// A bar where the snapshot would land, or a ring round the folder it
-/// would go into.
-fn paint_drop(ui: &Ui, lines: &[(Rect, Line)], target: SnapshotDrop) {
-    let folder_line = lines.iter().find(|(_, line)| {
-        matches!(line, Line::Folder(id, members, _)
-            if Some(*id) == target.folder && *members == target.gap)
-    });
-    if let Some((rect, _)) = folder_line {
-        ui.painter().rect_stroke(
-            *rect,
-            theme::RADIUS_ROW,
-            Stroke::new(2.0, theme::INK),
-            egui::StrokeKind::Inside,
-        );
-        return;
-    }
-    let before = lines.iter().find(|(_, line)| match (line, target.folder) {
-        (Line::Top(index) | Line::Folder(_, _, index), None) => *index == target.gap,
-        (Line::Member(folder, m), Some(f)) => *folder == f && *m == target.gap,
-        _ => false,
-    });
-    let y = match before {
-        Some((rect, _)) => rect.top() - ROW_GAP / 2.0,
-        None => match lines.last() {
-            Some((rect, _)) => rect.bottom() + ROW_GAP / 2.0,
-            None => return,
-        },
-    };
-    let x = lines
-        .first()
-        .map_or(ui.max_rect().x_range(), |(r, _)| r.x_range());
-    drag::paint_bar(ui, egui::pos2(x.min, y), egui::pos2(x.max, y), false);
+/// The line a drop target puts a bar above (`Some(index)`), or `None` for
+/// the bar after the last line. A target onto a folder rings it instead.
+fn bar_above(lines: &[Line], target: SnapshotDrop) -> Option<usize> {
+    lines.iter().position(|line| line.gap_above() == target)
 }
 
 /// The move letting go of a snapshot at `target` makes, if it moves.
 fn drop_action(
-    info: &ShowInfo<'_>,
+    items: &[SnapshotItem],
     carried: &CarriedSnapshot,
     target: SnapshotDrop,
 ) -> Option<Action> {
-    let from = info
-        .items
+    let from = items
         .iter()
         .enumerate()
         .find_map(|(index, item)| match item {
@@ -752,301 +219,6 @@ fn drop_action(
     let same = from.0 == target.folder;
     let to = drag::landing(same.then_some(from.1), target.gap)?;
     Some(Action::MoveSnapshot(carried.id, target.folder, to))
-}
-
-/// A folder's own line: open or closed, its name and how many snapshots it
-/// has, and its menu.
-fn folder_row(
-    ui: &mut Ui,
-    folder: &SnapshotFolder,
-    count: usize,
-    place: Placement,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) -> Rect {
-    let renaming = matches!(&state.renaming_folder, Some((id, _)) if *id == folder.id);
-    if renaming {
-        let mut finished = false;
-        let mut rect = Rect::NOTHING;
-        if let Some((_, text)) = state.renaming_folder.as_mut() {
-            let edit = ui.add(kit::text_field(text, "Folder name").desired_width(f32::INFINITY));
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
-            }
-            finished = edit.lost_focus();
-            rect = edit.rect;
-        }
-        if finished {
-            if let Some((id, text)) = state.renaming_folder.take() {
-                let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let text = text.trim().to_string();
-                if !cancelled && !text.is_empty() {
-                    actions.push(Action::RenameSnapshotFolder(id, text));
-                }
-            }
-        }
-        return rect;
-    }
-    let row = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .id_salt(("snapshot-folder", folder.id))
-                .sense(Sense::click()),
-            |ui| {
-                let response = ui.response();
-                kit::row_frame(false, true).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.set_height(ROW);
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let (icon, what) = if folder.collapsed {
-                            (Icon::Right, "Open the folder")
-                        } else {
-                            (Icon::Chevron, "Close the folder")
-                        };
-                        if kit::icon_button(ui, icon, what).clicked() {
-                            actions.push(Action::SetSnapshotFolderCollapsed(
-                                folder.id,
-                                !folder.collapsed,
-                            ));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let more = kit::icon_button(ui, Icon::More, "Folder actions");
-                            kit::menu(&more, |ui| {
-                                folder_menu(ui, folder, count, place, state, actions)
-                            });
-                            ui.label(kit::hint(match count {
-                                0 => "empty".to_string(),
-                                1 => "1 snapshot".to_string(),
-                                n => format!("{n} snapshots"),
-                            }));
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    Label::new(kit::strong(&folder.name))
-                                        .truncate()
-                                        .selectable(false),
-                                );
-                            });
-                        });
-                    });
-                });
-                response
-            },
-        )
-        .inner;
-    row.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::ListItem,
-            true,
-            format!(
-                "Folder {}, {}",
-                folder.name,
-                if folder.collapsed { "closed" } else { "open" }
-            ),
-        )
-    });
-    if row.clicked() {
-        actions.push(Action::SetSnapshotFolderCollapsed(
-            folder.id,
-            !folder.collapsed,
-        ));
-    }
-    let rect = row.rect;
-    row.on_hover_text("Press to open or close · drop a snapshot here to put it in")
-        .context_menu(|ui| folder_menu(ui, folder, count, place, state, actions));
-    rect
-}
-
-fn folder_menu(
-    ui: &mut Ui,
-    folder: &SnapshotFolder,
-    count: usize,
-    place: Placement,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    if ui.button("Rename").clicked() {
-        state.renaming_folder = Some((folder.id, folder.name.clone()));
-        ui.close();
-    }
-    let open = if folder.collapsed { "Open" } else { "Close" };
-    if ui.button(open).clicked() {
-        actions.push(Action::SetSnapshotFolderCollapsed(
-            folder.id,
-            !folder.collapsed,
-        ));
-        ui.close();
-    }
-    // An empty folder is shown at the end, whatever its place.
-    let movable = count > 0;
-    if ui
-        .add_enabled(movable && place.index > 0, Button::new("Move up"))
-        .clicked()
-    {
-        actions.push(Action::MoveSnapshotFolder(folder.id, place.index - 1));
-        ui.close();
-    }
-    if ui
-        .add_enabled(
-            movable && place.index + 1 < place.len,
-            Button::new("Move down"),
-        )
-        .clicked()
-    {
-        actions.push(Action::MoveSnapshotFolder(folder.id, place.index + 1));
-        ui.close();
-    }
-    ui.separator();
-    if ui
-        .button("Remove folder")
-        .on_hover_text("Its snapshots stay, out of folders")
-        .clicked()
-    {
-        actions.push(Action::RemoveSnapshotFolder(folder.id));
-        ui.close();
-    }
-}
-
-/// A snapshot's line. Returns where it was drawn.
-fn snapshot_row(
-    ui: &mut Ui,
-    info: &ShowInfo<'_>,
-    index: usize,
-    snapshot: &Snapshot,
-    place: Placement,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) -> Rect {
-    let indent = if place.folder.is_some() { 20.0 } else { 0.0 };
-    let renaming = matches!(&state.renaming_snapshot, Some((id, _)) if *id == snapshot.id);
-    if renaming {
-        let mut finished = false;
-        let mut rect = Rect::NOTHING;
-        if let Some((_, text)) = state.renaming_snapshot.as_mut() {
-            let edit = ui
-                .horizontal(|ui| {
-                    ui.add_space(indent);
-                    ui.add(kit::text_field(text, "Name").desired_width(f32::INFINITY))
-                })
-                .inner;
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
-            }
-            finished = edit.lost_focus();
-            rect = edit.rect;
-        }
-        if finished {
-            if let Some((id, text)) = state.renaming_snapshot.take() {
-                let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let text = text.trim().to_string();
-                if !cancelled && !text.is_empty() {
-                    actions.push(Action::RenameSnapshot(id, text));
-                }
-            }
-        }
-        return rect;
-    }
-
-    let selected = state.selected_snapshot == Some(snapshot.id);
-    let recalled = info.last_recalled == Some(snapshot.id);
-    let mut frame = kit::row_frame(selected, false).inner_margin(Margin {
-        left: 8,
-        ..Margin::ZERO
-    });
-    if selected {
-        frame = frame.stroke(Stroke::new(1.0, theme::RING));
-    }
-    let filtered = !snapshot.filter.is_empty();
-    // The row senses clicks and drags as the background of its own
-    // contents, so the menu button on it stays on top and keeps its own.
-    let row = ui
-        .horizontal(|ui| {
-            ui.add_space(indent);
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .id_salt(("snapshot", snapshot.id))
-                    .sense(Sense::click_and_drag()),
-                |ui| {
-                    let response = ui.response();
-                    frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.set_height(ROW);
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if recalled {
-                                kit::led(ui, Led::On).on_hover_text("Recalled last");
-                            } else {
-                                ui.add_space(14.0);
-                            }
-                            ui.add_sized(
-                                [18.0, 18.0],
-                                Label::new(
-                                    RichText::new(format!("{}", index + 1))
-                                        .font(theme::mono(theme::SIZE_SMALL))
-                                        .color(theme::INK_FAINT),
-                                ),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let more = kit::icon_button(ui, Icon::More, "Snapshot actions");
-                                kit::menu(&more, |ui| {
-                                    snapshot_menu(ui, info, snapshot, place, state, actions)
-                                });
-                                if filtered {
-                                    let mark = ui
-                                        .add(
-                                            Label::new(kit::hint("Filtered"))
-                                                .selectable(false)
-                                                .sense(Sense::click()),
-                                        )
-                                        .on_hover_text(filter_summary(&snapshot.filter));
-                                    if mark.clicked() {
-                                        state.snapshot_filter =
-                                            Some(FilterTarget::Snapshot(snapshot.id));
-                                    }
-                                }
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    let text = if selected || recalled {
-                                        kit::strong(&snapshot.name)
-                                    } else {
-                                        RichText::new(&snapshot.name).color(theme::INK_BODY)
-                                    };
-                                    ui.add(Label::new(text).truncate().selectable(false));
-                                });
-                            });
-                        });
-                    });
-                    response
-                },
-            )
-            .inner
-        })
-        .inner;
-    row.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::ListItem,
-            true,
-            selected,
-            format!("Snapshot {}", snapshot.name),
-        )
-    });
-    drag::pick_up(
-        &row,
-        CarriedSnapshot {
-            id: snapshot.id,
-            name: snapshot.name.clone(),
-        },
-    );
-    if row.dragged() {
-        drag::paint_lifted(ui, row.rect, f32::from(theme::RADIUS_ROW));
-    }
-    if row.clicked() {
-        state.selected_snapshot = Some(snapshot.id);
-    }
-    if row.double_clicked() {
-        actions.push(Action::RecallSnapshot(snapshot.id));
-    }
-    let rect = row.rect;
-    row.on_hover_text("Press to select, twice to recall · drag to move")
-        .context_menu(|ui| snapshot_menu(ui, info, snapshot, place, state, actions));
-    rect
 }
 
 /// What a filter leaves alone, in a sentence.
@@ -1081,109 +253,1422 @@ pub fn recall_mode_label(mode: RecallMode) -> &'static str {
     }
 }
 
-fn snapshot_menu(
-    ui: &mut Ui,
-    info: &ShowInfo<'_>,
-    snapshot: &Snapshot,
-    place: Placement,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    if ui.button("Recall").clicked() {
-        actions.push(Action::RecallSnapshot(snapshot.id));
-        ui.close();
+/// The name Store gives a new snapshot: what was typed, or else the next
+/// number.
+pub fn new_snapshot_name(typed: &str, count: usize) -> String {
+    let name = typed.trim();
+    if name.is_empty() {
+        format!("Snapshot {}", count + 1)
+    } else {
+        name.to_string()
     }
-    if ui.button("Update with what is set now").clicked() {
-        actions.push(Action::UpdateSnapshot(snapshot.id));
-        ui.close();
+}
+
+/// Where the cue card is in the armed list: its name, and which step fired
+/// last of how many.
+pub fn cue_place(list: Option<&str>, last: Option<usize>, count: usize) -> Option<String> {
+    match (list, last) {
+        (Some(list), Some(index)) => Some(format!("{list} · {} of {count}", index + 1)),
+        (Some(list), None) => Some(list.to_string()),
+        (None, _) => None,
     }
-    if ui.button("Rename").clicked() {
-        state.renaming_snapshot = Some((snapshot.id, snapshot.name.clone()));
-        ui.close();
+}
+
+// --- pieces the plugin list shares --------------------------------------------
+
+/// The heading of a card: its name, a quiet note at the right, and the
+/// button of its menu.
+pub(crate) fn card_heading(name: &str, note: Option<String>, menu: impl IntoElement) -> Div {
+    kit::row()
+        .flex_none()
+        .h(px(HEADING))
+        .gap(px(6.0))
+        .child(kit::caption(name).flex_none())
+        .child(kit::fill())
+        .when_some(note, |this, note| {
+            this.child(one_line(kit::hint(note)).flex_shrink(1.0))
+        })
+        .child(menu)
+}
+
+/// A text field as the design draws one: a pill of glass, a fingertip
+/// high, ringed while it has the keyboard.
+pub(crate) fn pill_input(input: Input) -> Input {
+    // `Input::h` sizes a field of several lines; a one-line field is held
+    // to its height from below.
+    input
+        .min_h(px(theme::CONTROL_HEIGHT))
+        .px(px(14.0))
+        .rounded_full()
+        .bg(theme::ROW)
+        .border_color(theme::with_alpha(theme::RING, 0.0))
+}
+
+/// A piece of text kept to one line, cut short with an ellipsis.
+pub(crate) fn one_line(text: Div) -> Div {
+    text.min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+}
+
+/// A menu item that says more about itself under the pointer, or why it
+/// cannot be chosen.
+pub(crate) fn hinted_item(
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+) -> PopupMenuItem {
+    let label: SharedString = label.into();
+    let hint: SharedString = hint.into();
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .id(ElementId::Name(label.clone()))
+            .flex_1()
+            .child(label.clone())
+            .tooltip(kit::tooltip_text(hint.clone()))
+    })
+}
+
+/// A few quiet words in a menu, explaining what is around them.
+pub(crate) fn menu_note(text: impl Into<SharedString>) -> PopupMenuItem {
+    let text: SharedString = text.into();
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .w(px(MENU_NOTE_WIDTH))
+            .pb(px(4.0))
+            .text_size(px(theme::SIZE_SMALL))
+            .text_color(theme::INK_FAINT)
+            .child(text.clone())
+    })
+    .disabled(true)
+}
+
+/// What a group of choices in a menu is about, in small capitals.
+fn menu_caption(text: &'static str) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, _| kit::caption(text).pt(px(4.0))).disabled(true)
+}
+
+/// How wide the explanations in a menu are, which makes the menu as wide.
+const MENU_NOTE_WIDTH: f32 = 280.0;
+
+/// A control inside a row that keeps its presses to itself: the row under
+/// it neither selects nor starts a drag.
+fn own_presses(control: impl IntoElement) -> Div {
+    div()
+        .flex_none()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(control)
+}
+
+/// The MIDI learn items of a menu.
+fn learn_items(
+    mut menu: PopupMenu,
+    act: &Act,
+    targets: &[(&'static str, ControlTarget)],
+) -> PopupMenu {
+    for (label, target) in targets {
+        let target = *target;
+        menu = menu
+            .item(PopupMenuItem::new(*label).on_click(act.click(move || Action::Learn(target))));
     }
-    if ui
-        .button("Recall filter…")
-        .on_hover_text(filter_summary(&snapshot.filter))
-        .clicked()
-    {
-        state.snapshot_filter = Some(FilterTarget::Snapshot(snapshot.id));
-        ui.close();
-    }
-    ui.separator();
-    if ui
-        .add_enabled(place.index > 0, Button::new("Move up"))
-        .clicked()
-    {
-        actions.push(Action::MoveSnapshot(
-            snapshot.id,
-            place.folder,
-            place.index - 1,
-        ));
-        ui.close();
-    }
-    if ui
-        .add_enabled(place.index + 1 < place.len, Button::new("Move down"))
-        .clicked()
-    {
-        actions.push(Action::MoveSnapshot(
-            snapshot.id,
-            place.folder,
-            place.index + 1,
-        ));
-        ui.close();
-    }
-    ui.menu_button("Move to folder", |ui| {
-        kit::menu_spacing(ui);
-        if ui
-            .add_enabled(place.folder.is_some(), Button::new("Out of folders"))
-            .clicked()
-        {
-            // Just after the folder it was in.
-            let at = info
-                .items
-                .iter()
-                .position(
-                    |item| matches!(item, SnapshotItem::Folder(id, _) if Some(*id) == place.folder),
-                )
-                .map_or(info.items.len(), |i| i + 1);
-            actions.push(Action::MoveSnapshot(snapshot.id, None, at));
-            ui.close();
-        }
-        for folder in info.folders {
-            if ui
-                .add_enabled(place.folder != Some(folder.id), Button::new(&folder.name))
-                .clicked()
-            {
-                actions.push(Action::MoveSnapshot(
-                    snapshot.id,
-                    Some(folder.id),
-                    usize::MAX,
-                ));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui.button("New folder").clicked() {
-            actions.push(Action::AddSnapshotFolder(Some(snapshot.id)));
-            ui.close();
+    menu
+}
+
+// --- the column -----------------------------------------------------------------
+
+/// Heights measured while the column was last drawn: the column's, and
+/// what the cue card really took.
+#[derive(Clone, Default)]
+struct Measured {
+    column: Rc<Cell<f32>>,
+    cues: Rc<Cell<f32>>,
+}
+
+/// An invisible layer over its parent (which must be `relative`) that
+/// notes the parent's height each time it is drawn.
+fn measure(height: Rc<Cell<f32>>) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| height.set(bounds.size.height.as_f32()),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// The show panel: the cue list and the snapshots.
+pub fn show_panel(info: &ShowInfo<'_>, state: &mut UiState, f: &mut Frame) -> AnyElement {
+    let measured = f
+        .window
+        .use_keyed_state("show-column-heights", f.cx, |_, _| Measured::default())
+        .read(f.cx)
+        .clone();
+    let total = measured.column.get();
+    let (cues_height, _) = share_height(total, info.cues.len(), theme::GAP);
+    // The cue card can come out taller than planned (its empty state is a
+    // few lines of text): the snapshots get what it actually leaves, so
+    // their controls stay in view.
+    let snapshots_height = snapshots_share(total, measured.cues.get(), theme::GAP);
+
+    let cues = cues_card(info, f).flex_none().map(|card| {
+        if info.cues.is_empty() {
+            card.min_h(px(CUES_MIN))
+        } else {
+            card.h(px(cues_height))
         }
     });
-    ui.separator();
-    if ui.button("Add to cue list").clicked() {
-        actions.push(Action::AddCue(snapshot.name.clone(), Some(snapshot.id)));
-        ui.close();
+    let snapshots = snapshots_card(info, state, f)
+        .flex_none()
+        .h(px(snapshots_height));
+
+    let cues_used = measured.cues.clone();
+    div()
+        .relative()
+        .size_full()
+        .child(measure(measured.column.clone()))
+        .child(
+            kit::column()
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(card) = children.first() {
+                        cues_used.set(card.size.height.as_f32());
+                    }
+                })
+                .id("show-column")
+                .size_full()
+                .overflow_y_scrollbar()
+                .gap(px(theme::GAP))
+                .child(cues)
+                .child(snapshots),
+        )
+        .into_any_element()
+}
+
+/// What the cue card says when the armed list has no cues.
+const NO_CUES: &str = "Add a snapshot to the cue list from its menu, or build cues in Cue \
+                       lists (the menu above).";
+
+/// What the snapshot list says when there are none.
+const NO_SNAPSHOTS: &str = "A snapshot stores every plugin's settings with the gains, mutes, \
+                            bypasses, routing and tempo. Set things up, name it below and \
+                            press Store.";
+
+// --- cues -----------------------------------------------------------------------
+
+fn cues_card(info: &ShowInfo<'_>, f: &mut Frame) -> Div {
+    let index_of = |id: Option<CueId>| id.and_then(|id| info.cues.iter().position(|c| c.id == id));
+    let next = index_of(info.next_cue);
+    let last = index_of(info.last_cue);
+    let place = cue_place(info.cue_list, last, info.cues.len());
+
+    let act = f.act.clone();
+    let has_cues = !info.cues.is_empty();
+    let menu = kit::IconButton::new("cue-list-menu", Glyph::More, "Cue list actions")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+            let learn = act.clone();
+            menu.item(
+                PopupMenuItem::new("Cue lists…").on_click(act.click(|| Action::ShowCueLists(None))),
+            )
+            .item(
+                PopupMenuItem::new("Go to top")
+                    .disabled(!has_cues)
+                    .on_click(act.click(|| Action::GoToTop)),
+            )
+            .item(
+                hinted_item(
+                    "Stop all cues",
+                    "Stop every wait and fade the cues have going, where it is",
+                )
+                .on_click(act.click(|| Action::StopAllCues)),
+            )
+            .separator()
+            .submenu("MIDI learn", window, cx, move |menu, _, _| {
+                learn_items(
+                    menu,
+                    &learn,
+                    &[
+                        ("GO", ControlTarget::NextCue),
+                        ("Back", ControlTarget::PreviousCue),
+                        ("Step up", ControlTarget::CueStepUp),
+                        ("Step down", ControlTarget::CueStepDown),
+                        ("Go to top", ControlTarget::CueGoToTop),
+                        ("Stop all cues", ControlTarget::StopAllCues),
+                    ],
+                )
+            })
+        });
+
+    // The one lit control on screen. It says what it is about to do.
+    let go = go_button(
+        next.map(|index| info.cues[index].title.clone()),
+        match (next, info.cues.is_empty()) {
+            (Some(_), _) => "Fire the next cue (⌥↩)",
+            (None, true) => "There are no cues to fire yet",
+            (None, false) => "The last cue has fired",
+        },
+        &f.act,
+    );
+    let back = Pill::new("cue-back", "Back")
+        .height(GO_HEIGHT)
+        .min_width(76.0)
+        .enabled(last.is_some_and(|index| index > 0))
+        .tooltip("Fire the cue before the one fired last (⌥←)")
+        .on_click(f.click(|| Action::PreviousCue));
+
+    let rows =
+        kit::column()
+            .id("cues")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .gap(px(ROW_GAP))
+            .when(info.cues.is_empty(), |this| {
+                this.child(kit::empty_state("No cues yet", NO_CUES))
+            })
+            .children(info.cues.iter().enumerate().map(|(index, cue)| {
+                cue_row(cue, last == Some(index), next == Some(index), &f.act)
+            }));
+
+    kit::card()
+        .gap(px(theme::TOUCH_GAP))
+        .child(card_heading("Cues", place, menu))
+        .child(
+            kit::row()
+                .flex_none()
+                .gap(px(theme::TOUCH_GAP))
+                .child(go)
+                .child(back),
+        )
+        .child(rows)
+}
+
+/// GO: the largest thing on screen that is pressed, lit green while there
+/// is a cue for it to fire, and saying which.
+fn go_button(detail: Option<String>, hint: &'static str, act: &Act) -> impl IntoElement {
+    let enabled = detail.is_some();
+    let (fill, ink) = if enabled {
+        (theme::SIGNAL, theme::SIGNAL_INK)
+    } else {
+        (theme::ROW, theme::INK_FAINT)
+    };
+    let act = act.clone();
+    kit::row()
+        .id("cue-go")
+        .flex_1()
+        .min_w_0()
+        .h(px(GO_HEIGHT))
+        .px(px(16.0))
+        .gap(px(10.0))
+        .justify_center()
+        .rounded(px(GO_HEIGHT / 2.0))
+        .bg(fill)
+        .text_color(ink)
+        .whitespace_nowrap()
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(18.0))
+                .font_weight(theme::SEMIBOLD)
+                .child("GO"),
+        )
+        .when_some(detail, |this, detail| {
+            this.child(one_line(
+                div().text_size(px(theme::SIZE_BODY)).child(detail),
+            ))
+        })
+        .tooltip(kit::tooltip_text(hint))
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .active(|s| s.opacity(0.85))
+                .on_click(move |_, _, cx| act.send(cx, Action::NextCue))
+        })
+}
+
+fn cue_row(cue: &ShowCue, is_last: bool, is_next: bool, act: &Act) -> impl IntoElement {
+    let id = cue.id;
+    // Lit: fired last. A ring: GO fires it next. Pulsing: running.
+    let light = if cue.running {
+        Some(Led::Pending)
+    } else if is_last {
+        Some(Led::On)
+    } else if is_next {
+        Some(Led::Off)
+    } else {
+        None
+    };
+    let light = match light {
+        Some(light) => div()
+            .id(("cue-light", id.0))
+            .w(px(14.0))
+            .flex_none()
+            .flex()
+            .justify_center()
+            .child(kit::led(light))
+            .tooltip(kit::tooltip_text(match light {
+                Led::Pending => "Running: waiting or fading",
+                Led::On => "The cue fired last",
+                _ => "GO fires this cue next",
+            }))
+            .into_any_element(),
+        None => div().w(px(14.0)).flex_none().into_any_element(),
+    };
+
+    let menu_act = act.clone();
+    let menu = kit::IconButton::new(("cue-menu", id.0), Glyph::More, "Cue actions")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let act = &menu_act;
+            menu.item(PopupMenuItem::new("Fire now").on_click(act.click(move || Action::GoCue(id))))
+                .item(
+                    PopupMenuItem::new("Set as next")
+                        .disabled(is_next)
+                        .on_click(act.click(move || Action::SetNextCue(id))),
+                )
+                .item(
+                    PopupMenuItem::new("Edit…")
+                        .on_click(act.click(move || Action::ShowCueLists(Some(id)))),
+                )
+                .item(
+                    PopupMenuItem::new("MIDI learn: fire").on_click(
+                        act.click(move || Action::Learn(ControlTarget::GoCue { cue: id })),
+                    ),
+                )
+        });
+
+    let fire = act.clone();
+    let title = div()
+        .id(("cue-title", id.0))
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .text_color(if is_last { theme::INK } else { theme::INK_SOFT })
+        .when(is_last, |this| this.font_weight(theme::MEDIUM))
+        .child(kit::line(cue.title.clone()))
+        .tooltip(kit::tooltip_text(format!(
+            "{} · Fire now is in the menu",
+            cue.detail
+        )))
+        .on_click(move |event, _, cx| {
+            if event.click_count() >= 2 {
+                fire.send(cx, Action::GoCue(id));
+            }
+        });
+
+    kit::row_frame(is_last, !is_last)
+        .flex_none()
+        .h(px(ROW))
+        .gap(px(4.0))
+        .pl(px(8.0 + 12.0 * cue.depth.min(4) as f32))
+        .pr(px(0.0))
+        // The cue fired last is lifted, not ringed: the ring is for what
+        // is selected.
+        .border_color(theme::with_alpha(theme::RING, 0.0))
+        .child(light)
+        .child(title)
+        .child(own_presses(menu))
+}
+
+// --- snapshots ------------------------------------------------------------------
+
+fn snapshots_card(info: &ShowInfo<'_>, state: &mut UiState, f: &mut Frame) -> Div {
+    let snapshots = info.snapshots;
+    if state
+        .selected_snapshot
+        .is_some_and(|id| !snapshots.iter().any(|s| s.id == id))
+    {
+        state.selected_snapshot = None;
     }
-    if ui.button("MIDI learn: recall").clicked() {
-        actions.push(Action::Learn(ControlTarget::RecallSnapshot {
-            snapshot: snapshot.id,
-        }));
-        ui.close();
+
+    // How a recall is done is set once and then left alone: it is said in
+    // the heading and changed from its menu.
+    let settings = Settings {
+        mode: info.recall_mode,
+        options: info.options,
+        act: f.act.clone(),
+    };
+    let menu = kit::IconButton::new("snapshot-settings", Glyph::More, "Snapshot settings")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+            settings.menu(menu, window, cx)
+        });
+
+    let list = snapshot_list(info, state, f);
+    let recall = recall_controls(info, state, f);
+
+    let count = snapshots.len();
+    let name = kit::text_field(
+        f,
+        "new-snapshot-name",
+        &state.new_snapshot_name,
+        "Name for a new snapshot",
+        |state, text| state.new_snapshot_name = text,
+    )
+    .on_enter(f, move |state, actions, _| store(state, actions, count));
+    let store_row = kit::row()
+        .flex_none()
+        .h(px(theme::TOUCH))
+        .gap(px(theme::TOUCH_GAP))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(pill_input(name.element(f.cx))),
+        )
+        .child(
+            Pill::new("snapshot-store", "Store")
+                .min_width(76.0)
+                .tooltip("Store what is set now as a new snapshot")
+                .on_click(f.click_with(move |state, actions| store(state, actions, count))),
+        );
+
+    kit::card()
+        .gap(px(theme::TOUCH_GAP))
+        .child(card_heading(
+            "Snapshots",
+            Some(recall_mode_label(info.recall_mode).to_string()),
+            menu,
+        ))
+        .child(list)
+        .child(recall)
+        .child(store_row)
+}
+
+/// Store what is set now as a new snapshot, under the name typed.
+fn store(state: &mut UiState, actions: &mut Vec<Action>, count: usize) {
+    actions.push(Action::CaptureSnapshot(new_snapshot_name(
+        &state.new_snapshot_name,
+        count,
+    )));
+    state.new_snapshot_name.clear();
+}
+
+/// Previous, Recall, Update, Next.
+fn recall_controls(info: &ShowInfo<'_>, state: &UiState, f: &Frame) -> Div {
+    let selected = state.selected_snapshot;
+    let at = info
+        .last_recalled
+        .and_then(|id| info.snapshots.iter().position(|s| s.id == id));
+    // The selected snapshot, or else the one recalled last.
+    let to_update = selected.or(info.last_recalled);
+    let update_hint = match (selected, info.last_recalled) {
+        (Some(_), _) => "Overwrite the selected snapshot with what is set now",
+        (None, Some(_)) => "Overwrite the snapshot recalled last with what is set now (⌘U)",
+        (None, None) => "Select a snapshot to overwrite it with what is set now",
+    };
+    let has_next = match at {
+        Some(i) => i + 1 < info.snapshots.len(),
+        None => !info.snapshots.is_empty(),
+    };
+    let wide = |pill: Pill| div().flex_1().min_w_0().child(pill.w_full());
+    kit::row()
+        .flex_none()
+        .h(px(theme::TOUCH))
+        .gap(px(theme::TOUCH_GAP))
+        .child(
+            kit::IconButton::new(
+                "snapshot-previous",
+                Glyph::Left,
+                "Recall the snapshot before (⌘[)",
+            )
+            .enabled(at.is_some_and(|i| i > 0))
+            .on_click(f.click(|| Action::RecallPreviousSnapshot)),
+        )
+        .child(wide(
+            Pill::new("snapshot-recall", "Recall")
+                .enabled(selected.is_some())
+                .tooltip("Apply the selected snapshot, as its filter says")
+                .when_some(selected, |pill, id| {
+                    pill.on_click(f.click(move || Action::RecallSnapshot(id)))
+                }),
+        ))
+        .child(wide(
+            Pill::new("snapshot-update", "Update")
+                .enabled(to_update.is_some())
+                .tooltip(update_hint)
+                .when_some(to_update, |pill, id| {
+                    pill.on_click(f.click(move || Action::UpdateSnapshot(id)))
+                }),
+        ))
+        .child(
+            kit::IconButton::new(
+                "snapshot-next",
+                Glyph::Right,
+                "Recall the snapshot after (⌘])",
+            )
+            .enabled(has_next)
+            .on_click(f.click(|| Action::RecallNextSnapshot)),
+        )
+}
+
+/// What the settings menu needs, kept for when it opens.
+struct Settings {
+    mode: RecallMode,
+    options: SnapshotOptions,
+    act: Act,
+}
+
+impl Settings {
+    fn menu(&self, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+        let act = &self.act;
+        let mut menu = menu
+            .max_w(px(MENU_NOTE_WIDTH + 40.0))
+            .item(menu_caption("A recall restores"));
+        for (mode, explanation) in [
+            (
+                RecallMode::Parameters,
+                "Fast and glitch-free. Use this during a show.",
+            ),
+            (
+                RecallMode::FullState,
+                "Covers more, but a plugin may interrupt audio while it reloads.",
+            ),
+        ] {
+            menu = menu
+                .item(
+                    hinted_item(recall_mode_label(mode), explanation)
+                        .checked(self.mode == mode)
+                        .on_click(act.click(move || Action::SetRecallMode(mode))),
+                )
+                .item(menu_note(explanation));
+        }
+        let options = self.options;
+        let later = act.clone();
+        let learn = act.clone();
+        menu.separator()
+            .item(
+                hinted_item(
+                    "Default filter…",
+                    "What new snapshots recall, and leave alone",
+                )
+                .on_click(
+                    act.click_with(|state, _| state.snapshot_filter = Some(FilterTarget::Default)),
+                ),
+            )
+            .submenu("Plugins added later", window, cx, move |menu, _, _| {
+                plugins_added_later(menu, options, &later)
+            })
+            .item(
+                PopupMenuItem::new("New folder")
+                    .on_click(act.click(|| Action::AddSnapshotFolder(None))),
+            )
+            .separator()
+            .submenu("MIDI learn", window, cx, move |menu, _, _| {
+                learn_items(
+                    menu,
+                    &learn,
+                    &[
+                        ("Next snapshot", ControlTarget::NextSnapshot),
+                        ("Previous snapshot", ControlTarget::PreviousSnapshot),
+                        ("Update the last recalled", ControlTarget::UpdateSnapshot),
+                    ],
+                )
+            })
     }
-    ui.separator();
-    if ui.button("Delete…").clicked() {
-        actions.push(Action::DeleteSnapshot(snapshot.id));
-        ui.close();
+}
+
+/// What snapshots do with plugins added after they were taken.
+fn plugins_added_later(menu: PopupMenu, options: SnapshotOptions, act: &Act) -> PopupMenu {
+    let mut menu = menu
+        .max_w(px(MENU_NOTE_WIDTH + 40.0))
+        .item(menu_caption("Recalling a snapshot taken before them"));
+    for (choice, label) in [
+        (UnknownPlugins::Leave, "Leaves them as they are"),
+        (UnknownPlugins::Bypass, "Bypasses them"),
+    ] {
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .checked(options.unknown_plugins == choice)
+                .on_click(act.click(move || {
+                    Action::SetSnapshotOptions(SnapshotOptions {
+                        unknown_plugins: choice,
+                        ..options
+                    })
+                })),
+        );
     }
+    menu = menu
+        .item(menu_note(
+            "Bypassing them gives the signal path the snapshot was taken with.",
+        ))
+        .separator()
+        .item(menu_caption("In the snapshots there are, a new plugin is"));
+    for (choice, label) in [
+        (NewPluginFilter::Recalled, "Recalled"),
+        (NewPluginFilter::Filtered, "Left out"),
+        (NewPluginFilter::SameAsChain, "Left out where its chain is"),
+    ] {
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .checked(options.new_plugins == choice)
+                .on_click(act.click(move || {
+                    Action::SetSnapshotOptions(SnapshotOptions {
+                        new_plugins: choice,
+                        ..options
+                    })
+                })),
+        );
+    }
+    menu
+}
+
+// --- the snapshot list ----------------------------------------------------------
+
+/// What the list keeps between frames while a snapshot is carried: which
+/// one, and the focus that lets Escape put it back.
+struct Carrying {
+    snapshot: Option<SnapshotId>,
+    focus: FocusHandle,
+}
+
+/// What every line of the list shares while it is built.
+struct ListCtx {
+    act: Act,
+    lines: Rc<Vec<Line>>,
+    top_len: usize,
+    /// Where the list shows its lines, set as a drag moves; a line hidden
+    /// by scrolling is not a place to drop.
+    viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
+    carrying: Entity<Carrying>,
+    carried: Option<SnapshotId>,
+    drop: Option<SnapshotDrop>,
+}
+
+impl ListCtx {
+    /// Where letting go over line `index` puts the snapshot carried, given
+    /// the line's bounds and the pointer.
+    fn listen_for_drops<E: InteractiveElement>(&self, element: E, index: usize) -> E {
+        let lines = self.lines.clone();
+        let top_len = self.top_len;
+        let viewport = self.viewport.clone();
+        let act = self.act.clone();
+        element.on_drag_move::<CarriedSnapshot>(move |event, _, cx| {
+            let pointer = event.event.position;
+            let bounds = event.bounds;
+            if !viewport.get().is_some_and(|view| view.contains(&pointer)) {
+                return;
+            }
+            // Each line takes the half of the gaps next to it; the last
+            // also a row's height below it, which is the end of the list.
+            let half_gap = px(ROW_GAP / 2.0);
+            let below = if index + 1 == lines.len() {
+                px(ROW)
+            } else {
+                half_gap
+            };
+            if pointer.y < bounds.top() - half_gap || pointer.y >= bounds.bottom() + below {
+                return;
+            }
+            let line = lines[index];
+            let inner = pointer.y > bounds.top() + px(8.0) && pointer.y < bounds.bottom() - px(8.0);
+            let target = match line.onto() {
+                Some(onto) if inner => onto,
+                _ => drop_beside(&lines, top_len, index, pointer.y >= bounds.center().y),
+            };
+            act.state(cx, move |state| state.snapshot_drop = Some(target));
+        })
+    }
+
+    /// The bar on line `index` that shows where the snapshot would land:
+    /// above it, or below it if it is the last line and the snapshot would
+    /// go at the end.
+    fn bar(&self, index: usize) -> Option<Div> {
+        let target = self.drop?;
+        if self.lines.iter().any(|line| line.onto() == Some(target)) {
+            return None;
+        }
+        let offset = px(-(ROW_GAP / 2.0) - 1.5);
+        let bar = || {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .child(drag::drop_bar(false, false))
+        };
+        match bar_above(&self.lines, target) {
+            Some(above) if above == index => Some(bar().top(offset)),
+            None if index + 1 == self.lines.len() => Some(bar().bottom(offset)),
+            _ => None,
+        }
+    }
+}
+
+fn snapshot_list(info: &ShowInfo<'_>, state: &mut UiState, f: &mut Frame) -> impl IntoElement {
+    let carrying = f
+        .window
+        .use_keyed_state("snapshot-carrying", f.cx, |_, cx| Carrying {
+            snapshot: None,
+            focus: cx.focus_handle(),
+        });
+    let dragging = f.cx.has_active_drag();
+    let focus = carrying.read(f.cx).focus.clone();
+    if !dragging {
+        state.snapshot_drop = None;
+        if carrying.read(f.cx).snapshot.is_some() {
+            carrying.update(f.cx, |carrying, _| carrying.snapshot = None);
+        }
+    }
+
+    // The lines as drawn, for working out where a drag lands.
+    let number = |id: SnapshotId| info.snapshots.iter().position(|s| s.id == id);
+    let mut entries: Vec<(Line, Entry<'_>)> = Vec::new();
+    let top_len = info.items.len();
+    for (index, item) in info.items.iter().enumerate() {
+        match item {
+            SnapshotItem::Snapshot(id) => {
+                let (Some(n), Some(snapshot)) = (number(*id), info.snapshot(*id)) else {
+                    continue;
+                };
+                let place = Placement {
+                    folder: None,
+                    index,
+                    len: top_len,
+                };
+                entries.push((Line::Top(index), Entry::Snapshot(n, snapshot, place)));
+            }
+            SnapshotItem::Folder(folder_id, members) => {
+                let Some(folder) = info.folders.iter().find(|f| f.id == *folder_id) else {
+                    continue;
+                };
+                let place = Placement {
+                    folder: None,
+                    index,
+                    len: top_len,
+                };
+                entries.push((
+                    Line::Folder(folder.id, members.len(), index),
+                    Entry::Folder(folder, members.len(), place),
+                ));
+                if folder.collapsed {
+                    continue;
+                }
+                for (m, id) in members.iter().enumerate() {
+                    let (Some(n), Some(snapshot)) = (number(*id), info.snapshot(*id)) else {
+                        continue;
+                    };
+                    let place = Placement {
+                        folder: Some(folder.id),
+                        index: m,
+                        len: members.len(),
+                    };
+                    entries.push((
+                        Line::Member(folder.id, m),
+                        Entry::Snapshot(n, snapshot, place),
+                    ));
+                }
+            }
+        }
+    }
+
+    let ctx = ListCtx {
+        act: f.act.clone(),
+        lines: Rc::new(entries.iter().map(|(line, _)| *line).collect()),
+        top_len,
+        viewport: Rc::default(),
+        carrying: carrying.clone(),
+        carried: carrying.read(f.cx).snapshot.filter(|_| dragging),
+        drop: state.snapshot_drop.filter(|_| dragging),
+    };
+    let rows: Vec<AnyElement> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, entry))| match entry {
+            Entry::Snapshot(n, snapshot, place) => {
+                snapshot_row(info, index, n, snapshot, place, state, f, &ctx)
+            }
+            Entry::Folder(folder, count, place) => {
+                folder_row(index, folder, count, place, state, f, &ctx)
+            }
+        })
+        .collect();
+
+    let viewport = ctx.viewport.clone();
+    let outside = f.act.clone();
+    let dropped = f.act.clone();
+    let escape = f.act.clone();
+    let items: Rc<Vec<SnapshotItem>> = Rc::new(info.items.to_vec());
+    // While a snapshot is carried the keyboard goes to this, so that Escape
+    // can put it back. It has no size, so a press on the list never gives
+    // it the keyboard (Space would then no longer play).
+    let blur_on_drop = carrying.clone();
+    let keyboard = div()
+        .absolute()
+        .size_0()
+        .track_focus(&focus)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" && cx.has_active_drag() {
+                cx.stop_active_drag(window);
+                escape.state(cx, |state| state.snapshot_drop = None);
+                window.blur(cx);
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+            if focus_is(&carrying, window, cx) {
+                window.blur(cx);
+            }
+        });
+    kit::column()
+        .id("snapshots")
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .gap(px(ROW_GAP))
+        // Room for the bar above the first line and below the last.
+        .py(px(ROW_GAP))
+        .child(keyboard)
+        .when(
+            info.snapshots.is_empty() && info.folders.is_empty(),
+            |this| this.child(kit::empty_state("No snapshots yet", NO_SNAPSHOTS)),
+        )
+        .children(rows)
+        // Away from the lines, letting go puts it nowhere: the lines under
+        // the pointer say otherwise as the drag moves.
+        .on_drag_move::<CarriedSnapshot>(move |event, _, cx| {
+            viewport.set(Some(event.bounds));
+            outside.state(cx, |state| state.snapshot_drop = None);
+        })
+        .on_drop(move |carried: &CarriedSnapshot, window, cx| {
+            let carried = carried.clone();
+            let items = items.clone();
+            dropped.update(cx, move |state, actions| {
+                if let Some(target) = state.snapshot_drop.take() {
+                    actions.extend(drop_action(&items, &carried, target));
+                }
+            });
+            if focus_is(&blur_on_drop, window, cx) {
+                window.blur(cx);
+            }
+        })
+}
+
+/// Whether the list holds the keyboard (it does while a snapshot is
+/// carried, for Escape).
+fn focus_is(carrying: &Entity<Carrying>, window: &Window, cx: &Gpui) -> bool {
+    carrying.read(cx).focus.is_focused(window)
+}
+
+/// A line of the list, before it is drawn.
+enum Entry<'a> {
+    Snapshot(usize, &'a Snapshot, Placement),
+    Folder(&'a SnapshotFolder, usize, Placement),
+}
+
+/// What a rename in place commits to.
+#[derive(Clone, Copy)]
+enum Renaming {
+    Snapshot,
+    Folder,
+}
+
+impl Renaming {
+    fn set_text(self, state: &mut UiState, typed: String) {
+        match self {
+            Renaming::Snapshot => {
+                if let Some((_, text)) = state.renaming_snapshot.as_mut() {
+                    *text = typed;
+                }
+            }
+            Renaming::Folder => {
+                if let Some((_, text)) = state.renaming_folder.as_mut() {
+                    *text = typed;
+                }
+            }
+        }
+    }
+
+    /// Finish: the new name, unless nothing is typed.
+    fn commit(self, state: &mut UiState, actions: &mut Vec<Action>) {
+        match self {
+            Renaming::Snapshot => {
+                if let Some((id, text)) = state.renaming_snapshot.take() {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        actions.push(Action::RenameSnapshot(id, text));
+                    }
+                }
+            }
+            Renaming::Folder => {
+                if let Some((id, text)) = state.renaming_folder.take() {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        actions.push(Action::RenameSnapshotFolder(id, text));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop without renaming.
+    fn cancel(self, state: &mut UiState) {
+        match self {
+            Renaming::Snapshot => state.renaming_snapshot = None,
+            Renaming::Folder => state.renaming_folder = None,
+        }
+    }
+}
+
+/// A field for renaming in place: it takes the keyboard when it appears;
+/// Return or clicking elsewhere renames, Escape leaves the name as it was.
+struct RenameField {
+    input: Entity<InputState>,
+    focused: bool,
+    _subscription: Subscription,
+}
+
+fn rename_field(
+    f: &mut Frame,
+    id: impl Into<ElementId>,
+    text: &str,
+    placeholder: &'static str,
+    renaming: Renaming,
+) -> AnyElement {
+    let act = f.act.clone();
+    let initial: SharedString = text.to_string().into();
+    let field = f.window.use_keyed_state(id, f.cx, move |window, cx| {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(initial)
+        });
+        let subscription = cx.subscribe(
+            &input,
+            move |_: &mut RenameField, input, event: &InputEvent, cx| {
+                let typed = input.read(cx).value().to_string();
+                match event {
+                    InputEvent::Change => {
+                        act.state(cx, move |state| renaming.set_text(state, typed))
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        act.update(cx, move |state, actions| {
+                            renaming.set_text(state, typed);
+                            renaming.commit(state, actions);
+                        })
+                    }
+                    InputEvent::Focus => {}
+                }
+            },
+        );
+        RenameField {
+            input,
+            focused: false,
+            _subscription: subscription,
+        }
+    });
+    let input = field.read(f.cx).input.clone();
+    // A press anywhere else takes the keyboard from it.
+    f.text_field(&input);
+    if !field.read(f.cx).focused {
+        let window = &mut *f.window;
+        input.update(f.cx, |input, cx| input.focus(window, cx));
+        field.update(f.cx, |field, _| field.focused = true);
+    }
+    let cancel = f.act.clone();
+    let commit = f.act.clone();
+    div()
+        .flex_1()
+        .min_w_0()
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                cancel.state(cx, move |state| renaming.cancel(state));
+                cx.stop_propagation();
+            }
+        })
+        // A press anywhere else renames, as leaving the field does.
+        .on_mouse_down_out(move |_, _, cx| {
+            commit.update(cx, move |state, actions| renaming.commit(state, actions));
+        })
+        .child(pill_input(Input::new(&input)))
+        .into_any_element()
+}
+
+/// A folder's own line: open or closed, its name and how many snapshots it
+/// has, and its menu.
+fn folder_row(
+    index: usize,
+    folder: &SnapshotFolder,
+    count: usize,
+    place: Placement,
+    state: &UiState,
+    f: &mut Frame,
+    ctx: &ListCtx,
+) -> AnyElement {
+    let fid = folder.id;
+    if let Some((_, text)) = state.renaming_folder.as_ref().filter(|(id, _)| *id == fid) {
+        let text = text.clone();
+        let field = rename_field(
+            f,
+            ("rename-folder", fid.0),
+            &text,
+            "Folder name",
+            Renaming::Folder,
+        );
+        return ctx
+            .listen_for_drops(
+                div()
+                    .id(("snapshot-folder-line", fid.0))
+                    .relative()
+                    .flex_none(),
+                index,
+            )
+            .child(field)
+            .into_any_element();
+    }
+
+    let collapsed = folder.collapsed;
+    let (glyph, what) = if collapsed {
+        (Glyph::Right, "Open the folder")
+    } else {
+        (Glyph::Chevron, "Close the folder")
+    };
+    let toggle = kit::IconButton::new(("snapshot-folder-toggle", fid.0), glyph, what).on_click(
+        ctx.act
+            .click(move || Action::SetSnapshotFolderCollapsed(fid, !collapsed)),
+    );
+
+    let menu_act = ctx.act.clone();
+    let name = folder.name.clone();
+    let menu = kit::IconButton::new(
+        ("snapshot-folder-menu", fid.0),
+        Glyph::More,
+        "Folder actions",
+    )
+    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+        folder_menu(menu, fid, &name, collapsed, count, place, &menu_act)
+    });
+
+    let ringed = ctx
+        .drop
+        .is_some_and(|target| ctx.lines[index].onto() == Some(target));
+    let row = kit::row_frame(false, true)
+        .id(("snapshot-folder", fid.0))
+        .relative()
+        .flex_none()
+        .h(px(ROW))
+        .gap(px(4.0))
+        .pl(px(0.0))
+        .pr(px(0.0))
+        .cursor_pointer()
+        .when(ringed, |this| this.border_2().border_color(theme::INK))
+        .child(own_presses(toggle))
+        .child(one_line(kit::strong(folder.name.clone())).flex_1())
+        .child(
+            kit::hint(match count {
+                0 => "empty".to_string(),
+                1 => "1 snapshot".to_string(),
+                n => format!("{n} snapshots"),
+            })
+            .flex_none(),
+        )
+        .child(own_presses(menu))
+        .children(ctx.bar(index))
+        .tooltip(kit::tooltip_text(
+            "Press to open or close · drop a snapshot here to put it in",
+        ))
+        .on_click(
+            ctx.act
+                .click(move || Action::SetSnapshotFolderCollapsed(fid, !collapsed)),
+        );
+    ctx.listen_for_drops(row, index).into_any_element()
+}
+
+fn folder_menu(
+    menu: PopupMenu,
+    folder: SnapshotFolderId,
+    name: &str,
+    collapsed: bool,
+    count: usize,
+    place: Placement,
+    act: &Act,
+) -> PopupMenu {
+    let name = name.to_string();
+    // An empty folder is shown at the end, whatever its place.
+    let movable = count > 0;
+    menu.item(PopupMenuItem::new("Rename").on_click(
+        act.click_with(move |state, _| state.renaming_folder = Some((folder, name.clone()))),
+    ))
+    .item(
+        PopupMenuItem::new(if collapsed { "Open" } else { "Close" })
+            .on_click(act.click(move || Action::SetSnapshotFolderCollapsed(folder, !collapsed))),
+    )
+    .item(
+        PopupMenuItem::new("Move up")
+            .disabled(!(movable && place.index > 0))
+            .on_click(
+                act.click(move || {
+                    Action::MoveSnapshotFolder(folder, place.index.saturating_sub(1))
+                }),
+            ),
+    )
+    .item(
+        PopupMenuItem::new("Move down")
+            .disabled(!(movable && place.index + 1 < place.len))
+            .on_click(act.click(move || Action::MoveSnapshotFolder(folder, place.index + 1))),
+    )
+    .separator()
+    .item(
+        hinted_item("Remove folder", "Its snapshots stay, out of folders")
+            .on_click(act.click(move || Action::RemoveSnapshotFolder(folder))),
+    )
+}
+
+/// A snapshot's line: press to select it, twice to recall it, drag it to
+/// move it.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_row(
+    info: &ShowInfo<'_>,
+    index: usize,
+    number: usize,
+    snapshot: &Snapshot,
+    place: Placement,
+    state: &UiState,
+    f: &mut Frame,
+    ctx: &ListCtx,
+) -> AnyElement {
+    let id = snapshot.id;
+    let indent = if place.folder.is_some() { 20.0 } else { 0.0 };
+    let line = div()
+        .id(("snapshot-line", id.0))
+        .relative()
+        .flex_none()
+        .pl(px(indent))
+        .children(ctx.bar(index));
+    if let Some((_, text)) = state.renaming_snapshot.as_ref().filter(|(s, _)| *s == id) {
+        let text = text.clone();
+        let field = rename_field(
+            f,
+            ("rename-snapshot", id.0),
+            &text,
+            "Name",
+            Renaming::Snapshot,
+        );
+        return ctx
+            .listen_for_drops(line, index)
+            .child(field)
+            .into_any_element();
+    }
+
+    let selected = state.selected_snapshot == Some(id);
+    let recalled = info.last_recalled == Some(id);
+    let filtered = !snapshot.filter.is_empty();
+
+    let menu_act = ctx.act.clone();
+    let menu_data = SnapshotMenu {
+        id,
+        name: snapshot.name.clone(),
+        summary: filter_summary(&snapshot.filter),
+        place,
+        items: info.items.to_vec(),
+        folders: info
+            .folders
+            .iter()
+            .map(|folder| (folder.id, folder.name.clone()))
+            .collect(),
+    };
+    let menu = kit::IconButton::new(("snapshot-menu", id.0), Glyph::More, "Snapshot actions")
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+            menu_data.menu(menu, window, cx, &menu_act)
+        });
+
+    let light = if recalled {
+        div()
+            .id(("snapshot-recalled", id.0))
+            .w(px(14.0))
+            .flex_none()
+            .flex()
+            .justify_center()
+            .child(kit::led(Led::On))
+            .tooltip(kit::tooltip_text("Recalled last"))
+            .into_any_element()
+    } else {
+        div().w(px(14.0)).flex_none().into_any_element()
+    };
+
+    let filter_mark = filtered.then(|| {
+        own_presses(
+            div()
+                .id(("snapshot-filtered", id.0))
+                .px(px(4.0))
+                .cursor_pointer()
+                .child(kit::hint("Filtered"))
+                .tooltip(kit::tooltip_text(filter_summary(&snapshot.filter)))
+                .on_click(ctx.act.click_with(move |state, _| {
+                    state.snapshot_filter = Some(FilterTarget::Snapshot(id))
+                })),
+        )
+    });
+
+    let name = snapshot.name.clone();
+    let carrying = ctx.carrying.clone();
+    let focus = carrying.read(f.cx).focus.clone();
+    let choose = ctx.act.clone();
+    let row = kit::row_frame(selected, false)
+        .id(("snapshot", id.0))
+        .relative()
+        .h(px(ROW))
+        .gap(px(4.0))
+        .pl(px(8.0))
+        .pr(px(0.0))
+        .border_color(if selected {
+            theme::RING
+        } else {
+            theme::with_alpha(theme::RING, 0.0)
+        })
+        .cursor_pointer()
+        .child(light)
+        .child(
+            div()
+                .w(px(18.0))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .font_family(theme::MONO)
+                .text_size(px(theme::SIZE_SMALL))
+                .text_color(theme::INK_FAINT)
+                .child(format!("{}", number + 1)),
+        )
+        .child(
+            one_line(div().child(snapshot.name.clone()))
+                .flex_1()
+                .map(|this| {
+                    if selected || recalled {
+                        this.text_color(theme::INK).font_weight(theme::MEDIUM)
+                    } else {
+                        this.text_color(theme::INK_BODY)
+                    }
+                }),
+        )
+        .children(filter_mark)
+        .child(own_presses(menu))
+        .when(ctx.carried == Some(id), |this| {
+            this.child(drag::lifted_veil(theme::RADIUS_ROW))
+        })
+        .tooltip(kit::tooltip_text(
+            "Press to select, twice to recall · drag to move",
+        ))
+        .on_click(move |event, _, cx| {
+            let twice = event.click_count() >= 2;
+            choose.update(cx, move |state, actions| {
+                state.selected_snapshot = Some(id);
+                if twice {
+                    actions.push(Action::RecallSnapshot(id));
+                }
+            });
+        })
+        .on_drag(
+            CarriedSnapshot { id, name },
+            move |carried: &CarriedSnapshot, grab, window, cx| {
+                carrying.update(cx, |carrying, _| carrying.snapshot = Some(carried.id));
+                // The list takes the keyboard while it is carried, so that
+                // Escape can put it back.
+                window.focus(&focus, cx);
+                cx.new(|_| drag::Ghost::new(carried.name.clone()).grabbed_at(grab))
+            },
+        );
+    ctx.listen_for_drops(line, index)
+        .child(row)
+        .into_any_element()
+}
+
+/// What a snapshot's menu needs, kept for when it opens.
+struct SnapshotMenu {
+    id: SnapshotId,
+    name: String,
+    summary: String,
+    place: Placement,
+    items: Vec<SnapshotItem>,
+    folders: Vec<(SnapshotFolderId, String)>,
+}
+
+impl SnapshotMenu {
+    fn menu(
+        &self,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+        act: &Act,
+    ) -> PopupMenu {
+        let (id, place) = (self.id, self.place);
+        let name = self.name.clone();
+        let cue_name = self.name.clone();
+        let folders_act = act.clone();
+        let items = self.items.clone();
+        let folders = self.folders.clone();
+        menu.item(
+            PopupMenuItem::new("Recall").on_click(act.click(move || Action::RecallSnapshot(id))),
+        )
+        .item(
+            PopupMenuItem::new("Update with what is set now")
+                .on_click(act.click(move || Action::UpdateSnapshot(id))),
+        )
+        .item(PopupMenuItem::new("Rename").on_click(
+            act.click_with(move |state, _| state.renaming_snapshot = Some((id, name.clone()))),
+        ))
+        .item(
+            hinted_item("Recall filter…", self.summary.clone()).on_click(act.click_with(
+                move |state, _| state.snapshot_filter = Some(FilterTarget::Snapshot(id)),
+            )),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Move up")
+                .disabled(place.index == 0)
+                .on_click(act.click(move || {
+                    Action::MoveSnapshot(id, place.folder, place.index.saturating_sub(1))
+                })),
+        )
+        .item(
+            PopupMenuItem::new("Move down")
+                .disabled(place.index + 1 >= place.len)
+                .on_click(
+                    act.click(move || Action::MoveSnapshot(id, place.folder, place.index + 1)),
+                ),
+        )
+        .submenu("Move to folder", window, cx, move |menu, _, _| {
+            move_to_folder(menu, id, place, &items, &folders, &folders_act)
+        })
+        .separator()
+        .item(
+            PopupMenuItem::new("Add to cue list")
+                .on_click(act.click(move || Action::AddCue(cue_name.clone(), Some(id)))),
+        )
+        .item(PopupMenuItem::new("MIDI learn: recall").on_click(
+            act.click(move || Action::Learn(ControlTarget::RecallSnapshot { snapshot: id })),
+        ))
+        .separator()
+        .item(PopupMenuItem::new("Delete…").on_click(act.click(move || Action::DeleteSnapshot(id))))
+    }
+}
+
+/// Out of folders, into one of them, or into a new one.
+fn move_to_folder(
+    mut menu: PopupMenu,
+    id: SnapshotId,
+    place: Placement,
+    items: &[SnapshotItem],
+    folders: &[(SnapshotFolderId, String)],
+    act: &Act,
+) -> PopupMenu {
+    // Just after the folder it was in.
+    let at = items
+        .iter()
+        .position(|item| matches!(item, SnapshotItem::Folder(f, _) if Some(*f) == place.folder))
+        .map_or(items.len(), |i| i + 1);
+    menu = menu.item(
+        PopupMenuItem::new("Out of folders")
+            .disabled(place.folder.is_none())
+            .on_click(act.click(move || Action::MoveSnapshot(id, None, at))),
+    );
+    for (folder, name) in folders {
+        let folder = *folder;
+        menu = menu.item(
+            PopupMenuItem::new(name.clone())
+                .disabled(place.folder == Some(folder))
+                .on_click(act.click(move || Action::MoveSnapshot(id, Some(folder), usize::MAX))),
+        );
+    }
+    menu.separator().item(
+        PopupMenuItem::new("New folder")
+            .on_click(act.click(move || Action::AddSnapshotFolder(Some(id)))),
+    )
 }
 
 #[cfg(test)]
@@ -1254,27 +1739,76 @@ mod tests {
             _ => None,
         };
         // Just before or after itself: no move.
-        assert_eq!(moved(drop_action(&info, &carried(1), drop(None, 0))), None);
-        assert_eq!(moved(drop_action(&info, &carried(1), drop(None, 1))), None);
+        assert_eq!(
+            moved(drop_action(info.items, &carried(1), drop(None, 0))),
+            None
+        );
+        assert_eq!(
+            moved(drop_action(info.items, &carried(1), drop(None, 1))),
+            None
+        );
         // Below the second: second place once it is out.
         assert_eq!(
-            moved(drop_action(&info, &carried(1), drop(None, 2))),
+            moved(drop_action(info.items, &carried(1), drop(None, 2))),
             Some((1, None, 1))
         );
         // Onto the folder: at its end.
         assert_eq!(
-            moved(drop_action(&info, &carried(1), drop(Some(9), 1))),
+            moved(drop_action(info.items, &carried(1), drop(Some(9), 1))),
             Some((1, Some(9), 1))
         );
         // Out of the folder, to the top.
         assert_eq!(
-            moved(drop_action(&info, &carried(3), drop(None, 0))),
+            moved(drop_action(info.items, &carried(3), drop(None, 0))),
             Some((3, None, 0))
         );
         assert_eq!(
             filter_summary(&SnapshotFilter::default()),
             "Recalls everything it stores"
         );
+    }
+
+    #[test]
+    fn a_drag_lands_in_the_gap_nearest_the_pointer() {
+        let folder = SnapshotFolderId(9);
+        let drop = |folder: Option<SnapshotFolderId>, gap| SnapshotDrop { folder, gap };
+        // A snapshot, an open folder with two, and another snapshot.
+        let lines = [
+            Line::Top(0),
+            Line::Folder(folder, 2, 1),
+            Line::Member(folder, 0),
+            Line::Member(folder, 1),
+            Line::Top(2),
+        ];
+        // The upper half of the first line: before it.
+        assert_eq!(drop_beside(&lines, 3, 0, false), drop(None, 0));
+        // The lower half of the folder's line: before its first snapshot.
+        assert_eq!(drop_beside(&lines, 3, 1, true), drop(Some(folder), 0));
+        // The lower half of the folder's last snapshot: after the folder.
+        assert_eq!(drop_beside(&lines, 3, 3, true), drop(None, 2));
+        // The lower half of the last line: at the end of the list.
+        assert_eq!(drop_beside(&lines, 3, 4, true), drop(None, 3));
+        // Onto the folder's own line: at its end.
+        assert_eq!(lines[1].onto(), Some(drop(Some(folder), 2)));
+        assert_eq!(lines[0].onto(), None);
+        // The bar is above the line the snapshot would go before, or after
+        // the last line.
+        assert_eq!(bar_above(&lines, drop(Some(folder), 1)), Some(3));
+        assert_eq!(bar_above(&lines, drop(None, 2)), Some(4));
+        assert_eq!(bar_above(&lines, drop(None, 3)), None);
+    }
+
+    #[test]
+    fn new_names_and_the_place_in_the_cue_list_read_naturally() {
+        assert_eq!(new_snapshot_name("  Verse ", 3), "Verse");
+        assert_eq!(new_snapshot_name("   ", 3), "Snapshot 4");
+        assert_eq!(
+            cue_place(Some("Show"), Some(1), 3).as_deref(),
+            Some("Show · 2 of 3")
+        );
+        assert_eq!(cue_place(Some("Show"), None, 3).as_deref(), Some("Show"));
+        assert_eq!(cue_place(None, Some(1), 3), None);
+        assert_eq!(recall_mode_label(RecallMode::FullState), "Full state");
     }
 
     #[test]

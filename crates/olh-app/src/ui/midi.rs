@@ -5,16 +5,28 @@
 //! gets through; the one chosen is edited on the right. Every change is
 //! applied as it is made.
 
-use eframe::egui::{self, Align, Button, Label, Layout, RichText, ScrollArea, Sense, Ui, Window};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use olh_core::midi_route::{
     note_name, parse_note, Channels, Controllers, MessageKind, MidiDest, MidiRoute, MidiSource,
     ValueRange, MAX_TRANSPOSE,
 };
 use olh_core::session::MidiRouteId;
-use olh_core::{ControlTarget, SlotId};
+use olh_core::SlotId;
 
-use super::kit::{self, Icon, Kind, Led, Pill, Tone};
-use super::{theme, windows, Action, SlotView, UiState};
+use super::kit::{self, Glyph, Kind, Led, Pill, Tone};
+use super::transport::{live_field, typed_stepper};
+use super::{theme, windows, Action, UiState};
+
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, AnyElement, Div, ElementId, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled,
+};
+
+use crate::ui::act::Frame;
 
 /// What the window needs to know about a route.
 pub struct RouteView {
@@ -105,14 +117,134 @@ fn parse_number(text: &str) -> Option<i32> {
     text.replace('−', "-").replace('+', "").trim().parse().ok()
 }
 
+const LIST_WIDTH: f32 = 280.0;
+
+/// Width of the words before a control in the editor, so the controls of
+/// a section line up.
+const LABEL_WIDTH: f32 = 128.0;
+
+/// How tall the routes and the editor beside them are: each scrolls on
+/// its own within it.
+const BODY_HEIGHT: f32 = 560.0;
+
+/// A key zone or a range with `end` just changed: the other end follows,
+/// so the lowest is never above the highest.
+fn ordered(low: i32, high: i32, end: KeyEnd) -> ValueRange {
+    let (low, high) = match end {
+        KeyEnd::Lowest => (low, high.max(low)),
+        KeyEnd::Highest => (low.min(high), high),
+    };
+    ValueRange::new(low as u8, high as u8)
+}
+
+/// The channels a route lets through once channel `channel` (0-based) is
+/// pressed, `on` before: from every channel a press picks just that one,
+/// and none left is every channel again.
+fn channels_pressed(channels: Channels, channel: u8, on: bool) -> Channels {
+    if channels.is_all() {
+        Channels::only(channel)
+    } else {
+        let mut set = channels;
+        set.set(channel, !on);
+        if set.is_empty() {
+            Channels::ALL
+        } else {
+            set
+        }
+    }
+}
+
+/// The controllers a route lets through when `text` is typed for them:
+/// every one when it is empty, and none changed while it cannot be read.
+fn controllers_typed(current: Controllers, text: &str) -> Controllers {
+    if text.trim().is_empty() {
+        Controllers::ALL
+    } else {
+        Controllers::parse(text).unwrap_or(current)
+    }
+}
+
+/// What a route's row says under its title.
+fn route_word(view: &RouteView) -> String {
+    if let Some(why) = &view.resting {
+        why.clone()
+    } else if !view.route.enabled {
+        "Off".to_string()
+    } else if view.muted {
+        format!("{} is MIDI muted", view.to)
+    } else {
+        route_summary(&view.route)
+    }
+}
+
+/// `Connected · 2 routes`: a device's state in the Devices view.
+fn device_word(connected: bool, routes: usize) -> String {
+    match (connected, routes) {
+        (true, 0) => "Connected".to_string(),
+        (true, 1) => "Connected · 1 route".to_string(),
+        (true, n) => format!("Connected · {n} routes"),
+        (false, 1) => "Not connected · 1 route".to_string(),
+        (false, n) => format!("Not connected · {n} routes"),
+    }
+}
+
+/// A handler that changes the route as `change` says, and applies it if
+/// that changed anything.
+fn edit(
+    route: &MidiRoute,
+    change: impl Fn(&mut MidiRoute) + 'static,
+) -> impl Fn(&mut UiState, &mut Vec<Action>) + 'static {
+    let route = route.clone();
+    move |_, actions| {
+        let mut changed = route.clone();
+        change(&mut changed);
+        if changed != route {
+            actions.push(Action::UpdateMidiRoute(changed));
+        }
+    }
+}
+
+/// Like [`edit`], for a control that gives a value.
+fn edit_with<T: 'static>(
+    route: &MidiRoute,
+    change: impl Fn(&mut MidiRoute, T) + 'static,
+) -> impl Fn(&mut UiState, &mut Vec<Action>, T) + 'static {
+    let route = route.clone();
+    move |_, actions, value| {
+        let mut changed = route.clone();
+        change(&mut changed, value);
+        if changed != route {
+            actions.push(Action::UpdateMidiRoute(changed));
+        }
+    }
+}
+
+/// One line of quiet text, cut short when it does not fit.
+fn hint_line(text: impl Into<SharedString>) -> Div {
+    kit::hint(text)
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+}
+
+/// The words before a control: left-aligned, the width of every other's.
+fn field_label(text: impl Into<SharedString>) -> Div {
+    div()
+        .w(px(LABEL_WIDTH))
+        .flex_none()
+        .text_color(theme::INK_BODY)
+        .child(kit::line(text))
+}
+
+/// The MIDI routing window, when open.
 pub fn midi_routing_window(
-    ctx: &egui::Context,
     info: &MidiInfo<'_>,
     state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
+    f: &mut Frame,
+) -> Option<(usize, AnyElement)> {
     if !state.show_midi_routing {
-        return;
+        return None;
     }
     // A route that is gone is no longer chosen, and nothing is learned for it.
     let exists = |id: MidiRouteId| info.routes.iter().any(|r| r.route.id == id);
@@ -126,744 +258,854 @@ pub fn midi_routing_window(
         state.selected_midi_route = info.routes.first().map(|r| r.route.id);
     }
 
-    let mut open = state.show_midi_routing;
-    Window::new("MIDI routing")
-        .open(&mut open)
-        .collapsible(false)
-        .default_pos([280.0, 90.0])
-        .default_size([780.0, 600.0])
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(devices) = kit::segmented(
-                    ui,
-                    state.midi_devices_view,
-                    &[
-                        (false, "Routes", "Which MIDI goes where"),
-                        (
-                            true,
-                            "Devices",
-                            "Name MIDI devices; replace one that is missing",
-                        ),
-                    ],
-                ) {
-                    state.midi_devices_view = devices;
-                }
-                // The notice takes what the switch and Stop all notes leave.
-                const STOP_WIDTH: f32 = 140.0;
-                let notice_width = (ui.available_width() - STOP_WIDTH - theme::GAP).max(120.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(notice_width, theme::TOUCH),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_max_width(notice_width);
-                        windows::midi_inputs_notice(ui, info.ports);
-                    },
-                );
-                if Pill::new("Stop all notes")
-                    .min_width(STOP_WIDTH)
-                    .show(ui)
-                    .on_hover_text(
-                        "Stop every note the routes are playing and lift the sustain pedal on \
-                         every plugin they play",
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::StopAllNotes);
-                }
-            });
-            ui.add_space(theme::GAP);
-
-            if state.midi_devices_view {
-                ScrollArea::vertical()
-                    .id_salt("midi-devices")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| devices_view(ui, info, state, actions));
-                return;
-            }
-            let height = ui.available_height();
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(LIST_WIDTH, height),
-                    Layout::top_down(Align::Min),
-                    |ui| route_list(ui, info, state, actions),
-                );
-                ui.separator();
-                ui.vertical(|ui| {
-                    let chosen = state
-                        .selected_midi_route
-                        .and_then(|id| info.routes.iter().position(|r| r.route.id == id));
-                    match chosen {
-                        Some(index) => {
-                            ScrollArea::vertical()
-                                .id_salt("midi-route-editor")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| editor(ui, info, index, state, actions));
-                        }
-                        None if info.routes.is_empty() => kit::empty_state(
-                            ui,
-                            "No MIDI routes yet",
-                            "A route plays an instrument from a keyboard, or sends a \
-                             controller to a plugin. Add one on the left.",
-                        ),
-                        None => kit::empty_state(
-                            ui,
-                            "Choose a route",
-                            "Choose a route on the left to change what it lets through.",
-                        ),
-                    }
-                });
-            });
-        });
-    state.show_midi_routing = open;
-    if !open {
-        state.key_learn = None;
-    }
-}
-
-const LIST_WIDTH: f32 = 280.0;
-
-fn route_list(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
-    ui.label(kit::caption(match info.routes.len() {
-        0 => "Routes".to_string(),
-        n => format!("Routes · {n}"),
-    }));
-    ui.add_space(2.0);
-    let add = Pill::new("Add route")
-        .enabled(!info.targets.is_empty() || !info.outputs.is_empty())
-        .show(ui)
-        .on_disabled_hover_text(
-            "Add an instrument, or a plugin that takes MIDI, to a chain first, or connect a \
-             MIDI output: a route plays one of those",
+    let header = kit::row()
+        .gap(px(theme::GAP))
+        .child(kit::segmented(
+            "midi-view",
+            state.midi_devices_view,
+            &[
+                (false, "Routes", "Which MIDI goes where"),
+                (
+                    true,
+                    "Devices",
+                    "Name MIDI devices; replace one that is missing",
+                ),
+            ],
+            &f.act,
+            |state, _, devices| state.midi_devices_view = devices,
+        ))
+        // The notice takes what the switch and Stop all notes leave.
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(120.0))
+                .child(windows::midi_inputs_notice(info.ports)),
+        )
+        .child(
+            Pill::new("midi-stop-all", "Stop all notes")
+                .min_width(140.0)
+                .tooltip(
+                    "Stop every note the routes are playing and lift the sustain pedal on every \
+                     plugin they play",
+                )
+                .on_click(f.click(|| Action::StopAllNotes)),
         );
-    kit::menu(&add, |ui| {
-        if !info.targets.is_empty() {
-            ui.label(kit::caption("Play from all MIDI inputs"));
-        }
-        for target in info.targets {
-            if ui
-                .button(format!("{} · {}", target.plugin, target.chain))
-                .clicked()
-            {
-                let to = MidiDest::Plugin { slot: target.slot };
-                actions.push(Action::AddMidiRoute(MidiSource::AllInputs, to));
-                ui.close();
-            }
-        }
-        if !info.outputs.is_empty() {
-            ui.label(kit::caption("Send all MIDI inputs to an output"));
-        }
-        for name in info.outputs {
-            if ui.button(port_text(info.labels, name)).clicked() {
-                let to = MidiDest::Port { name: name.clone() };
-                actions.push(Action::AddMidiRoute(MidiSource::AllInputs, to));
-                ui.close();
-            }
-        }
-    });
-    ui.add_space(theme::GAP);
-    ScrollArea::vertical()
-        .id_salt("midi-routes")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            for view in info.routes {
-                let selected = state.selected_midi_route == Some(view.route.id);
-                let quiet = !view.route.enabled || view.resting.is_some();
-                let title = route_title(&view.from, &view.to);
-                let frame = kit::row_frame(selected, quiet).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.set_min_height(theme::ROW_HEIGHT);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    kit::text_row(ui, |ui| {
-                        let light = if view.active && view.route.enabled && view.resting.is_none() {
-                            Led::On
-                        } else {
-                            Led::Off
-                        };
-                        kit::led(ui, light);
-                        let text = if selected {
-                            kit::strong(&title)
-                        } else {
-                            RichText::new(&title).color(theme::INK_BODY)
-                        };
-                        ui.add(Label::new(text).truncate().selectable(false));
-                    });
-                    let word = if let Some(why) = &view.resting {
-                        why.clone()
-                    } else if !view.route.enabled {
-                        "Off".to_string()
-                    } else if view.muted {
-                        format!("{} is MIDI muted", view.to)
-                    } else {
-                        route_summary(&view.route)
-                    };
-                    ui.add(Label::new(kit::hint(word)).truncate().selectable(false));
-                });
-                let row = frame.response.interact(Sense::click());
-                row.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::Role::Button, true, selected, &title)
-                });
-                if row.clicked() {
-                    state.selected_midi_route = Some(view.route.id);
-                    state.controllers_draft = None;
-                }
-                if row.has_focus() {
-                    kit::focus_ring(ui, &row, theme::RADIUS_ROW as f32);
-                }
-            }
-        });
+
+    let body = if state.midi_devices_view {
+        div()
+            .id("midi-devices")
+            .h(px(BODY_HEIGHT))
+            .overflow_y_scroll()
+            .child(devices_view(info, state, f))
+            .into_any_element()
+    } else {
+        let chosen = state
+            .selected_midi_route
+            .and_then(|id| info.routes.iter().position(|r| r.route.id == id));
+        let right = match chosen {
+            Some(index) => kit::column()
+                .id("midi-route-editor")
+                .size_full()
+                .overflow_y_scroll()
+                .child(editor(info, index, state, f))
+                .into_any_element(),
+            None if info.routes.is_empty() => kit::empty_state(
+                "No MIDI routes yet",
+                "A route plays an instrument from a keyboard, or sends a controller to a \
+                 plugin. Add one on the left.",
+            )
+            .into_any_element(),
+            None => kit::empty_state(
+                "Choose a route",
+                "Choose a route on the left to change what it lets through.",
+            )
+            .into_any_element(),
+        };
+        kit::row()
+            .items_start()
+            .h(px(BODY_HEIGHT))
+            .child(
+                div()
+                    .w(px(LIST_WIDTH))
+                    .flex_none()
+                    .h_full()
+                    .child(route_list(info, state, f)),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h_full()
+                    .mx(px(theme::PAD))
+                    .bg(theme::HAIRLINE),
+            )
+            .child(div().flex_1().min_w_0().h_full().child(right))
+            .into_any_element()
+    };
+
+    let content = kit::column()
+        .w_full()
+        .gap(px(theme::GAP))
+        .child(header)
+        .child(body);
+    Some(
+        kit::Panel::new("midi-routing", "MIDI routing")
+            .width(812.0)
+            .at(280.0, 90.0)
+            .show(
+                state,
+                f.window,
+                &f.act,
+                |state| {
+                    state.show_midi_routing = false;
+                    state.key_learn = None;
+                },
+                content,
+            ),
+    )
 }
 
-fn editor(
-    ui: &mut Ui,
-    info: &MidiInfo<'_>,
-    index: usize,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let view = &info.routes[index];
-    let id = view.route.id;
-    let mut route = view.route.clone();
-
-    // The route's name, whether it is on, and its menu.
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), theme::TOUCH),
-        Layout::right_to_left(Align::Center),
-        |ui| {
-            let more = kit::icon_button(ui, Icon::More, "Route actions");
-            kit::menu(&more, |ui| {
-                if ui.add_enabled(index > 0, Button::new("Move up")).clicked() {
-                    actions.push(Action::MoveMidiRoute(id, index - 1));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(index + 1 < info.routes.len(), Button::new("Move down"))
-                    .clicked()
-                {
-                    actions.push(Action::MoveMidiRoute(id, index + 1));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Remove route…").clicked() {
-                    actions.push(Action::RemoveMidiRoute(id));
-                    ui.close();
-                }
-            });
-            kit::check(ui, &mut route.enabled, "On").on_hover_text(
-                "Switched off, the route lets nothing through and keeps its settings; \
-                 notes it was playing stop",
-            );
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add(Label::new(kit::heading(route_title(&view.from, &view.to))).truncate());
-            });
-        },
-    );
-    if let Some(why) = &view.resting {
-        kit::notice(ui, Tone::Caution, |ui| {
-            kit::text_row(ui, |ui| {
-                kit::led(ui, Led::Caution);
-                ui.label(kit::strong(why));
-            });
-            ui.label(
-                RichText::new("The route plays again as soon as it can.").color(theme::INK_SOFT),
-            );
-        });
-        ui.add_space(theme::GAP);
-    }
-
-    kit::section(ui, "From", |ui| {
-        source_picker(ui, &mut route, &view.from, info);
-    });
-    kit::section(ui, "To", |ui| {
-        let label = format!("{} · {}", view.to, view.place);
-        let pick = Pill::new(&label).show(ui);
-        kit::menu(&pick, |ui| {
-            if !info.targets.is_empty() {
-                ui.label(kit::caption("Plugins"));
+fn route_list(info: &MidiInfo<'_>, state: &UiState, f: &mut Frame) -> Div {
+    let can_add = !info.targets.is_empty() || !info.outputs.is_empty();
+    let add = Pill::new("midi-add-route", "Add route").enabled(can_add);
+    let add = if can_add {
+        let targets: Rc<Vec<(SlotId, String)>> = Rc::new(
+            info.targets
+                .iter()
+                .map(|t| (t.slot, format!("{} · {}", t.plugin, t.chain)))
+                .collect(),
+        );
+        let outputs: Rc<Vec<(String, String)>> = Rc::new(
+            info.outputs
+                .iter()
+                .map(|name| (name.clone(), port_text(info.labels, name)))
+                .collect(),
+        );
+        let act = f.act.clone();
+        add.dropdown_menu(move |mut menu, _, _| {
+            if !targets.is_empty() {
+                menu = menu.label("Play from all MIDI inputs");
             }
-            for target in info.targets {
-                let here = route.to.slot() == Some(target.slot);
-                if ui
-                    .add(Button::selectable(
-                        here,
-                        format!("{} · {}", target.plugin, target.chain),
-                    ))
-                    .clicked()
-                {
-                    route.to = MidiDest::Plugin { slot: target.slot };
-                    ui.close();
-                }
-            }
-            // The outputs connected, and this route's if it is not.
-            let mut outputs: Vec<String> = info.outputs.to_vec();
-            if let Some(name) = route.to.port() {
-                if !outputs.iter().any(|o| o == name) {
-                    outputs.push(name.to_string());
-                }
+            for (slot, text) in targets.iter() {
+                let to = MidiDest::Plugin { slot: *slot };
+                menu = menu.item(PopupMenuItem::new(text.clone()).on_click(
+                    act.click(move || Action::AddMidiRoute(MidiSource::AllInputs, to.clone())),
+                ));
             }
             if !outputs.is_empty() {
-                ui.label(kit::caption("MIDI outputs"));
+                menu = menu.label("Send all MIDI inputs to an output");
             }
-            for name in outputs {
-                let here = route.to.port() == Some(name.as_str());
-                let text = if info.outputs.contains(&name) {
-                    port_text(info.labels, &name)
-                } else {
-                    format!("{} · not connected", port_text(info.labels, &name))
-                };
-                if ui.add(Button::selectable(here, text)).clicked() {
-                    route.to = MidiDest::Port { name };
-                    ui.close();
-                }
+            for (name, text) in outputs.iter() {
+                let to = MidiDest::Port { name: name.clone() };
+                menu = menu.item(PopupMenuItem::new(text.clone()).on_click(
+                    act.click(move || Action::AddMidiRoute(MidiSource::AllInputs, to.clone())),
+                ));
             }
-        });
+            menu
+        })
+        .into_any_element()
+    } else {
+        add.tooltip(
+            "Add an instrument, or a plugin that takes MIDI, to a chain first, or connect a \
+             MIDI output: a route plays one of those",
+        )
+        .into_any_element()
+    };
+
+    let rows = info.routes.iter().map(|view| {
+        let id = view.route.id;
+        let selected = state.selected_midi_route == Some(id);
+        let quiet = !view.route.enabled || view.resting.is_some();
+        let light = if view.active && view.route.enabled && view.resting.is_none() {
+            Led::On
+        } else {
+            Led::Off
+        };
+        kit::row_frame(selected, quiet)
+            .id(("midi-route", id.0))
+            .flex_none()
+            .flex_col()
+            .items_start()
+            .justify_center()
+            .gap(px(2.0))
+            .py(px(6.0))
+            .cursor_pointer()
+            .child(
+                kit::text_row().w_full().child(kit::led(light)).child(
+                    kit::line(route_title(&view.from, &view.to))
+                        .text_color(if selected {
+                            theme::INK
+                        } else {
+                            theme::INK_BODY
+                        })
+                        .font_weight(if selected {
+                            theme::MEDIUM
+                        } else {
+                            theme::REGULAR
+                        }),
+                ),
+            )
+            .child(hint_line(route_word(view)).w_full())
+            .on_click(f.click_with(move |state, _| {
+                state.selected_midi_route = Some(id);
+                state.controllers_draft = None;
+            }))
     });
 
-    kit::section(ui, "Lets through", |ui| {
-        filter_editor(ui, &mut route, state, actions);
-    });
-    kit::section(ui, "Changes", |ui| {
-        transform_editor(ui, &mut route);
-    });
-
-    if route != view.route {
-        actions.push(Action::UpdateMidiRoute(route));
-    }
+    kit::column()
+        .size_full()
+        .gap(px(4.0))
+        .child(kit::caption(match info.routes.len() {
+            0 => "Routes".to_string(),
+            n => format!("Routes · {n}"),
+        }))
+        .child(kit::row().child(add))
+        .child(
+            kit::column()
+                .id("midi-routes")
+                .mt(px(theme::GAP - 4.0))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .gap(px(4.0))
+                .children(rows),
+        )
 }
 
-fn source_picker(ui: &mut Ui, route: &mut MidiRoute, label: &str, info: &MidiInfo<'_>) {
+fn editor(info: &MidiInfo<'_>, index: usize, state: &UiState, f: &mut Frame) -> Div {
+    let view = &info.routes[index];
+    let id = view.route.id;
+    let route = &view.route;
+    let count = info.routes.len();
+
+    // The route's name, whether it is on, and its menu.
+    let act = f.act.clone();
+    let more =
+        kit::IconButton::new("midi-route-more", Glyph::More, "Route actions").dropdown_menu(
+            move |menu, _, _| {
+                menu.item(PopupMenuItem::new("Move up").disabled(index == 0).on_click(
+                    act.click(move || Action::MoveMidiRoute(id, index.saturating_sub(1))),
+                ))
+                .item(
+                    PopupMenuItem::new("Move down")
+                        .disabled(index + 1 >= count)
+                        .on_click(act.click(move || Action::MoveMidiRoute(id, index + 1))),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Remove route…")
+                        .on_click(act.click(move || Action::RemoveMidiRoute(id))),
+                )
+            },
+        );
+    let title = kit::row()
+        .gap(px(theme::TOUCH_GAP))
+        .child(
+            kit::heading(route_title(&view.from, &view.to))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis(),
+        )
+        .child(
+            kit::check(
+                ("midi-route-on", id.0),
+                route.enabled,
+                "On",
+                &f.act,
+                edit_with(route, |r, on| r.enabled = on),
+            )
+            .tooltip(kit::tooltip_text(
+                "Switched off, the route lets nothing through and keeps its settings; notes it \
+                 was playing stop",
+            )),
+        )
+        .child(more);
+
+    let resting = view.resting.as_ref().map(|why| {
+        kit::notice(
+            Tone::Caution,
+            kit::column()
+                .gap(px(4.0))
+                .child(
+                    kit::text_row()
+                        .child(kit::led(Led::Caution))
+                        .child(kit::strong(why.clone())),
+                )
+                .child(kit::soft("The route plays again as soon as it can.")),
+        )
+    });
+
+    kit::column()
+        .w_full()
+        .gap(px(theme::TOUCH_GAP))
+        .pr(px(4.0))
+        .child(title)
+        .children(resting)
+        .child(kit::section(
+            "From",
+            source_picker(route, &view.from, info, f),
+        ))
+        .child(kit::section("To", destination_picker(view, info, f)))
+        .child(kit::section("Lets through", filter_editor(route, state, f)))
+        .child(kit::section("Changes", transform_editor(route, f)))
+}
+
+fn source_picker(route: &MidiRoute, label: &str, info: &MidiInfo<'_>, f: &Frame) -> Div {
     let ports = info.ports;
     let connected = match &route.from {
         MidiSource::Port { name } => ports.contains(name),
         _ => true,
     };
-    let mut pick = Pill::new(label);
+    // The inputs connected, and this route's if it is not.
+    let mut names: Vec<String> = ports.to_vec();
+    if let MidiSource::Port { name } = &route.from {
+        if !connected {
+            names.push(name.clone());
+        }
+    }
+    let inputs: Rc<Vec<(String, String)>> = Rc::new(
+        names
+            .iter()
+            .map(|name| {
+                let text = if ports.contains(name) {
+                    port_text(info.labels, name)
+                } else {
+                    format!("{} · not connected", port_text(info.labels, name))
+                };
+                (name.clone(), text)
+            })
+            .collect(),
+    );
+    // Not the plugin the route plays: MIDI never comes back.
+    let sources: Rc<Vec<(SlotId, String)>> = Rc::new(
+        info.sources
+            .iter()
+            .filter(|s| route.to.slot() != Some(s.slot))
+            .map(|s| (s.slot, format!("{} · {}", s.plugin, s.chain)))
+            .collect(),
+    );
+    let any_sources = !info.sources.is_empty();
+    let act = f.act.clone();
+    let menu_route = route.clone();
+    let mut pick = Pill::new("midi-route-from", label.to_string());
     if !connected {
         pick = pick.detail("Not connected");
     }
-    let pick = pick.show(ui);
-    kit::menu(&pick, |ui| {
-        let all = route.from == MidiSource::AllInputs;
-        if ui.add(Button::selectable(all, "All MIDI inputs")).clicked() {
-            route.from = MidiSource::AllInputs;
-            ui.close();
-        }
-        let mut names: Vec<String> = ports.to_vec();
-        if let MidiSource::Port { name } = &route.from {
-            if !connected {
-                names.push(name.clone());
-            }
-        }
-        for name in &names {
+    let pick = pick.dropdown_menu(move |mut menu: PopupMenu, _, _| {
+        let route = &menu_route;
+        menu = menu.item(
+            PopupMenuItem::new("All MIDI inputs")
+                .checked(route.from == MidiSource::AllInputs)
+                .on_click(act.click_with(edit(route, |r| r.from = MidiSource::AllInputs))),
+        );
+        for (name, text) in inputs.iter() {
             let here = matches!(&route.from, MidiSource::Port { name: n } if n == name);
-            let text = if ports.contains(name) {
-                port_text(info.labels, name)
-            } else {
-                format!("{} · not connected", port_text(info.labels, name))
-            };
-            if ui.add(Button::selectable(here, text)).clicked() {
-                route.from = MidiSource::Port { name: name.clone() };
-                ui.close();
-            }
+            let name = name.clone();
+            menu = menu.item(PopupMenuItem::new(text.clone()).checked(here).on_click(
+                act.click_with(edit(route, move |r| {
+                    r.from = MidiSource::Port { name: name.clone() }
+                })),
+            ));
         }
-        if !info.sources.is_empty() {
-            ui.label(kit::caption("Plugins that send MIDI"));
+        if any_sources {
+            menu = menu.label("Plugins that send MIDI");
         }
-        for source in info.sources {
-            // Not the plugin the route plays: MIDI never comes back.
-            if route.to.slot() == Some(source.slot) {
-                continue;
-            }
-            let here = route.from.slot() == Some(source.slot);
-            if ui
-                .add(Button::selectable(
-                    here,
-                    format!("{} · {}", source.plugin, source.chain),
-                ))
-                .on_hover_text("What it sends arrives one block later")
-                .clicked()
-            {
-                route.from = MidiSource::Plugin { slot: source.slot };
-                ui.close();
-            }
+        for (slot, text) in sources.iter() {
+            let slot = *slot;
+            menu = menu.item(
+                PopupMenuItem::new(text.clone())
+                    .checked(route.from.slot() == Some(slot))
+                    .on_click(
+                        act.click_with(edit(route, move |r| r.from = MidiSource::Plugin { slot })),
+                    ),
+            );
         }
+        if !sources.is_empty() {
+            menu = menu.label("What a plugin sends arrives one block later");
+        }
+        menu
     });
-    if !connected {
-        ui.add(
-            Label::new(kit::hint(
+    kit::column()
+        .gap(px(4.0))
+        .child(kit::row().child(pick))
+        .when(!connected, |this| {
+            this.child(kit::hint(
                 "It plays as soon as this input is plugged in again; or choose another.",
             ))
-            .wrap(),
-        );
-    }
+        })
 }
 
-fn filter_editor(
-    ui: &mut Ui,
-    route: &mut MidiRoute,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    let id = route.id;
-    let filter = &mut route.filter;
-
-    ui.label(kit::caption("Channels"));
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        let all = filter.channels.is_all();
-        if kit::toggle_chip(ui, all, "All", "Every channel").clicked() {
-            filter.channels = Channels::ALL;
+fn destination_picker(view: &RouteView, info: &MidiInfo<'_>, f: &Frame) -> Div {
+    let route = view.route.clone();
+    let targets: Rc<Vec<(SlotId, String)>> = Rc::new(
+        info.targets
+            .iter()
+            .map(|t| (t.slot, format!("{} · {}", t.plugin, t.chain)))
+            .collect(),
+    );
+    // The outputs connected, and this route's if it is not.
+    let mut names: Vec<String> = info.outputs.to_vec();
+    if let Some(name) = route.to.port() {
+        if !names.iter().any(|o| o == name) {
+            names.push(name.to_string());
         }
-        for channel in 0..16_u8 {
-            let on = !all && filter.channels.contains(channel);
-            let label = (channel + 1).to_string();
-            let spoken = format!("Channel {}", channel + 1);
-            if kit::toggle_chip(ui, on, &label, &spoken).clicked() {
-                filter.channels = if all {
-                    // From every channel, a press picks just that one.
-                    Channels::only(channel)
+    }
+    let outputs: Rc<Vec<(String, String)>> = Rc::new(
+        names
+            .iter()
+            .map(|name| {
+                let text = if info.outputs.contains(name) {
+                    port_text(info.labels, name)
                 } else {
-                    let mut set = filter.channels;
-                    set.set(channel, !on);
-                    // None left is every channel again.
-                    if set.is_empty() {
-                        Channels::ALL
-                    } else {
-                        set
-                    }
+                    format!("{} · not connected", port_text(info.labels, name))
                 };
+                (name.clone(), text)
+            })
+            .collect(),
+    );
+    let act = f.act.clone();
+    let pick = Pill::new("midi-route-to", format!("{} · {}", view.to, view.place)).dropdown_menu(
+        move |mut menu: PopupMenu, _, _| {
+            if !targets.is_empty() {
+                menu = menu.label("Plugins");
             }
-        }
-    });
-    ui.add_space(theme::GAP);
+            for (slot, text) in targets.iter() {
+                let slot = *slot;
+                menu = menu.item(
+                    PopupMenuItem::new(text.clone())
+                        .checked(route.to.slot() == Some(slot))
+                        .on_click(
+                            act.click_with(edit(&route, move |r| r.to = MidiDest::Plugin { slot })),
+                        ),
+                );
+            }
+            if !outputs.is_empty() {
+                menu = menu.label("MIDI outputs");
+            }
+            for (name, text) in outputs.iter() {
+                let here = route.to.port() == Some(name.as_str());
+                let name = name.clone();
+                menu = menu.item(PopupMenuItem::new(text.clone()).checked(here).on_click(
+                    act.click_with(edit(&route, move |r| {
+                        r.to = MidiDest::Port { name: name.clone() }
+                    })),
+                ));
+            }
+            menu
+        },
+    );
+    kit::row().child(pick)
+}
 
-    ui.label(kit::caption("Messages"));
-    ui.horizontal_wrapped(|ui| {
-        for kind in MessageKind::ALL {
-            let mut on = filter.kinds.contains(kind);
-            if kit::check(ui, &mut on, kind.label()).changed() {
-                filter.kinds.set(kind, on);
-            }
-        }
-    });
-    if filter.kinds.iter().next().is_none() {
-        kit::notice(ui, Tone::Caution, |ui| {
-            kit::text_row(ui, |ui| {
-                kit::led(ui, Led::Caution);
-                ui.label(kit::strong("This route lets nothing through"));
-            });
-        });
+fn filter_editor(route: &MidiRoute, state: &UiState, f: &mut Frame) -> Div {
+    let id = route.id;
+    let filter = route.filter;
+
+    // Channels: every one, or those chosen.
+    let all = filter.channels.is_all();
+    let mut chips = vec![kit::toggle_chip(("midi-channel-all", id.0), all, "All")
+        .tooltip(kit::tooltip_text("Every channel"))
+        .on_click(
+            f.act
+                .click_with(edit(route, |r| r.filter.channels = Channels::ALL)),
+        )];
+    for channel in 0..16_u8 {
+        let on = !all && filter.channels.contains(channel);
+        chips.push(
+            kit::toggle_chip(
+                ElementId::Name(format!("midi-channel-{}-{channel}", id.0).into()),
+                on,
+                (channel + 1).to_string(),
+            )
+            .tooltip(kit::tooltip_text(format!("Channel {}", channel + 1)))
+            .on_click(f.act.click_with(edit(route, move |r| {
+                r.filter.channels = channels_pressed(r.filter.channels, channel, on)
+            }))),
+        );
     }
-    ui.add_space(theme::GAP);
+    let channels = kit::column()
+        .gap(px(4.0))
+        .child(kit::caption("Channels"))
+        .child(kit::row().flex_wrap().gap(px(4.0)).children(chips));
 
-    ui.label(kit::caption("Keys"));
-    ui.label(kit::hint(
-        "A key zone: a range of the keyboard, for a split. Middle C is C3.",
-    ));
+    // Messages: which kinds get through.
+    let kinds = MessageKind::ALL.iter().enumerate().map(|(index, &kind)| {
+        kit::check(
+            ElementId::Name(format!("midi-kind-{}-{index}", id.0).into()),
+            filter.kinds.contains(kind),
+            kind.label(),
+            &f.act,
+            edit_with(route, move |r, on| r.filter.kinds.set(kind, on)),
+        )
+    });
+    let messages = kit::column()
+        .gap(px(4.0))
+        .child(kit::caption("Messages"))
+        .child(
+            kit::row()
+                .flex_wrap()
+                .gap_x(px(theme::GAP * 2.0))
+                .children(kinds),
+        )
+        .when(filter.kinds.iter().next().is_none(), |this| {
+            this.child(kit::notice(
+                Tone::Caution,
+                kit::text_row()
+                    .child(kit::led(Led::Caution))
+                    .child(kit::strong("This route lets nothing through")),
+            ))
+        });
+
+    // Keys: a zone of the keyboard, each end stepped or learned.
+    let mut keys = kit::column()
+        .gap(px(4.0))
+        .child(kit::caption("Keys"))
+        .child(kit::hint(
+            "A key zone: a range of the keyboard, for a split. Middle C is C3.",
+        ));
     for end in [KeyEnd::Lowest, KeyEnd::Highest] {
-        ui.horizontal(|ui| {
-            field_label(
-                ui,
-                match end {
-                    KeyEnd::Lowest => "Lowest",
-                    KeyEnd::Highest => "Highest",
-                },
-            );
-            let (mut low, mut high) = (filter.notes.low as i32, filter.notes.high as i32);
-            let value = match end {
-                KeyEnd::Lowest => &mut low,
-                KeyEnd::Highest => &mut high,
-            };
-            let spoken = match end {
-                KeyEnd::Lowest => "the lowest key",
-                KeyEnd::Highest => "the highest key",
-            };
-            if kit::stepper(
-                ui,
-                value,
-                0..=127,
-                spoken,
-                |n| note_name(n as u8),
-                |typed| parse_note(typed).map(i32::from),
-            ) {
-                filter.notes = ordered(low, high, end);
-            }
-            let learning = state.key_learn == Some((id, end));
-            let learn = Pill::new(if learning { "Play a key…" } else { "Learn" })
-                .kind(if learning { Kind::Caution } else { Kind::Glass })
-                .show(ui)
-                .on_hover_text("Set it from the next key played on any MIDI input");
-            if learn.clicked() {
-                actions.push(Action::LearnKey(if learning {
-                    None
-                } else {
-                    Some((id, end))
-                }));
-            }
-        });
+        let (low, high) = (filter.notes.low as i32, filter.notes.high as i32);
+        let (name, spoken, value) = match end {
+            KeyEnd::Lowest => ("Lowest", "the lowest key", low),
+            KeyEnd::Highest => ("Highest", "the highest key", high),
+        };
+        let learning = state.key_learn == Some((id, end));
+        let stepper = typed_stepper(
+            f,
+            format!("midi-key-{}-{name}", id.0),
+            value,
+            0..=127,
+            spoken,
+            |n| note_name(n as u8),
+            |typed| parse_note(typed).map(i32::from),
+            edit_with(route, move |r, n: i32| {
+                let (low, high) = (r.filter.notes.low as i32, r.filter.notes.high as i32);
+                r.filter.notes = match end {
+                    KeyEnd::Lowest => ordered(n, high, end),
+                    KeyEnd::Highest => ordered(low, n, end),
+                };
+            }),
+        );
+        keys = keys.child(
+            kit::row()
+                .gap(px(theme::TOUCH_GAP))
+                .child(field_label(name))
+                .child(stepper)
+                .child(
+                    Pill::new(
+                        ElementId::Name(format!("midi-key-learn-{}-{name}", id.0).into()),
+                        if learning { "Play a key…" } else { "Learn" },
+                    )
+                    .kind(if learning { Kind::Caution } else { Kind::Glass })
+                    .tooltip("Set it from the next key played on any MIDI input")
+                    .on_click(f.click(move || {
+                        Action::LearnKey(if learning { None } else { Some((id, end)) })
+                    })),
+                ),
+        );
     }
-    ui.add_space(theme::GAP);
 
-    ui.label(kit::caption("Velocities"));
-    ui.label(kit::hint(
-        "How hard a key is struck: a range of them makes a layer.",
-    ));
-    let (low, high) = (filter.velocities.low as i32, filter.velocities.high as i32);
-    if let Some(range) = range_editor(ui, low, high, 1..=127, ("Softest", "Hardest")) {
-        filter.velocities = range;
-    }
-    ui.add_space(theme::GAP);
+    // Velocities: how hard a key is struck.
+    let velocities = kit::column()
+        .gap(px(4.0))
+        .child(kit::caption("Velocities"))
+        .child(kit::hint(
+            "How hard a key is struck: a range of them makes a layer.",
+        ))
+        .children(range_editor(
+            f,
+            &format!("midi-velocity-{}", id.0),
+            route,
+            (filter.velocities.low as i32, filter.velocities.high as i32),
+            1..=127,
+            ("Softest", "Hardest"),
+            |r| &mut r.filter.velocities,
+        ));
 
-    ui.label(kit::caption("Controllers"));
+    // Controllers: a list typed as numbers and ranges.
     let canonical = if filter.controllers.is_all() {
         String::new()
     } else {
         filter.controllers.to_text()
     };
-    let mut text = match &state.controllers_draft {
+    let text = match &state.controllers_draft {
         Some((draft_id, text)) if *draft_id == id => text.clone(),
-        _ => canonical.clone(),
+        _ => canonical,
     };
-    let field =
-        ui.add(kit::text_field(&mut text, "Every controller").desired_width(ui.available_width()));
     let problem = if text.trim().is_empty() {
         None
     } else {
         Controllers::parse(&text).err()
     };
-    if field.changed() {
-        if text.trim().is_empty() {
-            filter.controllers = Controllers::ALL;
-        } else if let Ok(set) = Controllers::parse(&text) {
-            filter.controllers = set;
-        }
-        state.controllers_draft = Some((id, text));
-    } else if !field.has_focus() {
+    let field = {
+        let route = route.clone();
+        live_field(
+            f,
+            ("midi-controllers", id.0),
+            &text,
+            "Every controller",
+            move |state, actions, typed| {
+                let set = controllers_typed(route.filter.controllers, &typed);
+                if set != route.filter.controllers {
+                    let mut changed = route.clone();
+                    changed.filter.controllers = set;
+                    actions.push(Action::UpdateMidiRoute(changed));
+                }
+                state.controllers_draft = Some((id, typed));
+            },
+        )
         // What was typed is tidied once the field is left.
-        state.controllers_draft = None;
-    }
-    match problem {
-        Some(problem) => {
-            kit::text_row(ui, |ui| {
-                kit::led(ui, Led::Alert);
-                ui.label(problem);
-            });
-        }
-        None => {
-            ui.label(kit::hint(
-                "Numbers, and ranges such as 64-67. Empty lets every controller through.",
-            ));
-        }
-    }
-}
-
-/// Width of the words before a control in the editor, so the controls of
-/// a section line up.
-const LABEL_WIDTH: f32 = 128.0;
-
-/// The words before a control: left-aligned, as tall as the control.
-fn field_label(ui: &mut Ui, text: impl Into<String>) {
-    let text = text.into();
-    ui.allocate_ui_with_layout(
-        egui::vec2(LABEL_WIDTH, theme::TOUCH),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_width(LABEL_WIDTH);
-            ui.add(Label::new(text).truncate());
-        },
-    );
-}
-
-/// A key zone or a range with `end` just changed: the other end follows,
-/// so the lowest is never above the highest.
-fn ordered(low: i32, high: i32, end: KeyEnd) -> ValueRange {
-    let (low, high) = match end {
-        KeyEnd::Lowest => (low, high.max(low)),
-        KeyEnd::Highest => (low.min(high), high),
+        .on_blur(f, move |state, _, _| {
+            if state
+                .controllers_draft
+                .as_ref()
+                .is_some_and(|(d, _)| *d == id)
+            {
+                state.controllers_draft = None;
+            }
+        })
     };
-    ValueRange::new(low as u8, high as u8)
+    let controllers = kit::column()
+        .gap(px(4.0))
+        .child(kit::caption("Controllers"))
+        .child(field.element(f.cx).w_full())
+        .child(match problem {
+            Some(problem) => kit::text_row()
+                .child(kit::led(Led::Alert))
+                .child(kit::body(problem)),
+            None => {
+                kit::hint("Numbers, and ranges such as 64-67. Empty lets every controller through.")
+            }
+        });
+
+    kit::column()
+        .gap(px(theme::GAP * 2.0))
+        .child(channels)
+        .child(messages)
+        .child(keys)
+        .child(velocities)
+        .child(controllers)
 }
 
 /// Two steppers for the ends of a range, the lower one never above the
-/// higher. Returns the new range when either moved.
+/// higher; `field` picks the range out of the route.
+#[allow(clippy::too_many_arguments)]
 fn range_editor(
-    ui: &mut Ui,
-    low: i32,
-    high: i32,
+    f: &mut Frame,
+    id: &str,
+    route: &MidiRoute,
+    (low, high): (i32, i32),
     range: std::ops::RangeInclusive<i32>,
     names: (&str, &str),
-) -> Option<ValueRange> {
-    let mut changed = None;
-    for end in [KeyEnd::Lowest, KeyEnd::Highest] {
-        ui.horizontal(|ui| {
-            let name = match end {
-                KeyEnd::Lowest => names.0,
-                KeyEnd::Highest => names.1,
+    field: fn(&mut MidiRoute) -> &mut ValueRange,
+) -> Vec<Div> {
+    [KeyEnd::Lowest, KeyEnd::Highest]
+        .into_iter()
+        .map(|end| {
+            let (name, value) = match end {
+                KeyEnd::Lowest => (names.0, low),
+                KeyEnd::Highest => (names.1, high),
             };
-            field_label(ui, name);
-            let (mut l, mut h) = (low, high);
-            let value = match end {
-                KeyEnd::Lowest => &mut l,
-                KeyEnd::Highest => &mut h,
-            };
-            if kit::stepper(
-                ui,
+            let stepper = typed_stepper(
+                f,
+                format!("{id}-{name}"),
                 value,
                 range.clone(),
                 &name.to_lowercase(),
                 |n| n.to_string(),
                 parse_number,
-            ) {
-                changed = Some(ordered(l, h, end));
-            }
-        });
-    }
-    changed
+                edit_with(route, move |r, n: i32| {
+                    let ends = field(r);
+                    let (l, h) = (ends.low as i32, ends.high as i32);
+                    *ends = match end {
+                        KeyEnd::Lowest => ordered(n, h, end),
+                        KeyEnd::Highest => ordered(l, n, end),
+                    };
+                }),
+            );
+            kit::row()
+                .gap(px(theme::TOUCH_GAP))
+                .child(field_label(name.to_string()))
+                .child(stepper)
+        })
+        .collect()
 }
 
-fn transform_editor(ui: &mut Ui, route: &mut MidiRoute) {
-    let t = &mut route.transform;
+fn transform_editor(route: &MidiRoute, f: &mut Frame) -> Div {
+    let id = route.id;
+    let t = route.transform;
+    let max = MAX_TRANSPOSE as i32;
 
-    ui.horizontal(|ui| {
-        field_label(ui, "Transpose");
-        let mut semitones = t.transpose as i32;
-        let max = MAX_TRANSPOSE as i32;
-        if kit::stepper(
-            ui,
-            &mut semitones,
+    let transpose = kit::row()
+        .gap(px(theme::TOUCH_GAP))
+        .child(field_label("Transpose"))
+        .child(typed_stepper(
+            f,
+            format!("midi-transpose-{}", id.0),
+            t.transpose as i32,
             -max..=max,
             "the transposition",
             transpose_text,
             parse_number,
-        ) {
-            t.transpose = semitones as i8;
-        }
-        ui.label(kit::hint("semitones"));
-    });
-    ui.add_space(theme::GAP);
+            edit_with(route, |r, n: i32| r.transform.transpose = n as i8),
+        ))
+        .child(kit::hint("semitones"));
 
-    ui.label(kit::caption("Velocity"));
-    ui.label(kit::hint(
-        "Velocities from softest to hardest are spread across this range; the same \
-         figure twice plays every note at that velocity.",
-    ));
-    for (name, value) in [
-        ("Softest", &mut t.velocities.low),
-        ("Hardest", &mut t.velocities.high),
+    let mut velocity = kit::column()
+        .gap(px(4.0))
+        .child(kit::caption("Velocity"))
+        .child(kit::hint(
+            "Velocities from softest to hardest are spread across this range; the same figure \
+             twice plays every note at that velocity.",
+        ));
+    for (name, value, high) in [
+        ("Softest", t.velocities.low, false),
+        ("Hardest", t.velocities.high, true),
     ] {
-        ui.horizontal(|ui| {
-            field_label(ui, format!("{name} becomes"));
-            let mut v = *value as i32;
-            if kit::stepper(
-                ui,
-                &mut v,
-                1..=127,
-                &format!("what the {} velocity becomes", name.to_lowercase()),
-                |n| n.to_string(),
-                parse_number,
-            ) {
-                *value = v as u8;
-            }
-        });
+        velocity = velocity.child(
+            kit::row()
+                .gap(px(theme::TOUCH_GAP))
+                .child(field_label(format!("{name} becomes")))
+                .child(typed_stepper(
+                    f,
+                    format!("midi-velocity-to-{}-{name}", id.0),
+                    value as i32,
+                    1..=127,
+                    &format!("what the {} velocity becomes", name.to_lowercase()),
+                    |n| n.to_string(),
+                    parse_number,
+                    edit_with(route, move |r, n: i32| {
+                        let ends = &mut r.transform.velocities;
+                        if high {
+                            ends.high = n as u8;
+                        } else {
+                            ends.low = n as u8;
+                        }
+                    }),
+                )),
+        );
     }
-    ui.add_space(theme::GAP);
 
-    ui.label(kit::caption("Controller values"));
-    ui.label(kit::hint(
-        "Controller values 0 to 127 are spread across this range, and turned upside down \
-         if the first is the larger.",
-    ));
-    for (name, value) in [
-        ("0", &mut t.controller_values.low),
-        ("127", &mut t.controller_values.high),
+    let mut values = kit::column()
+        .gap(px(4.0))
+        .child(kit::caption("Controller values"))
+        .child(kit::hint(
+            "Controller values 0 to 127 are spread across this range, and turned upside down if \
+             the first is the larger.",
+        ));
+    for (name, value, high) in [
+        ("0", t.controller_values.low, false),
+        ("127", t.controller_values.high, true),
     ] {
-        ui.horizontal(|ui| {
-            field_label(ui, format!("{name} becomes"));
-            let mut v = *value as i32;
-            if kit::stepper(
-                ui,
-                &mut v,
-                0..=127,
-                &format!("what controller value {name} becomes"),
-                |n| n.to_string(),
-                parse_number,
-            ) {
-                *value = v as u8;
-            }
-        });
+        values = values.child(
+            kit::row()
+                .gap(px(theme::TOUCH_GAP))
+                .child(field_label(format!("{name} becomes")))
+                .child(typed_stepper(
+                    f,
+                    format!("midi-value-to-{}-{name}", id.0),
+                    value as i32,
+                    0..=127,
+                    &format!("what controller value {name} becomes"),
+                    |n| n.to_string(),
+                    parse_number,
+                    edit_with(route, move |r, n: i32| {
+                        let ends = &mut r.transform.controller_values;
+                        if high {
+                            ends.high = n as u8;
+                        } else {
+                            ends.low = n as u8;
+                        }
+                    }),
+                )),
+        );
     }
-    if Pill::new("Turn upside down")
-        .kind(Kind::Ghost)
-        .show(ui)
-        .on_hover_text("Swap the two: a pedal pressed down sends what it sent let up")
-        .clicked()
-    {
-        std::mem::swap(&mut t.controller_values.low, &mut t.controller_values.high);
-    }
-    ui.add_space(theme::GAP);
+    values = values.child(
+        kit::row().child(
+            Pill::new(("midi-upside-down", id.0), "Turn upside down")
+                .kind(Kind::Ghost)
+                .tooltip("Swap the two: a pedal pressed down sends what it sent let up")
+                .on_click(f.act.click_with(edit(route, |r| {
+                    let ends = &mut r.transform.controller_values;
+                    std::mem::swap(&mut ends.low, &mut ends.high);
+                }))),
+        ),
+    );
 
-    ui.horizontal(|ui| {
-        let mut renumber = t.controller.is_some();
-        if kit::check(ui, &mut renumber, "Send controllers as")
-            .on_hover_text("Every controller let through is sent as this one (not 120–127)")
-            .changed()
-        {
-            t.controller = renumber.then_some(1);
-        }
-        if let Some(controller) = t.controller.as_mut() {
-            let mut n = *controller as i32;
-            if kit::stepper(
-                ui,
-                &mut n,
+    let renumber = kit::row()
+        .gap(px(theme::TOUCH_GAP))
+        .child(
+            kit::check(
+                ("midi-renumber", id.0),
+                t.controller.is_some(),
+                "Send controllers as",
+                &f.act,
+                edit_with(route, |r, on: bool| {
+                    r.transform.controller = on.then_some(1)
+                }),
+            )
+            .tooltip(kit::tooltip_text(
+                "Every controller let through is sent as this one (not 120–127)",
+            )),
+        )
+        .when_some(t.controller, |this, controller| {
+            this.child(typed_stepper(
+                f,
+                format!("midi-controller-sent-{}", id.0),
+                controller as i32,
                 0..=119,
                 "the controller sent",
                 |n| n.to_string(),
                 parse_number,
-            ) {
-                *controller = n as u8;
-            }
-        }
-    });
-    ui.add_space(theme::GAP);
-
-    ui.horizontal(|ui| {
-        field_label(ui, "Channel");
-        let label = match t.channel {
-            None => "Same as it came in".to_string(),
-            Some(channel) => format!("Channel {}", channel + 1),
-        };
-        let pick = Pill::new(&label).show(ui);
-        kit::menu(&pick, |ui| {
-            if ui
-                .add(Button::selectable(
-                    t.channel.is_none(),
-                    "Same as it came in",
-                ))
-                .clicked()
-            {
-                t.channel = None;
-                ui.close();
-            }
-            for channel in 0..16_u8 {
-                if ui
-                    .add(Button::selectable(
-                        t.channel == Some(channel),
-                        format!("Channel {}", channel + 1),
-                    ))
-                    .clicked()
-                {
-                    t.channel = Some(channel);
-                    ui.close();
-                }
-            }
+                edit_with(route, |r, n: i32| r.transform.controller = Some(n as u8)),
+            ))
         });
-    });
+
+    let label = match t.channel {
+        None => "Same as it came in".to_string(),
+        Some(channel) => format!("Channel {}", channel + 1),
+    };
+    let menu_route = route.clone();
+    let act = f.act.clone();
+    let channel = kit::row()
+        .gap(px(theme::TOUCH_GAP))
+        .child(field_label("Channel"))
+        .child(
+            Pill::new(("midi-channel-to", id.0), label).dropdown_menu(move |menu, _, _| {
+                let route = &menu_route;
+                let mut menu = menu.item(
+                    PopupMenuItem::new("Same as it came in")
+                        .checked(route.transform.channel.is_none())
+                        .on_click(act.click_with(edit(route, |r| r.transform.channel = None))),
+                );
+                for channel in 0..16_u8 {
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Channel {}", channel + 1))
+                            .checked(route.transform.channel == Some(channel))
+                            .on_click(act.click_with(edit(route, move |r| {
+                                r.transform.channel = Some(channel)
+                            }))),
+                    );
+                }
+                menu.max_h(px(420.0)).scrollable(true)
+            }),
+        );
+
+    kit::column()
+        .gap(px(theme::GAP * 2.0))
+        .child(transpose)
+        .child(velocity)
+        .child(values)
+        .child(renumber)
+        .child(channel)
 }
 
 /// The MIDI devices: the ones connected and the ones routes use, inputs
 /// and outputs, each with the name it goes by. A device routes use that is
 /// not connected can hand its routes to one that is.
-fn devices_view(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: &mut Vec<Action>) {
+fn devices_view(info: &MidiInfo<'_>, state: &UiState, f: &mut Frame) -> Div {
+    let mut view = kit::column().gap(px(theme::TOUCH_GAP));
     for (title, connected, used) in [
         (
             "Inputs",
@@ -891,138 +1133,125 @@ fn devices_view(ui: &mut Ui, info: &MidiInfo<'_>, state: &mut UiState, actions: 
                 devices.push(name.clone());
             }
         }
-        kit::section(ui, title, |ui| {
-            if devices.is_empty() {
-                kit::empty_state(
-                    ui,
-                    match title {
-                        "Inputs" => "No MIDI inputs",
-                        _ => "No MIDI outputs",
-                    },
-                    "A device is listed as soon as it is plugged in.",
-                );
-                return;
-            }
-            ui.spacing_mut().item_spacing.y = 4.0;
+        let content = if devices.is_empty() {
+            kit::empty_state(
+                match title {
+                    "Inputs" => "No MIDI inputs",
+                    _ => "No MIDI outputs",
+                },
+                "A device is listed as soon as it is plugged in.",
+            )
+        } else {
+            let mut rows = kit::column().gap(px(4.0));
             for name in &devices {
                 let is_connected = connected.contains(name);
                 let routes = used.iter().filter(|u| *u == name).count();
-                device_row(
-                    ui,
+                rows = rows.child(device_row(
+                    title,
                     name,
                     is_connected,
                     routes,
                     connected,
-                    info,
+                    info.labels,
                     state,
-                    actions,
-                );
+                    f,
+                ));
             }
-        });
+            rows
+        };
+        view = view.child(kit::section(title, content));
     }
-    ui.label(kit::hint(
-        "A name of your own makes routes easier to read, and stays with the session. \
-         When a device is missing, hand its routes to the one that replaces it.",
-    ));
+    view.child(kit::hint(
+        "A name of your own makes routes easier to read, and stays with the session. When a \
+         device is missing, hand its routes to the one that replaces it.",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn device_row(
-    ui: &mut Ui,
+    section: &str,
     name: &str,
     is_connected: bool,
     routes: usize,
     connected: &[String],
-    info: &MidiInfo<'_>,
-    state: &mut UiState,
-    actions: &mut Vec<Action>,
-) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(theme::ROW_HEIGHT);
-        kit::led(ui, if is_connected { Led::On } else { Led::Off });
-        ui.allocate_ui_with_layout(
-            egui::vec2(220.0, theme::TOUCH),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.set_min_width(220.0);
-                ui.add(Label::new(kit::strong(name)).truncate());
-                let word = match (is_connected, routes) {
-                    (true, 0) => "Connected".to_string(),
-                    (true, 1) => "Connected · 1 route".to_string(),
-                    (true, n) => format!("Connected · {n} routes"),
-                    (false, 1) => "Not connected · 1 route".to_string(),
-                    (false, n) => format!("Not connected · {n} routes"),
-                };
-                ui.label(kit::hint(word));
+    labels: &BTreeMap<String, String>,
+    state: &UiState,
+    f: &mut Frame,
+) -> Div {
+    let current = labels.get(name).cloned().unwrap_or_default();
+    let text = match &state.label_draft {
+        Some((device, text)) if device == name => text.clone(),
+        _ => current,
+    };
+    let field = {
+        let port = name.to_string();
+        let blur_port = name.to_string();
+        live_field(
+            f,
+            ElementId::Name(format!("midi-device-label-{section}-{name}").into()),
+            &text,
+            "Name it",
+            move |state, actions, typed| {
+                actions.push(Action::SetMidiPortLabel(port.clone(), typed.clone()));
+                state.label_draft = Some((port.clone(), typed));
             },
-        );
-        let current = info.labels.get(name).cloned().unwrap_or_default();
-        let mut text = match &state.label_draft {
-            Some((device, text)) if device == name => text.clone(),
-            _ => current,
-        };
-        let field = ui.add(kit::text_field(&mut text, "Name it").desired_width(180.0));
-        if field.changed() {
-            actions.push(Action::SetMidiPortLabel(name.to_string(), text.clone()));
-            state.label_draft = Some((name.to_string(), text));
-        } else if !field.has_focus() && state.label_draft.as_ref().is_some_and(|(d, _)| d == name) {
-            state.label_draft = None;
-        }
-        if !is_connected && routes > 0 {
-            let others: Vec<&String> = connected.iter().filter(|c| *c != name).collect();
-            let pick = Pill::new("Move its routes to…")
-                .enabled(!others.is_empty())
-                .show(ui)
-                .on_disabled_hover_text("Connect the device that replaces it first");
-            kit::menu(&pick, |ui| {
-                for other in others {
-                    if ui.button(port_text(info.labels, other)).clicked() {
-                        actions.push(Action::MoveMidiPort(name.to_string(), other.clone()));
-                        ui.close();
-                    }
+        )
+        .on_blur(f, move |state, _, _| {
+            if state
+                .label_draft
+                .as_ref()
+                .is_some_and(|(d, _)| *d == blur_port)
+            {
+                state.label_draft = None;
+            }
+        })
+    };
+    let replace = (!is_connected && routes > 0).then(|| {
+        let others: Vec<(String, String)> = connected
+            .iter()
+            .filter(|c| *c != name)
+            .map(|c| (c.clone(), port_text(labels, c)))
+            .collect();
+        let pick = Pill::new(
+            ElementId::Name(format!("midi-device-move-{section}-{name}").into()),
+            "Move its routes to…",
+        )
+        .enabled(!others.is_empty());
+        if others.is_empty() {
+            pick.tooltip("Connect the device that replaces it first")
+                .into_any_element()
+        } else {
+            let act = f.act.clone();
+            let from = name.to_string();
+            pick.dropdown_menu(move |mut menu, _, _| {
+                for (other, text) in &others {
+                    let (from, other) = (from.clone(), other.clone());
+                    menu = menu.item(PopupMenuItem::new(text.clone()).on_click(
+                        act.click(move || Action::MoveMidiPort(from.clone(), other.clone())),
+                    ));
                 }
-            });
+                menu
+            })
+            .into_any_element()
         }
     });
-}
-
-/// What a plugin's menu offers for MIDI: the routing window, or a first
-/// route to it, and its MIDI mute.
-pub fn plugin_midi_menu(ui: &mut Ui, view: &SlotView, actions: &mut Vec<Action>) {
-    let (slot, routes) = (view.id, view.midi_routes);
-    let label = if routes == 0 {
-        "Play from all MIDI inputs"
-    } else {
-        "MIDI routing…"
-    };
-    let hint = if routes == 0 {
-        "Route every MIDI input to this plugin; change what it lets through in Setup → \
-         MIDI routing"
-    } else {
-        "What MIDI reaches this plugin, and what is changed on the way"
-    };
-    if ui.button(label).on_hover_text(hint).clicked() {
-        actions.push(Action::ShowMidiRouting(Some(slot)));
-        ui.close();
-    }
-    let mut muted = view.midi_mute;
-    let chain_muted = view.midi_muted && !view.midi_mute;
-    if ui
-        .add_enabled_ui(!chain_muted, |ui| kit::check(ui, &mut muted, "MIDI mute"))
-        .inner
-        .on_hover_text(
-            "MIDI routes start no new notes on it; notes already sounding ring on until \
-             their keys are let go",
+    kit::row()
+        .min_h(px(theme::ROW_HEIGHT))
+        .gap(px(theme::TOUCH_GAP))
+        .child(kit::led(if is_connected { Led::On } else { Led::Off }))
+        .child(
+            kit::column()
+                .w(px(220.0))
+                .flex_none()
+                .child(
+                    kit::line(name.to_string())
+                        .font_weight(theme::MEDIUM)
+                        .text_color(theme::INK),
+                )
+                .child(kit::hint(device_word(is_connected, routes))),
         )
-        .on_disabled_hover_text("Its whole chain is MIDI muted")
-        .changed()
-    {
-        actions.push(Action::SetSlotMidiMute(slot, muted));
-    }
-    if ui.button("MIDI learn: MIDI mute").clicked() {
-        actions.push(Action::Learn(ControlTarget::SlotMidiMute { slot }));
-        ui.close();
-    }
+        .child(field.element(f.cx).w(px(180.0)))
+        .children(replace)
 }
 
 #[cfg(test)]
@@ -1072,5 +1301,47 @@ mod tests {
         // Lowering the highest below the lowest takes the lowest with it.
         assert_eq!(ordered(70, 60, KeyEnd::Highest), ValueRange::new(60, 60));
         assert_eq!(ordered(10, 20, KeyEnd::Lowest), ValueRange::new(10, 20));
+    }
+
+    #[test]
+    fn a_channel_pressed_from_every_channel_is_the_only_one() {
+        assert_eq!(channels_pressed(Channels::ALL, 3, false), Channels::only(3));
+        // Another one pressed joins it.
+        let two = channels_pressed(Channels::only(3), 5, false);
+        assert!(two.contains(3) && two.contains(5) && !two.contains(0));
+        // The last one let go is every channel again.
+        assert_eq!(channels_pressed(Channels::only(3), 3, true), Channels::ALL);
+    }
+
+    #[test]
+    fn controllers_are_typed_as_numbers_and_ranges() {
+        let some = Controllers::parse("1, 64-67").unwrap();
+        assert_eq!(controllers_typed(some, "  "), Controllers::ALL);
+        assert_eq!(controllers_typed(Controllers::ALL, "1, 64-67"), some);
+        // What cannot be read changes nothing.
+        assert_eq!(controllers_typed(some, "64-"), some);
+    }
+
+    #[test]
+    fn rows_and_devices_say_what_they_are_doing() {
+        let mut view = RouteView {
+            route: route(),
+            from: "Keys".into(),
+            to: "Piano".into(),
+            place: "Keys chain".into(),
+            resting: None,
+            muted: false,
+            active: false,
+        };
+        assert_eq!(route_word(&view), "Everything, unchanged");
+        view.muted = true;
+        assert_eq!(route_word(&view), "Piano is MIDI muted");
+        view.route.enabled = false;
+        assert_eq!(route_word(&view), "Off");
+        view.resting = Some("Piano is not loaded".into());
+        assert_eq!(route_word(&view), "Piano is not loaded");
+        assert_eq!(device_word(true, 0), "Connected");
+        assert_eq!(device_word(true, 2), "Connected · 2 routes");
+        assert_eq!(device_word(false, 1), "Not connected · 1 route");
     }
 }
