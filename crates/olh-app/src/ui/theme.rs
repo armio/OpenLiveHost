@@ -224,6 +224,10 @@ fn components(cx: &mut App) {
         t.scrollbar = c(with_alpha(GROUND, 0.0));
         t.scrollbar_thumb = c(RING);
         t.scrollbar_thumb_hover = c(RING_LOUD);
+        // A list with more in it than shows keeps its scrollbar in view, as
+        // it did before: a plugin cut in half at the bottom of a chain then
+        // reads as "scroll for more", not as a mistake.
+        t.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
         t.overlay = c(with_alpha(GROUND, 0.6));
     });
 }
