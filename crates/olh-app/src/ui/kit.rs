@@ -577,13 +577,27 @@ impl RenderOnce for Pill {
     }
 }
 
-/// A tooltip builder for `.tooltip(...)` on any element with an id.
+/// A tooltip builder for `.tooltip(...)` on any element with an id: a few
+/// words, wrapped when they run long.
 pub fn tooltip_text(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut Gpui) -> gpui_kit::AnyView + 'static {
     let text: SharedString = text.into();
-    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    move |window, cx| {
+        let text = text.clone();
+        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+            div()
+                .max_w(px(TOOLTIP_WIDTH))
+                .py(px(2.0))
+                .line_height(gpui_kit::relative(1.35))
+                .child(text.clone())
+        })
+        .build(window, cx)
+    }
 }
+
+/// How wide a tooltip grows before its text wraps.
+pub const TOOLTIP_WIDTH: f32 = 340.0;
 
 /// A round button that shows only a symbol. `name` says what it does, in
 /// its tooltip. The symbol is small; what is pressed is a fingertip across.
