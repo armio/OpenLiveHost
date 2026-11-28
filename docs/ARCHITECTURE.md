@@ -694,6 +694,15 @@ get their own native windows. `Engine::idle` is called every frame; it
 drains the queues from the audio thread, finishes pending plugin teardown
 and gives plugins their main-thread time.
 
+GPUI puts up no menu bar of its own, so `menus.rs` gives the app the one a
+Mac app has: the application menu, the session's commands, Edit for the
+text fields, and the Window menu with full screen. Its items are GPUI
+actions handled by the app (a global points them at it), so they work
+while a plugin's editor is in front, and their shortcuts work where there
+is no menu bar (Ctrl for ⌘). Quit closes the window, which tidies up as
+closing it by hand does. The full-screen item is put up again as Enter or
+Exit when the window goes in or out of full screen.
+
 ### Plugin thumbnails
 
 A chain row can show a picture of the plugin's editor. `capture` (macOS)
