@@ -365,6 +365,9 @@ pub struct UiState {
     pub show_controllers: bool,
     /// Pictures of plugin editors in the chains.
     pub show_thumbnails: bool,
+    /// Whether to look for a new version as the app opens; `None` where
+    /// the app cannot update itself (no Sparkle in this build).
+    pub check_updates: Option<bool>,
     pub show_transport: bool,
     /// The controller and control chosen in the Controllers window.
     pub selected_controller: Option<olh_core::session::ControllerId>,

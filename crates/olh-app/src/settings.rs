@@ -53,6 +53,9 @@ pub struct AppSettings {
     pub plugin_list_width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_column_width: Option<f32>,
+    /// Look for a new version as the app opens (where it can update).
+    #[serde(default = "shown")]
+    pub check_for_updates: bool,
 }
 
 fn shown() -> bool {
@@ -77,6 +80,7 @@ impl Default for AppSettings {
             timeline_height: None,
             plugin_list_width: None,
             show_column_width: None,
+            check_for_updates: true,
         }
     }
 }

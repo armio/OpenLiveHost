@@ -13,6 +13,11 @@ name: Release
 # Anyway (the release notes say how). If Developer ID secrets are ever added
 # (docs/RELEASING.md), it is signed and notarized instead and opens like any
 # other app.
+#
+# Updates: when the app carries Sparkle (packaging/macos/sparkle-public-key.txt),
+# a tag also signs the disk image with SPARKLE_ED_PRIVATE_KEY and writes the
+# update feed, and the release is drafted in the public releases repository
+# (RELEASES_REPO_TOKEN), where installed apps look for it once published.
 
 on:
   push:
@@ -48,6 +53,8 @@ jobs:
       APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
       APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
       APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+      SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+      RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
@@ -136,17 +143,56 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # The app takes only updates signed with the key whose public half it
+      # carries; the signature is checked against it before anything is
+      # published.
+      - name: Sign the update and write the feed
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if [ ! -s packaging/macos/sparkle-public-key.txt ]; then
+            echo "::warning::No packaging/macos/sparkle-public-key.txt: this version cannot update itself (docs/RELEASING.md)."
+            exit 0
+          fi
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then
+            echo "::error::The app carries Sparkle but the SPARKLE_ED_PRIVATE_KEY secret is missing: the update could not be signed (docs/RELEASING.md)."
+            exit 1
+          fi
+          packaging/macos/make-appcast.sh target/dist/OpenLiveHost-*.dmg
+
       - name: Draft the release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes=packaging/macos/release-notes.md
+          install=packaging/macos/release-notes.md
           if [ -n "${SIGN_IDENTITY:-}" ]; then
-            notes=packaging/macos/release-notes-notarized.md
+            install=packaging/macos/release-notes-notarized.md
           fi
-          gh release create "$GITHUB_REF_NAME" target/dist/*.dmg --draft \
-            --title "OpenLiveHost ${GITHUB_REF_NAME#v}" --notes-file "$notes"
+          {
+            echo "## What's new"
+            echo
+            perl -0pe 's/<!--.*?-->\s*//gs' packaging/macos/whats-new.md
+            echo
+            cat "$install"
+          } > "$RUNNER_TEMP/notes.md"
+          files=(target/dist/*.dmg)
+          if [ -f target/dist/appcast.xml ]; then
+            files+=(target/dist/appcast.xml)
+          fi
+          if [ -n "$RELEASES_REPO_TOKEN" ]; then
+            # Public, so installed apps can download it without signing in.
+            repo=$(. packaging/macos/sparkle.sh && echo "$releases_repo")
+            GH_TOKEN=$RELEASES_REPO_TOKEN gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --repo "$repo" --draft \
+              --title "OpenLiveHost ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"
+            echo "::notice::Drafted in $repo: publish it there, and installed apps will offer it."
+          else
+            if [ -f target/dist/appcast.xml ]; then
+              echo "::warning::No RELEASES_REPO_TOKEN secret: drafted here, where installed apps cannot download it (docs/RELEASING.md)."
+            fi
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --draft \
+              --title "OpenLiveHost ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
 
       - name: Forget the certificate
         if: always() && env.KEYCHAIN != ''

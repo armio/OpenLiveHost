@@ -12,8 +12,9 @@ opens like any other app: see the last section.
 
 ## A release
 
-1. Set the new version in `Cargo.toml` (`[workspace.package] version`) and
-   merge that to `main`.
+1. Set the new version in `Cargo.toml` (`[workspace.package] version`),
+   write what is new in `packaging/macos/whats-new.md` (it heads the release
+   page and is what the update window shows), and merge that to `main`.
 2. Tag it with the same version and push the tag:
 
    ```bash
@@ -25,14 +26,93 @@ opens like any other app: see the last section.
    ```
 
 3. In 15–20 minutes the workflow drafts a GitHub release with the disk
-   image. Write what is new under *What's new* (the install steps are
-   already there) and press *Publish*.
+   image (and, once updates are set up, the update feed) in the public
+   releases repository. Look it over and press *Publish*: from then on,
+   installed copies offer it.
 
 The workflow refuses a tag that does not match the version in `Cargo.toml`,
 so the app never says one version and the download another.
 
 To get a disk image without making a release, use *Actions → Release → Run
 workflow*: it is kept with the run, under *Artifacts*, for 30 days.
+
+## Updates
+
+The app updates itself with [Sparkle](https://sparkle-project.org), the
+updater most Mac apps outside the App Store use. As it opens (never while it
+runs), it looks at the update feed, `appcast.xml` in the latest release of
+the public repository `armio/OpenLiveHost-releases`; when there is a newer
+version it shows what is new and offers to install it, which restarts the
+app. *OpenLiveHost → Check for Updates…* looks at any time, and *Setup →
+Check for updates when opening* turns the look at opening off. It never
+installs anything without being asked.
+
+Every update is signed with a private key whose public half the app
+carries; the app installs nothing else. A release is checked against that
+key before it is drafted, so a version can always be updated by the one
+before it.
+
+### Setting it up, once
+
+1. **The public repository.** On GitHub, create
+   `armio/OpenLiveHost-releases`, public, with a README (a release needs a
+   commit to point at). It only ever holds releases: the source stays
+   private.
+2. **A token to publish there.** *GitHub → Settings → Developer settings →
+   Fine-grained tokens → Generate new token*: resource owner `armio`, *Only
+   select repositories* → `OpenLiveHost-releases`, permission *Contents:
+   Read and write*. Store it:
+
+   ```bash
+   gh secret set RELEASES_REPO_TOKEN --repo armio/OpenLiveHost
+   ```
+
+3. **The signing key**, on your Mac. Download `Sparkle-2.10.1.tar.xz` from
+   [Sparkle's releases](https://github.com/sparkle-project/Sparkle/releases/tag/2.10.1)
+   and unpack it, then in that folder:
+
+   ```bash
+   ./bin/generate_keys
+   ```
+
+   It keeps the private key in your login keychain and prints the public
+   key. Put the public key, alone, in `packaging/macos/sparkle-public-key.txt`
+   and merge it to `main`. Then export the private key, store it, and delete
+   the file:
+
+   ```bash
+   ./bin/generate_keys -x sparkle-private-key.txt
+   ```
+
+   ```bash
+   gh secret set SPARKLE_ED_PRIVATE_KEY --repo armio/OpenLiveHost < sparkle-private-key.txt
+   ```
+
+   ```bash
+   rm sparkle-private-key.txt
+   ```
+
+   Keep the key in your keychain: it is the only copy outside GitHub, and
+   without it no installed copy would take another update.
+
+Until `sparkle-public-key.txt` exists the app is built without Sparkle and
+cannot update itself; a release made then has to be replaced by hand once.
+
+### What goes where
+
+- `packaging/macos/sparkle.sh`: the Sparkle release (and its checksum), the
+  public repository and the feed's address.
+- `build-app.sh` puts `Sparkle.framework` in the app with the feed and the
+  public key in its Info.plist, and signs Sparkle's parts as it signs the
+  app (they only talk to code signed by the same team).
+- `make-appcast.sh` signs the disk image, checks the signature against the
+  public key (`check-update-signature.swift`) and writes `appcast.xml`.
+- The Release workflow does both for a tag and drafts the release in the
+  public repository.
+
+Without a Developer ID, macOS treats each version as a new app for the
+microphone permission and asks again after an update. With one (below), it
+keeps it.
 
 ## Who can download it
 

@@ -603,7 +603,11 @@ struct SetupChecks {
     browser: bool,
     timeline: bool,
     thumbnails: bool,
+    updates: bool,
 }
+
+const UPDATES_TIP: &str = "As the app opens, look for a new version and offer it. Never while \
+     a show runs: OpenLiveHost > Check for Updates… looks at any time. Kept on this computer.";
 
 const ACROSS_TIP: &str = "Let settings and snapshots of one kind of plugin be put on another, \
      parameter by parameter: between two versions or formats of a plugin, say. A reverb's \
@@ -725,8 +729,10 @@ fn menus(info: &TopBarInfo<'_>, state: &UiState, f: &mut Frame) -> Div {
         browser: state.show_browser,
         timeline: state.show_timeline,
         thumbnails: state.show_thumbnails,
+        updates: state.check_updates.unwrap_or(false),
     };
     checks.update(f.cx, |checks, _| *checks = now);
+    let can_update = state.check_updates.is_some();
     let setup = {
         let act = act.clone();
         menu_word("setup-menu", "Setup").dropdown_menu(move |menu, _, _| {
@@ -856,6 +862,15 @@ fn menus(info: &TopBarInfo<'_>, state: &UiState, f: &mut Frame) -> Div {
                     THUMBNAILS_TIP,
                     |c| c.thumbnails,
                     |state, _, on| state.show_thumbnails = on,
+                ));
+            }
+            if can_update {
+                menu = menu.item(closing(
+                    "updates",
+                    "Check for updates when opening",
+                    UPDATES_TIP,
+                    |c| c.updates,
+                    |state, _, on| state.check_updates = Some(on),
                 ));
             }
             menu.separator().item(menu_item(

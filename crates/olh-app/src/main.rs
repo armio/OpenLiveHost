@@ -11,6 +11,7 @@ mod screenshot;
 mod settings;
 mod thumbnails;
 mod ui;
+mod updates;
 
 use std::path::PathBuf;
 

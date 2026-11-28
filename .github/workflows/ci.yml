@@ -107,12 +107,18 @@ jobs:
           wait $APP
       # Build OpenLiveHost.app and open it the way the Finder does, through
       # LaunchServices: the bundle, its Info.plist, its signature and the app
-      # starting without a terminal. It writes its log to a file.
+      # starting without a terminal. It writes its log to a file. A test key
+      # (whose private half nobody has) puts Sparkle in it, so the updater
+      # is fetched, signed, loaded and started as in a release.
       - name: Open the app bundle
+        env:
+          SPARKLE_PUBLIC_ED_KEY: J7XJjQtMvtJMuwJNc9uaaHNX0bh7KnLJf6Dmo9gtQCM=
         run: |
           packaging/macos/build-app.sh --debug
+          codesign --verify --strict --deep target/debug/OpenLiveHost.app
           open -W target/debug/OpenLiveHost.app --args --demo --null-audio --size 1280x800 --exit-after 8
           grep "OpenLiveHost .* starting" ~/Library/Logs/OpenLiveHost/OpenLiveHost.log
+          grep "updates: Sparkle started" ~/Library/Logs/OpenLiveHost/OpenLiveHost.log
       - name: Keep the screenshots
         if: always()
         uses: actions/upload-artifact@v4

@@ -18,6 +18,7 @@ actions!(
     openlivehost,
     [
         About,
+        CheckForUpdates,
         HideApp,
         HideOthers,
         ShowAll,
@@ -42,6 +43,12 @@ pub fn init(cx: &mut Gpui) {
     cx.bind_keys(bindings(cfg!(target_os = "macos")));
 
     cx.on_action(|_: &About, _| about());
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        if let Some(target) = cx.try_global::<Target>() {
+            let act = target.0.clone();
+            act.with_app(cx, |app| app.check_for_updates());
+        }
+    });
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -64,7 +71,7 @@ pub fn init(cx: &mut Gpui) {
     cx.on_action(|_: &Zoom, cx| with_window(cx, Window::zoom_window));
     cx.on_action(|_: &ToggleFullScreen, cx| with_window(cx, Window::toggle_fullscreen));
 
-    cx.set_menus(menus(false));
+    cx.set_menus(menus(false, false));
 }
 
 /// The shortcuts, on macOS (`mac`) or elsewhere: ⌘ there is Ctrl here, and
@@ -93,17 +100,20 @@ fn bindings(mac: bool) -> Vec<KeyBinding> {
     }
 }
 
-/// Put the menu bar up again, its full-screen item saying what it does
-/// now.
-pub fn full_screen_changed(cx: &mut Gpui, full_screen: bool) {
-    cx.set_menus(menus(full_screen));
+/// Put the menu bar up again: its full-screen item says what it does now,
+/// and *Check for Updates…* is there where the app can update itself.
+pub fn set(cx: &mut Gpui, full_screen: bool, updates: bool) {
+    cx.set_menus(menus(full_screen, updates));
 }
 
 /// The menus, top to bottom.
-pub fn menus(full_screen: bool) -> Vec<Menu> {
+pub fn menus(full_screen: bool, updates: bool) -> Vec<Menu> {
+    let mut app = vec![MenuItem::action("About OpenLiveHost", About)];
+    if updates {
+        app.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+    }
     vec![
-        Menu::new("OpenLiveHost").items([
-            MenuItem::action("About OpenLiveHost", About),
+        Menu::new("OpenLiveHost").items(app.into_iter().chain([
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
@@ -112,7 +122,7 @@ pub fn menus(full_screen: bool) -> Vec<Menu> {
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit OpenLiveHost", Quit),
-        ]),
+        ])),
         Menu::new("Session").items([
             MenuItem::action("New", NewSession),
             MenuItem::action("Open…", OpenSession),
@@ -185,8 +195,8 @@ fn about() {}
 mod tests {
     use super::*;
 
-    fn names(full_screen: bool) -> Vec<(String, Vec<String>)> {
-        menus(full_screen)
+    fn names(full_screen: bool, updates: bool) -> Vec<(String, Vec<String>)> {
+        menus(full_screen, updates)
             .into_iter()
             .map(|menu| {
                 let items = menu
@@ -214,7 +224,7 @@ mod tests {
 
     #[test]
     fn the_menu_bar_has_what_a_mac_app_has() {
-        let menus = names(false);
+        let menus = names(false, false);
         let titles: Vec<&str> = menus.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(titles, ["OpenLiveHost", "Session", "Edit", "Window"]);
         let app = &menus[0].1;
@@ -228,9 +238,18 @@ mod tests {
         }
         assert_eq!(app.last().map(String::as_str), Some("Quit OpenLiveHost"));
         assert!(menus[3].1.iter().any(|name| name == "Enter Full Screen"));
-        assert!(names(true)[3]
+        assert!(names(true, false)[3]
             .1
             .iter()
             .any(|name| name == "Exit Full Screen"));
+        // Check for Updates… only where the app can update itself.
+        let updates = |on| {
+            names(false, on)[0]
+                .1
+                .iter()
+                .any(|name| name == "Check for Updates…")
+        };
+        assert!(!updates(false));
+        assert!(updates(true));
     }
 }

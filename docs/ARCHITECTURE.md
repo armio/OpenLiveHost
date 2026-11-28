@@ -703,6 +703,18 @@ is no menu bar (Ctrl for ⌘). Quit closes the window, which tidies up as
 closing it by hand does. The full-screen item is put up again as Enter or
 Exit when the window goes in or out of full screen.
 
+Updates come through Sparkle (`updates.rs`). The framework is not linked:
+the app loads `Contents/Frameworks/Sparkle.framework` with `NSBundle` when
+it starts, only if its Info.plist has the feed and the public key, and
+talks to `SPUStandardUpdaterController` through the Objective-C runtime. A
+build without it has no updater, and *Check for Updates…* is left out of
+the menu. Sparkle's scheduled checks are off, and so is its asking about
+them (`SUEnableAutomaticChecks` false), and it may not install unasked
+(`SUAllowsAutomaticUpdates` false): the app asks for one quiet check as it
+opens, unless turned off or quitting by itself, so an update window never
+appears in the middle of a show. See
+[RELEASING.md](RELEASING.md#updates) for the keys and the feed.
+
 ### Plugin thumbnails
 
 A chain row can show a picture of the plugin's editor. `capture` (macOS)

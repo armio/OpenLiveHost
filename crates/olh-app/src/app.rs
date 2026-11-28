@@ -126,6 +126,8 @@ pub struct App {
     /// Whether the window was in full screen when the menu bar was last
     /// put up, so its item says Enter or Exit.
     full_screen: bool,
+    /// Sparkle, where this build can update itself (`updates`).
+    updater: Option<crate::updates::Updater>,
 }
 
 impl App {
@@ -152,6 +154,17 @@ impl App {
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
         let show_thumbnails = settings.show_plugin_thumbnails;
+        let updater = match crate::updates::Updater::start() {
+            Ok(updater) => {
+                log::info!("updates: Sparkle started");
+                Some(updater)
+            }
+            Err(why) => {
+                log::info!("updates: none ({why})");
+                None
+            }
+        };
+        let check_updates = updater.as_ref().map(|_| settings.check_for_updates);
         let mut panel_sizes = kit::PanelSizes::default();
         for (edge, size) in [
             (kit::Edge::Timeline, settings.timeline_height),
@@ -177,6 +190,7 @@ impl App {
                 show_browser,
                 show_thumbnails,
                 panel_sizes,
+                check_updates,
                 ..UiState::default()
             },
             session_path: None,
@@ -206,9 +220,19 @@ impl App {
             focus: cx.focus_handle(),
             shut_down: false,
             full_screen: false,
+            updater,
         };
         // The menu bar's session items act on this app.
         cx.set_global(crate::menus::Target(app.act.clone()));
+        crate::menus::set(cx, false, app.updater.is_some());
+        // Once, as the app opens, and never while it runs a show: only a
+        // new version is shown. Automated runs (which quit by themselves)
+        // do not look.
+        if let Some(updater) = &app.updater {
+            if app.settings.check_for_updates && options.exit_after.is_none() {
+                updater.check_quietly();
+            }
+        }
         if app.settings.agent_control {
             app.agents.set_enabled(true);
             if let Some(problem) = app.agents.problem.clone() {
@@ -2590,6 +2614,12 @@ impl App {
         }
         self.mark_dropouts();
         self.poll_rescan();
+        if let Some(on) = self.state.check_updates {
+            if on != self.settings.check_for_updates {
+                self.settings.check_for_updates = on;
+                self.settings.save();
+            }
+        }
         if self.state.show_timeline != self.settings.show_cpu_timeline
             || self.state.show_browser != self.settings.show_plugin_list
             || self.state.show_thumbnails != self.settings.show_plugin_thumbnails
@@ -2639,6 +2669,14 @@ impl Drop for App {
 }
 
 impl App {
+    /// *Check for Updates…*: look now, and say what was found.
+    pub(crate) fn check_for_updates(&mut self) {
+        match &self.updater {
+            Some(updater) => updater.check_now(),
+            None => self.error("This build cannot update itself"),
+        }
+    }
+
     /// Remember how big the timeline and the side columns were left, once
     /// a second rather than on every move of a drag.
     fn keep_panel_sizes(&mut self) {
@@ -2668,7 +2706,7 @@ impl Render for App {
         self.update_title(window);
         if window.is_fullscreen() != self.full_screen {
             self.full_screen = window.is_fullscreen();
-            crate::menus::full_screen_changed(cx, self.full_screen);
+            crate::menus::set(cx, self.full_screen, self.updater.is_some());
         }
         // Nothing has the keyboard: the app takes it, for the shortcuts.
         if window.focused(cx).is_none() {

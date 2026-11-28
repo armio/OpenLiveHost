@@ -386,7 +386,9 @@ The menu bar has the session's commands (New ⌘N, Open ⌘O, Save ⌘S, Save
 as ⇧⌘S), an Edit menu for the text fields, and the Window menu: Minimize
 ⌘M, Zoom, and full screen (⌃⌘F, or the window's green button). In full
 screen the menu bar comes down when the pointer reaches the top of the
-screen. A gain whose figure has the keyboard moves with the arrow keys
+screen. The app looks for a new version as it opens, never during a show,
+and offers to install it; *OpenLiveHost → Check for Updates…* looks at any
+time ([docs/RELEASING.md](docs/RELEASING.md#updates)). A gain whose figure has the keyboard moves with the arrow keys
 (Shift for tenths, Home for 0 dB). [docs/DESIGN.md](docs/DESIGN.md)
 describes how the interface is put together.
 
