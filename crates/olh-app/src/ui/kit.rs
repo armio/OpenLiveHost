@@ -1098,7 +1098,12 @@ pub struct Panel {
     pub title: SharedString,
     pub width: f32,
     pub default_position: (f32, f32),
+    /// Actions its close button asks for, besides closing it.
+    pub on_close: Option<OnClose>,
 }
+
+/// What else a floating window's close button does.
+pub type OnClose = Rc<dyn Fn(&mut UiState, &mut Vec<Action>)>;
 
 impl Panel {
     pub fn new(id: &'static str, title: impl Into<SharedString>) -> Self {
@@ -1107,6 +1112,7 @@ impl Panel {
             title: title.into(),
             width: 480.0,
             default_position: (320.0, 120.0),
+            on_close: None,
         }
     }
 
@@ -1117,6 +1123,13 @@ impl Panel {
 
     pub fn at(mut self, x: f32, y: f32) -> Self {
         self.default_position = (x, y);
+        self
+    }
+
+    /// What else closing it does: the actions it asks for (a learn it
+    /// started stops).
+    pub fn on_close(mut self, f: impl Fn(&mut UiState, &mut Vec<Action>) + 'static) -> Self {
+        self.on_close = Some(Rc::new(f));
         self
     }
 
@@ -1141,6 +1154,7 @@ impl Panel {
                 .min((viewport.height - px(60.0)).max(px(0.0)));
         let max_height = (viewport.height - y - px(theme::GAP)).max(px(160.0));
         let close_act = act.clone();
+        let on_close = self.on_close.clone();
         let raise_act = act.clone();
         let grab = Rc::new(Cell::new(gpui_kit::point(px(0.0), px(0.0))));
         let title_bar = row()
@@ -1152,8 +1166,14 @@ impl Panel {
             .cursor_grab()
             .child(div().flex_1().child(heading(self.title.clone())))
             .child(
-                IconButton::new((id, 1usize), Glyph::Close, "Close")
-                    .on_click(move |_, _, cx| close_act.state(cx, |state| close(state))),
+                IconButton::new((id, 1usize), Glyph::Close, "Close").on_click(move |_, _, cx| {
+                    close_act.update(cx, |state, actions| {
+                        close(state);
+                        if let Some(also) = &on_close {
+                            also(state, actions);
+                        }
+                    })
+                }),
             )
             .on_drag(
                 PanelDrag {
