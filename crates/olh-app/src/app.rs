@@ -121,6 +121,8 @@ pub struct App {
     /// The window's own keyboard focus: it has the keyboard whenever no
     /// field or control does, so the shortcuts reach the app.
     focus: gpui_kit::FocusHandle,
+    /// Editors closed, audio stopped and settings kept.
+    shut_down: bool,
 }
 
 impl App {
@@ -188,6 +190,7 @@ impl App {
             ui_requests: Vec::new(),
             act: Act::new(cx.weak_entity()),
             focus: cx.focus_handle(),
+            shut_down: false,
         };
         if app.settings.agent_control {
             app.agents.set_enabled(true);
@@ -2599,11 +2602,23 @@ impl App {
     }
 
     /// Close editors, stop the audio and keep the settings, as the app
-    /// quits.
+    /// quits. Done once, however the app goes.
     pub fn shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
         self.editors.close_all(&mut self.engine);
         self.audio.stop(&mut self.engine);
         self.settings.save();
+    }
+}
+
+impl Drop for App {
+    /// Closing the window takes the app with it before the app is told it
+    /// is quitting: tidy up here too, before the engine goes.
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
