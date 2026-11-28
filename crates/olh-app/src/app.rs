@@ -123,6 +123,9 @@ pub struct App {
     focus: gpui_kit::FocusHandle,
     /// Editors closed, audio stopped and settings kept.
     shut_down: bool,
+    /// Whether the window was in full screen when the menu bar was last
+    /// put up, so its item says Enter or Exit.
+    full_screen: bool,
 }
 
 impl App {
@@ -202,7 +205,10 @@ impl App {
             act: Act::new(cx.weak_entity()),
             focus: cx.focus_handle(),
             shut_down: false,
+            full_screen: false,
         };
+        // The menu bar's session items act on this app.
+        cx.set_global(crate::menus::Target(app.act.clone()));
         if app.settings.agent_control {
             app.agents.set_enabled(true);
             if let Some(problem) = app.agents.problem.clone() {
@@ -2348,7 +2354,8 @@ impl App {
     }
 
     /// The keyboard shortcuts. Space plays and stops unless a field is
-    /// being typed in; the others hold ⌘ (Ctrl elsewhere) or ⌥.
+    /// being typed in; the others hold ⌘ (Ctrl elsewhere) or ⌥. New, Open
+    /// and Save are the menu bar's (see `menus`).
     fn key_down(&mut self, event: &KeyDownEvent, typing: bool) -> bool {
         let keystroke = &event.keystroke;
         let m = keystroke.modifiers;
@@ -2359,9 +2366,6 @@ impl App {
         };
         let key = keystroke.key.as_str();
         let action = match (command, m.alt, m.shift, key) {
-            (true, false, false, "s") => Action::SaveSession,
-            (true, false, false, "o") => Action::OpenSession,
-            (true, false, false, "n") => Action::NewSession,
             // Cue lists, as LiveProfessor has them: ⌥↑ and ⌥↓ step, ⌘⎋ stops
             // everything; ⌥↩ is GO and ⌥← is Back, ⌥ Home goes to the top.
             (true, false, false, "escape") => Action::StopAllCues,
@@ -2662,6 +2666,10 @@ impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.window_requests(window);
         self.update_title(window);
+        if window.is_fullscreen() != self.full_screen {
+            self.full_screen = window.is_fullscreen();
+            crate::menus::full_screen_changed(cx, self.full_screen);
+        }
         // Nothing has the keyboard: the app takes it, for the shortcuts.
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);

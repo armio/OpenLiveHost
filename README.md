@@ -382,10 +382,13 @@ timeline, to reset the dropout count, for the MIDI assignments.
 Removing a chain or a plugin, deleting a snapshot and replacing a session
 with unsaved changes ask first: none of them can be undone.
 
-Everything can be reached with Tab; a gain whose figure has the keyboard
-moves with the arrow keys (Shift for tenths, Home for 0 dB). ⌘+ and ⌘− zoom the whole window, for a screen that is further
-away. [docs/DESIGN.md](docs/DESIGN.md) describes how the interface is put
-together.
+The menu bar has the session's commands (New ⌘N, Open ⌘O, Save ⌘S, Save
+as ⇧⌘S), an Edit menu for the text fields, and the Window menu: Minimize
+⌘M, Zoom, and full screen (⌃⌘F, or the window's green button). In full
+screen the menu bar comes down when the pointer reaches the top of the
+screen. A gain whose figure has the keyboard moves with the arrow keys
+(Shift for tenths, Home for 0 dB). [docs/DESIGN.md](docs/DESIGN.md)
+describes how the interface is put together.
 
 ### The CPU timeline
 

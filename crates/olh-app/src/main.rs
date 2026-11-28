@@ -6,6 +6,7 @@ mod app;
 mod capture;
 mod editor_window;
 mod logging;
+mod menus;
 mod screenshot;
 mod settings;
 mod thumbnails;
@@ -116,6 +117,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             ui::theme::apply(cx);
+            menus::init(cx);
             cx.activate(true);
             let window_options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(
