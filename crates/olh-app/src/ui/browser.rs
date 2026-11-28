@@ -8,11 +8,11 @@ use olh_core::{ChainId, PluginDescriptor, PluginFormat, SlotId, Widths};
 use super::chains::grouped;
 use super::kit::{self, Glyph, Kind, Pill};
 use super::snapshots::{card_heading, hinted_item, menu_note, one_line, pill_input};
+use super::widgets::Tip;
 use super::{theme, Action, ChainView, UiState};
 
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, uniform_list, Anchor, AnyElement, Entity, InteractiveElement, IntoElement,
@@ -359,7 +359,6 @@ fn plugin_line(
     let shortcut = target
         .filter(|_| refusal.is_none())
         .map(|chain| (chain.id, plugin.clone()));
-    let tip = PluginTip::of(plugin);
     let name = div()
         .id(SharedString::from(format!("plugin-name:{key}")))
         .flex_1()
@@ -375,10 +374,7 @@ fn plugin_line(
         .hover(|s| s.bg(theme::ROW).text_color(theme::INK))
         .active(|s| s.bg(theme::ROW_HOVER))
         .child(kit::line(plugin.name.clone()))
-        .tooltip(move |window, cx| {
-            let tip = tip.clone();
-            Tooltip::element(move |_, _| tip.element()).build(window, cx)
-        })
+        .tooltip(plugin_tip(plugin).build())
         .when_some(shortcut, |this, (chain, plugin)| {
             let act = act.clone();
             this.on_click(move |event, _, cx| {
@@ -421,34 +417,15 @@ fn add_to_menu(
 
 /// What the tooltip of a plugin's name says: its name, format, category and
 /// version, the widths it runs at, and its id.
-#[derive(Clone)]
-struct PluginTip {
-    name: SharedString,
-    line: SharedString,
-    widths: Option<SharedString>,
-    id: SharedString,
-}
-
-impl PluginTip {
-    fn of(plugin: &PluginDescriptor) -> Self {
-        Self {
-            name: plugin.name.clone().into(),
-            line: plugin_line_text(plugin).into(),
-            widths: plugin.widths.map(|w| Widths::describe(w).into()),
-            id: plugin.id.clone().into(),
-        }
-    }
-
-    fn element(&self) -> gpui_kit::Div {
-        kit::column()
-            .gap(px(2.0))
-            .child(kit::strong(self.name.clone()))
-            .child(kit::body(self.line.clone()))
-            .when_some(self.widths.clone(), |this, widths| {
-                this.child(kit::body(widths))
-            })
-            .child(kit::hint(self.id.clone()))
-    }
+fn plugin_tip(plugin: &PluginDescriptor) -> Tip {
+    let tip = Tip::new()
+        .strong(plugin.name.clone())
+        .text(plugin_line_text(plugin));
+    let tip = match plugin.widths {
+        Some(widths) => tip.text(Widths::describe(widths)),
+        None => tip,
+    };
+    tip.hint(plugin.id.clone())
 }
 
 /// `VST3 · Fx|Delay · v1.2`: a plugin's format, then its category and
@@ -505,6 +482,17 @@ mod tests {
             ..eight
         };
         assert_eq!(stereo.refusal(&saturn), None);
+    }
+
+    #[test]
+    fn a_plugins_tooltip_says_what_it_is() {
+        let mut saturn = plugin("Saturn", "Fx", "2.1");
+        assert_eq!(
+            plugin_tip(&saturn).texts(),
+            vec!["Saturn", "VST3 · Fx · v2.1", "id-Saturn"]
+        );
+        saturn.widths = Some(Widths::of([2]));
+        assert_eq!(plugin_tip(&saturn).texts()[2], Widths::of([2]).describe());
     }
 
     #[test]

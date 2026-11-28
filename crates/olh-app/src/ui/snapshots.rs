@@ -1254,6 +1254,8 @@ fn rename_field(
         }
     });
     let input = field.read(f.cx).input.clone();
+    // A press anywhere else takes the keyboard from it.
+    f.text_field(&input);
     if !field.read(f.cx).focused {
         let window = &mut *f.window;
         input.update(f.cx, |input, cx| input.focus(window, cx));
@@ -1270,7 +1272,7 @@ fn rename_field(
                 cx.stop_propagation();
             }
         })
-        // Pressing anywhere else finishes, as leaving the field does.
+        // A press anywhere else renames, as leaving the field does.
         .on_mouse_down_out(move |_, _, cx| {
             commit.update(cx, move |state, actions| renaming.commit(state, actions));
         })
@@ -1553,12 +1555,12 @@ fn snapshot_row(
         })
         .on_drag(
             CarriedSnapshot { id, name },
-            move |carried: &CarriedSnapshot, _, window, cx| {
+            move |carried: &CarriedSnapshot, grab, window, cx| {
                 carrying.update(cx, |carrying, _| carrying.snapshot = Some(carried.id));
                 // The list takes the keyboard while it is carried, so that
                 // Escape can put it back.
                 window.focus(&focus, cx);
-                cx.new(|_| drag::Ghost::new(carried.name.clone()))
+                cx.new(|_| drag::Ghost::new(carried.name.clone()).grabbed_at(grab))
             },
         );
     ctx.listen_for_drops(line, index)
