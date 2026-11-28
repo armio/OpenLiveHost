@@ -408,7 +408,10 @@ how much of the time (*Performance cores only* when none did).
 - The figures above the graph (average, peak and when it happened) describe
   what is currently in view.
 - *Export…* saves the whole recording as a CSV file.
-- Drag the top edge of the strip to make it taller.
+- Drag the top edge of the strip to make it taller or shorter; double-click
+  the edge to put it back. The plugin list and the cues and snapshots column
+  are made wider the same way, by the edge they share with the chains. The
+  sizes are kept for the next time the app opens.
 
 Click *CPU* in the header to hide or show it. Recording continues either
 way, and survives audio device restarts.

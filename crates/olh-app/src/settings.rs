@@ -45,6 +45,14 @@ pub struct AppSettings {
     /// its local socket (`olh mcp`, `olh do`).
     #[serde(default = "shown")]
     pub agent_control: bool,
+    /// How tall the CPU timeline is, and how wide the plugin list and the
+    /// cues and snapshots are, as they were left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_list_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_column_width: Option<f32>,
 }
 
 fn shown() -> bool {
@@ -66,6 +74,9 @@ impl Default for AppSettings {
             show_plugin_thumbnails: true,
             settings_across_kinds: false,
             agent_control: true,
+            timeline_height: None,
+            plugin_list_width: None,
+            show_column_width: None,
         }
     }
 }

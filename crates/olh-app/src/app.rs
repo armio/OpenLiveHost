@@ -149,6 +149,16 @@ impl App {
         let show_timeline = settings.show_cpu_timeline;
         let show_browser = settings.show_plugin_list;
         let show_thumbnails = settings.show_plugin_thumbnails;
+        let mut panel_sizes = kit::PanelSizes::default();
+        for (edge, size) in [
+            (kit::Edge::Timeline, settings.timeline_height),
+            (kit::Edge::Browser, settings.plugin_list_width),
+            (kit::Edge::Show, settings.show_column_width),
+        ] {
+            if let Some(size) = size {
+                panel_sizes.set(edge, size);
+            }
+        }
         let mut app = Self {
             _show: olh_audio::cores::ShowActivity::begin(),
             engine,
@@ -163,6 +173,7 @@ impl App {
                 show_timeline,
                 show_browser,
                 show_thumbnails,
+                panel_sizes,
                 ..UiState::default()
             },
             session_path: None,
@@ -2587,6 +2598,7 @@ impl App {
         if self.last_slow_poll.elapsed() >= Duration::from_secs(1) {
             self.last_slow_poll = Instant::now();
             self.slow_poll();
+            self.keep_panel_sizes();
         }
         if self.open_editors_pending && self.started.elapsed() >= Duration::from_secs(2) {
             self.open_editors_pending = false;
@@ -2619,6 +2631,30 @@ impl Drop for App {
     /// is quitting: tidy up here too, before the engine goes.
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+impl App {
+    /// Remember how big the timeline and the side columns were left, once
+    /// a second rather than on every move of a drag.
+    fn keep_panel_sizes(&mut self) {
+        let sizes = self.state.panel_sizes;
+        let kept = |size: f32, default: f32| (size != default).then_some(size);
+        let timeline = kept(sizes.timeline, kit::Edge::Timeline.default_size());
+        let browser = kept(sizes.browser, kit::Edge::Browser.default_size());
+        let show = kept(sizes.show, kit::Edge::Show.default_size());
+        if (timeline, browser, show)
+            != (
+                self.settings.timeline_height,
+                self.settings.plugin_list_width,
+                self.settings.show_column_width,
+            )
+        {
+            self.settings.timeline_height = timeline;
+            self.settings.plugin_list_width = browser;
+            self.settings.show_column_width = show;
+            self.settings.save();
+        }
     }
 }
 
@@ -2979,19 +3015,39 @@ impl Render for App {
             )
         });
 
+        let room = f.window.viewport_size();
+        let sizes = self.state.panel_sizes.shown(
+            f32::from(room.width),
+            f32::from(room.height),
+            browser.is_some(),
+        );
         let main = div()
             .flex()
             .flex_row()
             .flex_1()
             .min_h_0()
-            .gap(gap)
-            .px(gap)
             .pt(gap)
+            .child(div().w(gap).flex_none())
             .when_some(browser, |this, browser| {
-                this.child(div().w(px(246.0)).flex_none().h_full().child(browser))
+                this.child(
+                    div()
+                        .w(px(sizes.browser))
+                        .flex_none()
+                        .h_full()
+                        .child(browser),
+                )
+                .child(kit::edge_handle(kit::Edge::Browser, &self.act))
             })
             .child(div().flex_1().min_w_0().h_full().child(chains_panel))
-            .child(div().w(px(260.0)).flex_none().h_full().child(show_panel));
+            .child(kit::edge_handle(kit::Edge::Show, &self.act))
+            .child(
+                div()
+                    .w(px(sizes.show))
+                    .flex_none()
+                    .h_full()
+                    .child(show_panel),
+            )
+            .child(div().w(gap).flex_none());
 
         let act = self.act.clone();
         let text_fields = std::mem::take(&mut f.text_fields);
@@ -3033,14 +3089,14 @@ impl Render for App {
             .child(header)
             .child(main)
             .when_some(timeline, |this, timeline| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .h(px(150.0))
-                        .px(gap)
-                        .pt(gap)
-                        .child(timeline),
-                )
+                this.child(kit::edge_handle(kit::Edge::Timeline, &self.act))
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(sizes.timeline))
+                            .px(gap)
+                            .child(timeline),
+                    )
             })
             .child(div().flex_none().child(status_bar))
             .children(panels.into_iter().map(|(_, panel)| panel))
@@ -3051,6 +3107,29 @@ impl Render for App {
                     let drag = event.drag(cx).clone();
                     let at = event.event.position - drag.grab.get();
                     act.state(cx, |state| state.panels.move_to(drag.id, at));
+                }
+            })
+            // An edge being dragged sets its side's size, from the size it
+            // was drawn at, as far as the window leaves room for.
+            .on_drag_move::<kit::EdgeDrag>({
+                let act = self.act.clone();
+                move |event, window, cx| {
+                    let drag = event.drag(cx).clone();
+                    let at = event.event.position;
+                    let room = window.viewport_size();
+                    let (width, height) = (f32::from(room.width), f32::from(room.height));
+                    act.state(cx, |state| {
+                        let browser = state.show_browser;
+                        let now = state.panel_sizes.shown(width, height, browser);
+                        let pressed = state
+                            .edge_pressed
+                            .filter(|(edge, _)| *edge == drag.edge)
+                            .map(|(_, at)| at);
+                        let size = drag.size_at(pressed, at, now.get(drag.edge));
+                        state.panel_sizes.set(drag.edge, size);
+                        let fits = state.panel_sizes.shown(width, height, browser);
+                        state.panel_sizes.set(drag.edge, fits.get(drag.edge));
+                    });
                 }
             })
     }
