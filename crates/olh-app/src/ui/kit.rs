@@ -396,7 +396,6 @@ pub struct Pill {
     min_width: f32,
     enabled: bool,
     selected: bool,
-    text_size: Option<f32>,
     on_click: Option<OnClick>,
     tooltip: Option<SharedString>,
 }
@@ -412,7 +411,6 @@ impl Pill {
             min_width: 0.0,
             enabled: true,
             selected: false,
-            text_size: None,
             on_click: None,
             tooltip: None,
         }
@@ -441,11 +439,6 @@ impl Pill {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
-        self
-    }
-
-    pub fn text_size(mut self, size: f32) -> Self {
-        self.text_size = Some(size);
         self
     }
 
@@ -528,11 +521,11 @@ impl RenderOnce for Pill {
             Kind::Glass => theme::MEDIUM,
             _ => theme::SEMIBOLD,
         };
-        let size = self.text_size.unwrap_or(if self.kind == Kind::Ghost {
+        let size = if self.kind == Kind::Ghost {
             theme::SIZE_SMALL
         } else {
             theme::SIZE_BODY
-        });
+        };
         let padding = if self.kind == Kind::Ghost { 6.0 } else { 14.0 };
         let enabled = self.enabled;
         let tooltip = self.tooltip.clone();
@@ -632,17 +625,6 @@ impl IconButton {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
-        self
-    }
-
-    /// How big what is pressed is, each way.
-    pub fn size(mut self, size: f32) -> Self {
-        self.size = size;
-        self
-    }
-
-    pub fn color(mut self, color: Rgba) -> Self {
-        self.color = color;
         self
     }
 
@@ -849,44 +831,6 @@ pub fn toggle_chip(
     }
 }
 
-/// A whole number stepped with − and +, each a fingertip, the figure
-/// between them. `step` runs with the new value, kept within `range`.
-pub fn stepper(
-    id: impl Into<SharedString>,
-    value: i32,
-    range: std::ops::RangeInclusive<i32>,
-    shown: impl Into<SharedString>,
-    act: &Act,
-    step: impl Fn(&mut UiState, &mut Vec<Action>, i32) + 'static,
-) -> Div {
-    let id: SharedString = id.into();
-    let step = Rc::new(step);
-    let button = |index: usize, glyph_: Glyph, name: &'static str, to: i32| {
-        let step = step.clone();
-        let act = act.clone();
-        let enabled = to != value && range.contains(&to);
-        IconButton::new((id.clone(), index), glyph_, name)
-            .enabled(enabled)
-            .on_click(move |_, _, cx| {
-                let step = step.clone();
-                act.update(cx, move |state, actions| step(state, actions, to))
-            })
-    };
-    row()
-        .flex_none()
-        .rounded_full()
-        .bg(theme::ROW)
-        .child(button(0, Glyph::Minus, "One less", value.saturating_sub(1)))
-        .child(
-            div()
-                .min_w(px(STEPPER_FIGURE))
-                .flex()
-                .justify_center()
-                .child(figure(shown)),
-        )
-        .child(button(1, Glyph::Plus, "One more", value.saturating_add(1)))
-}
-
 /// Width of a stepper's figure: room for `C♯-2` or `−48`.
 pub const STEPPER_FIGURE: f32 = 52.0;
 
@@ -1007,11 +951,6 @@ impl Field {
         let window = &mut *f.window;
         input.update(f.cx, |i, cx| i.focus(window, cx));
         self
-    }
-
-    /// What is typed in it now.
-    pub fn value(&self, cx: &Gpui) -> String {
-        self.bound.read(cx).input.read(cx).value().to_string()
     }
 
     /// The field, to put on screen.
@@ -1272,15 +1211,6 @@ pub fn confirmation(
                         ),
                 ),
         )
-}
-
-/// The heading of a card: its name and a quiet note beside it.
-pub fn card_heading(name: impl Into<SharedString>, note: Option<String>) -> Div {
-    row()
-        .gap(px(8.0))
-        .min_h(px(30.0))
-        .child(heading(name))
-        .when_some(note, |this, note| this.child(hint(note)))
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //! on it, text as white at a few fixed strengths, and one colour that means
 //! something is live. Amber and red appear only where a show can go wrong.
 
-use gpui_kit::{px, App, FontWeight, Pixels, Rgba, SharedString};
+use gpui_kit::{px, App, FontWeight, Rgba, SharedString};
 
 /// A colour from its 8-bit channels.
 pub const fn rgb8(r: u8, g: u8, b: u8) -> Rgba {
@@ -88,14 +88,6 @@ pub const CAUTION: Rgba = rgb8(255, 176, 32);
 /// Wrong now: a clip, a dropout, a fault, a mute that is on.
 pub const ALERT: Rgba = rgb8(255, 69, 58);
 
-/// The shadow under menus, dialogs and floating windows.
-pub const SHADOW: Rgba = Rgba {
-    r: 0.0,
-    g: 0.0,
-    b: 0.0,
-    a: 0.43,
-};
-
 // --- chain colours ------------------------------------------------------------
 
 /// The colour a chain is known by: muted hues, away from the signal green,
@@ -161,11 +153,6 @@ pub const REGULAR: FontWeight = FontWeight::NORMAL;
 pub const MEDIUM: FontWeight = FontWeight::MEDIUM;
 /// DM Sans SemiBold: titles, captions, button labels.
 pub const SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
-
-/// A size in pixels.
-pub fn size(value: f32) -> Pixels {
-    px(value)
-}
 
 /// The font files, in the app so it looks the same on every machine.
 const FONTS: [&[u8]; 5] = [
