@@ -53,10 +53,26 @@ struct Geometry {
     number: CGWindowID,
     frame: CGSize,
     content_height: f64,
+    /// Pixels to a point the picture is taken at.
+    scale: f64,
+    /// The width and height a picture is made to fit, for a thumbnail;
+    /// `None` keeps it whole.
+    keep: Option<(usize, usize)>,
 }
 
-/// Start taking a picture of an editor window's content.
+/// Start taking a picture of an editor window's content, the size a
+/// thumbnail is kept.
 pub fn capture(window: &NSWindow) -> Pending {
+    capture_sized(window, 1.0, Some((KEEP_WIDTH, KEEP_HEIGHT)))
+}
+
+/// Start taking a picture of a window's content as it is on screen, at the
+/// screen's own resolution: for agents' pictures of the app.
+pub fn capture_whole(window: &NSWindow) -> Pending {
+    capture_sized(window, window.backingScaleFactor(), None)
+}
+
+fn capture_sized(window: &NSWindow, scale: f64, keep: Option<(usize, usize)>) -> Pending {
     let pending = Pending::default();
     let frame = window.frame().size;
     let Some(content) = window.contentView() else {
@@ -67,6 +83,8 @@ pub fn capture(window: &NSWindow) -> Pending {
         number: window.windowNumber() as CGWindowID,
         frame,
         content_height: content.frame().size.height,
+        scale,
+        keep,
     };
     if screen_capture_kit_available() {
         log::debug!(
@@ -78,7 +96,7 @@ pub fn capture(window: &NSWindow) -> Pending {
     }
     let picture = from_window_server(geometry).or_else(|| {
         log::debug!("picture of window {} drawn by its view", geometry.number);
-        from_view(window)
+        from_view(window, keep)
     });
     pending.finish(picture);
     pending
@@ -122,8 +140,9 @@ fn with_screen_capture_kit(geometry: Geometry, pending: Pending) {
                 );
                 let config = SCStreamConfiguration::new();
                 // One pixel to a point is plenty for a thumbnail.
-                config.setWidth(geometry.frame.width.round().max(1.0) as usize);
-                config.setHeight(geometry.frame.height.round().max(1.0) as usize);
+                let size = |points: f64| (points * geometry.scale).round().max(1.0) as usize;
+                config.setWidth(size(geometry.frame.width));
+                config.setHeight(size(geometry.frame.height));
                 config.setShowsCursor(false);
                 config.setIgnoreShadowsSingleWindow(true);
                 let done = found.clone();
@@ -158,30 +177,39 @@ fn from_window_server(geometry: Geometry) -> Option<Picture> {
         everywhere,
         CGWindowListOption::OptionIncludingWindow,
         geometry.number,
-        CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::NominalResolution,
+        if geometry.keep.is_some() {
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::NominalResolution
+        } else {
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution
+        },
     )?;
     let whole = picture_of(&image)?;
     content_of(whole, geometry).filter(|p| !p.is_blank())
 }
 
 /// Last of all: the editor view draws itself into a bitmap.
-fn from_view(window: &NSWindow) -> Option<Picture> {
+fn from_view(window: &NSWindow, keep: Option<(usize, usize)>) -> Option<Picture> {
     let view = window.contentView()?;
     let bounds = view.bounds();
     let rep = view.bitmapImageRepForCachingDisplayInRect(bounds)?;
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
     let image = rep.CGImage()?;
-    picture_of(&image).map(|p| p.scaled_to_width(KEEP_WIDTH, KEEP_HEIGHT))
+    picture_of(&image).map(|p| fit(p, keep))
 }
 
-/// The editor's part of a picture of its whole window, made the size kept.
+/// A picture made to fit the size kept, if there is one.
+fn fit(picture: Picture, keep: Option<(usize, usize)>) -> Picture {
+    match keep {
+        Some((width, height)) => picture.scaled_to_width(width, height),
+        None => picture,
+    }
+}
+
+/// The content's part of a picture of its whole window, made the size
+/// kept.
 fn content_of(whole: Picture, geometry: Geometry) -> Option<Picture> {
     let (top, rows) = content_rows(whole.height, geometry.frame.height, geometry.content_height);
-    Some(
-        whole
-            .rows(top, rows)?
-            .scaled_to_width(KEEP_WIDTH, KEEP_HEIGHT),
-    )
+    Some(fit(whole.rows(top, rows)?, geometry.keep))
 }
 
 /// `kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big`: bytes R, G,

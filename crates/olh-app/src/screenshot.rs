@@ -49,7 +49,7 @@ pub fn start(window: &Window) -> Result<Taking, String> {
         let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
         let window = view.window().ok_or("The window is not on screen")?;
         Ok(Taking {
-            pending: crate::capture::capture(&window),
+            pending: crate::capture::capture_whole(&window),
         })
     }
     #[cfg(not(target_os = "macos"))]
