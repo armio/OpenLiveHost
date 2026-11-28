@@ -5,8 +5,14 @@
 //! absolute cost: what a plugin adds to every buffer, and how far the slowest
 //! buffer is from the time one buffer lasts.
 
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    canvas, div, fill, point, px, quad, size, AnyElement, BorderStyle, Bounds, Div,
+    InteractiveElement, IntoElement, ParentElement, Stateful, StatefulInteractiveElement, Styled,
+};
 use olh_core::EngineStats;
 
+use super::act::Frame;
 use super::{kit, theme};
 
 /// The engine's figures, steadied so that they can be read.
@@ -103,9 +109,7 @@ pub fn millis(seconds: f32) -> String {
     }
 }
 
-const GAP: f32 = 6.0;
-
-/// Colour for the typical load: calm, then amber, then red.
+/// Colour for a typical load: plain until half the buffer is used.
 fn typical_color(load: f32) -> gpui_kit::Rgba {
     if load >= 0.8 {
         theme::ALERT
@@ -125,6 +129,170 @@ fn peak_color(load: f32, calm: gpui_kit::Rgba) -> gpui_kit::Rgba {
     } else {
         calm
     }
+}
+
+const METER_SIZE: (f32, f32) = (14.0, 13.0);
+const GAP: f32 = 6.0;
+
+/// The readout itself: label, a small meter, the typical time, the slowest
+/// recent buffer and the buffer's own duration. One element, so that it has
+/// one explanation and one click target (the caller says what a click does).
+pub fn processing_time(readout: &ProcessingReadout, f: &mut Frame) -> Stateful<Div> {
+    let readout = *readout;
+    let small_digits = |text: String, color| {
+        div()
+            .font_family(theme::MONO)
+            .text_size(px(theme::SIZE_SMALL))
+            .text_color(color)
+            .child(text)
+    };
+    let mut line = kit::text_row()
+        .id("processing-time")
+        .flex_none()
+        .gap(px(GAP))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(kit::caption("Processing time"))
+        .child(meter(readout));
+    line = if readout.is_running() {
+        line.child(
+            // Padded so the readout holds still as the digits change. Four
+            // characters cover everything below 10 ms, which is where a
+            // buffer that is keeping up lives.
+            kit::figure_strong(format!("{:>4} ms", millis(readout.time))),
+        )
+        .child(kit::hint("peak"))
+        .child(small_digits(
+            format!("{:>4}", millis(readout.peak)),
+            peak_color(readout.peak_load(), theme::INK_SOFT),
+        ))
+        .child(kit::hint("of"))
+        .child(small_digits(
+            format!("{} ms", millis(readout.buffer)),
+            theme::INK_FAINT,
+        ))
+    } else {
+        line.child(kit::hint("stopped"))
+    };
+    let tooltip = super::top_bar::live_tooltip(f, "tip-processing", readout, explanation);
+    line.tooltip(tooltip)
+}
+
+/// The box fills from the bottom as the typical buffer takes more of the time
+/// there is; the line across it is the slowest recent buffer.
+fn meter(readout: ProcessingReadout) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            window.paint_quad(fill(bounds, theme::WELL).corner_radii(px(3.0)));
+            if readout.is_running() {
+                let inner = Bounds::new(
+                    bounds.origin + point(px(1.0), px(1.0)),
+                    bounds.size - size(px(2.0), px(2.0)),
+                );
+                let height = f32::from(inner.size.height);
+                let load = readout.load();
+                // Never quite empty while audio runs: it shows the engine is
+                // alive.
+                let filled = (height * load.clamp(0.0, 1.0)).max(1.5);
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(inner.origin.x, inner.bottom() - px(filled)),
+                            size(inner.size.width, px(filled)),
+                        ),
+                        typical_color(load),
+                    )
+                    .corner_radii(px(1.0)),
+                );
+                let peak = readout.peak_load();
+                let y = inner.bottom() - px(height * peak.clamp(0.0, 1.0));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(inner.origin.x, y - px(0.5)),
+                        size(inner.size.width, px(1.0)),
+                    ),
+                    peak_color(peak, theme::INK),
+                ));
+            }
+            window.paint_quad(quad(
+                bounds,
+                px(3.0),
+                theme::with_alpha(theme::WELL, 0.0),
+                px(1.0),
+                theme::RING,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .flex_none()
+    .w(px(METER_SIZE.0))
+    .h(px(METER_SIZE.1))
+}
+
+/// What the readout means, with its figures in full.
+fn explanation(readout: &ProcessingReadout) -> AnyElement {
+    let running = readout.is_running();
+    let figures = || {
+        let cell = |d: Div| d.h(px(20.0)).flex().items_center().whitespace_nowrap();
+        let mono = |text: String| {
+            cell(
+                div()
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::SIZE_BODY - 0.5))
+                    .text_color(theme::INK)
+                    .child(text),
+            )
+        };
+        let dim = |text: String| cell(kit::body(text).text_color(theme::INK_FAINT));
+        let label = |text: &'static str| cell(kit::body(text));
+        kit::row()
+            .items_start()
+            .gap(px(12.0))
+            .child(
+                kit::column()
+                    .gap(px(2.0))
+                    .child(label("typical"))
+                    .child(label("slowest lately"))
+                    .child(label("one buffer lasts")),
+            )
+            .child(
+                kit::column()
+                    .gap(px(2.0))
+                    .child(mono(format!("{:>6} ms", millis(readout.time))))
+                    .child(mono(format!("{:>6} ms", millis(readout.peak))))
+                    .child(mono(format!("{:>6} ms", millis(readout.buffer)))),
+            )
+            .child(
+                kit::column()
+                    .gap(px(2.0))
+                    .child(dim(format!(
+                        "{:.1} % of the buffer",
+                        readout.load() * 100.0
+                    )))
+                    .child(dim(format!("{:.1} %", readout.peak_load() * 100.0)))
+                    .child(dim(format!(
+                        "{} samples at {} kHz",
+                        readout.frames,
+                        readout.sample_rate / 1000.0
+                    ))),
+            )
+    };
+    kit::column()
+        .gap(px(4.0))
+        .child(kit::strong("Processing time"))
+        .child(kit::body(
+            "How long the engine takes to process one buffer of audio.",
+        ))
+        .when(running, |this| {
+            this.child(div().py(px(4.0)).child(figures()))
+                .child(kit::hint(
+                    "A buffer that takes longer than it lasts is a dropout.",
+                ))
+        })
+        .when(!running, |this| this.child(kit::hint("Audio is stopped.")))
+        .child(kit::hint("Click to show or hide the CPU timeline"))
+        .into_any_element()
 }
 
 #[cfg(test)]
