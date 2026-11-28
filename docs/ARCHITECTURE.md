@@ -674,10 +674,20 @@ work out another buffer size before it is applied (`Latency::with_buffer`).
 
 ## The application
 
-`olh-app` is an immediate-mode interface (egui). Each frame it takes a
-read-only snapshot of the engine, the panels draw from it and emit actions,
-and the actions are applied afterwards. Actions that cannot be undone are
-held until a confirmation is answered. How it looks is decided in two files,
+`olh-app` is drawn with GPUI, the GPU-rendered interface framework of the
+Zed editor, with the GPUI Kit components (text fields, menus, popovers) on
+top. The app is the window's root view. A tick every 33 ms does what does
+not wait for the user (MIDI, OSC, agent commands, engine events, plugin
+housekeeping) and asks for a new frame; each frame takes a read-only
+snapshot of the engine and the panels build the window's elements from it.
+What the user does arrives in event handlers, which change the interface's
+own state and ask for actions through an `Act` (`ui/act.rs`); the app
+carries them out at once and draws again. Actions that cannot be undone are
+held until a confirmation is answered. The windows of the app (audio
+settings, routing, cue lists, controllers…) are floating panels inside the
+main window (`kit::Panel`), moved by their title bars. On macOS GPUI draws
+with Metal; its shaders are compiled when the app starts
+(`runtime_shaders`), so building needs no Metal toolchain. How it looks is decided in two files,
 `ui/theme.rs` (colours, type, spacing, and the size of a fingertip) and
 `ui/kit.rs` (the parts built from them); see [DESIGN.md](DESIGN.md). Plugin editors are native views and
 get their own native windows. `Engine::idle` is called every frame; it
