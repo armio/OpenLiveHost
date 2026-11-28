@@ -1,9 +1,11 @@
-//! The user interface.
+//! The user interface, drawn with GPUI.
 //!
 //! Each frame the app takes a read-only snapshot of the engine (the `*View`
-//! types), the panels draw from it and push [`Action`]s, and the app applies
-//! those to the engine once drawing is done. Panels therefore never hold a
-//! mutable borrow of the engine while iterating over its contents.
+//! types) and the panels build the window's elements from it. What the user
+//! does arrives in event handlers, which change [`UiState`] and ask for
+//! [`Action`]s through an [`act::Act`]; the app carries those out and draws
+//! again. Panels therefore never hold a mutable borrow of the engine while
+//! iterating over its contents.
 //!
 //! How it looks is decided in two places: [`theme`] holds the colours, type
 //! and spacing, and [`kit`] the parts built from them. `docs/DESIGN.md`
@@ -24,6 +26,7 @@ use olh_core::{
 };
 use olh_core::{SnapshotFilter, SnapshotOptions};
 
+pub mod act;
 pub mod browser;
 pub mod chains;
 pub mod controllers;
@@ -95,7 +98,7 @@ pub struct SlotView {
     pub midi_muted: bool,
     /// A picture of its editor, as a texture and its size in pixels, when
     /// thumbnails are shown and there is one.
-    pub thumbnail: Option<(eframe::egui::TextureId, eframe::egui::Vec2)>,
+    pub thumbnail: Option<(std::sync::Arc<gpui_kit::RenderImage>, (f32, f32))>,
     /// Its own editor window is open (so a picture of it can be taken).
     pub native_editor: bool,
 }
@@ -312,6 +315,8 @@ pub struct AudioSettingsDraft {
 /// UI state that is not part of the session.
 #[derive(Default)]
 pub struct UiState {
+    /// Where the floating windows are, and which is in front.
+    pub panels: kit::Panels,
     pub selected_chain: Option<ChainId>,
     pub selected_snapshot: Option<SnapshotId>,
     pub browser_filter: String,

@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Key, KeyboardShortcut, Margin, Modifiers};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    div, px, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled,
+    Window,
+};
 use olh_audio::midi::{MidiInputs, MidiOutputs};
 use olh_audio::{AudioManager, StreamRequest, NULL_DEVICE_ID};
 use olh_core::builtin::{self, tone};
@@ -24,10 +28,11 @@ use olh_core::{ControlTarget, Cue, CueAction, CueTarget, GroupMode, PatchChange}
 use olh_plugins::scanner::Rescan;
 use olh_plugins::HostLoader;
 
-use crate::agent::AppHost;
+use crate::agent::{AppHost, UiRequest};
 use crate::editor_window::EditorWindows;
 use crate::settings::AppSettings;
 use crate::thumbnails::{picture_key, Thumbnails};
+use crate::ui::act::{Act, Frame};
 use crate::ui::cues::{cue_detail, CueInfo, NewCue};
 use crate::ui::kit::{self, Confirmation};
 use crate::ui::midi::{self as midi_ui, KeyEnd, MidiInfo, MidiTarget, RouteView};
@@ -75,7 +80,7 @@ pub struct App {
     editors: EditorWindows,
     /// Pictures of plugin editors, per kind of plugin.
     thumbnails: Thumbnails,
-    state: UiState,
+    pub(crate) state: UiState,
     session_path: Option<PathBuf>,
     status: Status,
     last_frame: Instant,
@@ -109,13 +114,14 @@ pub struct App {
     agents: crate::agent::Agents,
     /// The engine's figures as the window last read them.
     last_stats: Option<olh_core::EngineStats>,
-    ctx: egui::Context,
+    /// What commands asked of the window, for the next frame.
+    ui_requests: Vec<UiRequest>,
+    /// The way back to the app from the screen's event handlers.
+    act: Act,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, options: Options) -> Self {
-        theme::apply(&cc.egui_ctx);
-
+    pub fn new(options: Options, cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
         let request = if options.null_audio {
             StreamRequest::device(NULL_DEVICE_ID)
@@ -131,11 +137,8 @@ impl App {
 
         let mut engine = Engine::new(Box::new(HostLoader::new()));
         engine.set_allow_settings_across_kinds(settings.settings_across_kinds);
-        let repaint = cc.egui_ctx.clone();
-        let midi = MidiInputs::open(
-            Some(Arc::new(move || repaint.request_repaint())),
-            Some(engine.midi_input()),
-        );
+        // The interface looks at MIDI every frame; nothing needs waking.
+        let midi = MidiInputs::open(None, Some(engine.midi_input()));
         let midi_out = MidiOutputs::open(engine.midi_output());
 
         let show_timeline = settings.show_cpu_timeline;
@@ -150,7 +153,7 @@ impl App {
             settings,
             plugins: olh_plugins::scan(),
             editors: EditorWindows::default(),
-            thumbnails: Thumbnails::new(cc.egui_ctx.clone(), Thumbnails::default_folder()),
+            thumbnails: Thumbnails::new(Thumbnails::default_folder()),
             state: UiState {
                 show_timeline,
                 show_browser,
@@ -179,10 +182,11 @@ impl App {
             param_names: Default::default(),
             agents: Default::default(),
             last_stats: None,
-            ctx: cc.egui_ctx.clone(),
+            ui_requests: Vec::new(),
+            act: Act::new(cx.weak_entity()),
         };
         if app.settings.agent_control {
-            app.agents.set_enabled(true, &cc.egui_ctx);
+            app.agents.set_enabled(true);
             if let Some(problem) = app.agents.problem.clone() {
                 app.error(format!("Agent control: {problem}"));
             }
@@ -260,7 +264,7 @@ impl App {
         (
             &mut self.engine,
             AppHost {
-                ctx: &self.ctx,
+                ui_requests: &mut self.ui_requests,
                 plugins: &mut self.plugins,
                 editors: &mut self.editors,
                 state: &mut self.state,
@@ -478,7 +482,7 @@ impl App {
     // --- actions ------------------------------------------------------------
 
     /// Carry out an action, asking first if it cannot be undone.
-    fn apply(&mut self, action: Action) {
+    pub(crate) fn apply(&mut self, action: Action) {
         match self.question_for(&action) {
             Some(question) => self.confirming = Some((question, action)),
             None => self.run(action),
@@ -560,7 +564,7 @@ impl App {
         }
     }
 
-    fn run(&mut self, action: Action) {
+    pub(crate) fn run(&mut self, action: Action) {
         match self.perform(action) {
             Ok(Some(message)) => self.info(message),
             Ok(None) => {}
@@ -990,7 +994,7 @@ impl App {
             Action::SetAgentControl(on) => {
                 self.settings.agent_control = on;
                 self.settings.save();
-                self.agents.set_enabled(on, &self.ctx);
+                self.agents.set_enabled(on);
                 match (&self.agents.problem, self.agents.socket()) {
                     (Some(problem), _) => Err(format!("Agent control: {problem}")),
                     (None, Some(path)) => Ok(Some(format!(
@@ -1501,7 +1505,8 @@ impl App {
                     .push(crate::agent::PendingScreenshot {
                         at: Instant::now() + crate::agent::SCREENSHOT_SETTLE,
                         path,
-                        request,
+                        request: Some(request),
+                        taking: None,
                     });
                 continue;
             }
@@ -1528,25 +1533,70 @@ impl App {
         }
     }
 
-    /// Pictures of the window agents asked for, once the interface has
-    /// settled.
-    fn take_screenshots(&mut self) {
-        #[cfg(unix)]
-        {
-            let now = Instant::now();
-            let (due, waiting) = std::mem::take(&mut self.agents.screenshots)
-                .into_iter()
-                .partition(|s| s.at <= now);
-            self.agents.screenshots = waiting;
-            for shot in due {
-                let crate::agent::PendingScreenshot { path, request, .. } = shot;
-                self.ctx.request_screenshot(move |image| {
-                    let result = crate::agent::write_png(&image, &path)
-                        .map(|()| serde_json::json!({ "path": path }));
-                    request.answer(result);
-                });
+    /// What commands asked of the window: pictures of it once the interface
+    /// has settled, and quitting.
+    fn window_requests(&mut self, window: &mut Window) {
+        for request in std::mem::take(&mut self.ui_requests) {
+            match request {
+                UiRequest::Screenshot(path) => {
+                    self.agents
+                        .screenshots
+                        .push(crate::agent::PendingScreenshot {
+                            at: Instant::now() + crate::agent::SCREENSHOT_SETTLE,
+                            path,
+                            #[cfg(unix)]
+                            request: None,
+                            taking: None,
+                        });
+                }
+                UiRequest::Quit => window.remove_window(),
+                UiRequest::ToggleFullscreen => window.toggle_fullscreen(),
             }
         }
+        let now = Instant::now();
+        let mut waiting = Vec::new();
+        for mut shot in std::mem::take(&mut self.agents.screenshots) {
+            if shot.at > now {
+                waiting.push(shot);
+                continue;
+            }
+            let taking = match shot.taking.as_mut() {
+                Some(taking) => taking,
+                None => match crate::screenshot::start(window) {
+                    Ok(taking) => shot.taking.insert(taking),
+                    Err(err) => {
+                        Self::answer_screenshot(shot, Err(err));
+                        continue;
+                    }
+                },
+            };
+            match taking.take() {
+                Some(picture) => {
+                    let result = picture.and_then(|picture| {
+                        crate::agent::write_png(&picture, &shot.path)
+                            .map(|()| serde_json::json!({ "path": shot.path }))
+                    });
+                    Self::answer_screenshot(shot, result);
+                }
+                None => waiting.push(shot),
+            }
+        }
+        self.agents.screenshots = waiting;
+    }
+
+    fn answer_screenshot(
+        shot: crate::agent::PendingScreenshot,
+        result: Result<serde_json::Value, String>,
+    ) {
+        if let Err(err) = &result {
+            log::warn!("picture of the window: {err}");
+        }
+        #[cfg(unix)]
+        if let Some(request) = shot.request {
+            request.answer(result);
+        }
+        #[cfg(not(unix))]
+        let _ = (shot, result);
     }
 
     /// Things that only need doing about once a second.
@@ -1866,15 +1916,12 @@ impl App {
     }
 
     /// Take in what OSC controllers sent, and tell them what changed.
-    fn run_osc(&mut self, ctx: &egui::Context) {
-        let repaint = ctx.clone();
-        self.osc.sync(
-            &self.engine,
-            Some(Arc::new(move || repaint.request_repaint())),
-        );
+    fn run_osc(&mut self) {
+        // Looked at every frame; nothing needs waking.
+        self.osc.sync(&self.engine, None);
         for event in self.osc.poll(&mut self.engine) {
             match event {
-                olh_audio::osc_control::OscEvent::App(command) => self.osc_command(ctx, &command),
+                olh_audio::osc_control::OscEvent::App(command) => self.osc_command(&command),
                 olh_audio::osc_control::OscEvent::Status(text) => self.info(text),
                 olh_audio::osc_control::OscEvent::Error(text) => self.error(text),
             }
@@ -1895,7 +1942,7 @@ impl App {
 
     /// An application command from OSC, as LiveProfessor names it after
     /// `/Command/`, in lower case.
-    fn osc_command(&mut self, ctx: &egui::Context, command: &str) {
+    fn osc_command(&mut self, command: &str) {
         let selected = self
             .state
             .selected_slot
@@ -1907,7 +1954,7 @@ impl App {
             "project/saveproject" => Some(Action::SaveSession),
             "project/saveas" => Some(Action::SaveSessionAs),
             "application/quit" | "general/exit" => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.ui_requests.push(UiRequest::Quit);
                 None
             }
             "chains/addnewchain" => Some(Action::AddChain(olh_core::layout::Shape::even(2))),
@@ -1927,8 +1974,7 @@ impl App {
             "view/pluginmidipanel" => Some(Action::ShowMidiRouting(selected)),
             "view/pluginsnapshotpanel" => selected.map(Action::ShowPluginSnapshots),
             "view/fullscreen" => {
-                let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                self.ui_requests.push(UiRequest::ToggleFullscreen);
                 None
             }
             "selectedplugin/enableprocessingonselectedplugin" => {
@@ -2283,74 +2329,45 @@ impl App {
             .collect()
     }
 
-    fn shortcuts(&self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let pressed = |key: Key| {
-            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, key)))
+    /// The keyboard shortcuts. Space plays and stops unless a field is
+    /// being typed in; the others hold ⌘ (Ctrl elsewhere) or ⌥.
+    fn key_down(&mut self, event: &KeyDownEvent, typing: bool) -> bool {
+        let keystroke = &event.keystroke;
+        let m = keystroke.modifiers;
+        let command = if cfg!(target_os = "macos") {
+            m.platform
+        } else {
+            m.control
         };
-        if pressed(Key::S) {
-            actions.push(Action::SaveSession);
-        }
-        if pressed(Key::O) {
-            actions.push(Action::OpenSession);
-        }
-        if pressed(Key::N) {
-            actions.push(Action::NewSession);
-        }
-        // Cue lists, as LiveProfessor has them: ⌥↑ and ⌥↓ step, ⌘⎋ stops
-        // everything; ⌥↩ is GO and ⌥← is Back, ⌥ Home goes to the top.
-        if ctx.input_mut(|i| {
-            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Escape))
-        }) {
-            actions.push(Action::StopAllCues);
-        }
-        let option = |key: Key| {
-            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, key)))
+        let key = keystroke.key.as_str();
+        let action = match (command, m.alt, m.shift, key) {
+            (true, false, false, "s") => Action::SaveSession,
+            (true, false, false, "o") => Action::OpenSession,
+            (true, false, false, "n") => Action::NewSession,
+            // Cue lists, as LiveProfessor has them: ⌥↑ and ⌥↓ step, ⌘⎋ stops
+            // everything; ⌥↩ is GO and ⌥← is Back, ⌥ Home goes to the top.
+            (true, false, false, "escape") => Action::StopAllCues,
+            (false, true, false, "enter") => Action::NextCue,
+            (false, true, false, "left") => Action::PreviousCue,
+            (false, true, false, "up") => Action::StepCue(-1),
+            (false, true, false, "down") => Action::StepCue(1),
+            (false, true, false, "home") => Action::GoToTop,
+            // Snapshots: ⌘] and ⌘[ recall the next and the one before, ⌘U
+            // updates the one recalled last.
+            (true, false, false, "]") => Action::RecallNextSnapshot,
+            (true, false, false, "[") => Action::RecallPreviousSnapshot,
+            (true, false, false, "u") => Action::UpdateLastSnapshot,
+            // Quick Assign, as LiveProfessor has it on ⌘A (with Shift here,
+            // so text fields keep Select All).
+            (true, false, true, "a") => Action::SetQuickAssign(!self.engine.quick_assign()),
+            (false, false, false, "space") if !typing => Action::TogglePlay,
+            _ => return false,
         };
-        if option(Key::Enter) {
-            actions.push(Action::NextCue);
-        }
-        if option(Key::ArrowLeft) {
-            actions.push(Action::PreviousCue);
-        }
-        if option(Key::ArrowUp) {
-            actions.push(Action::StepCue(-1));
-        }
-        if option(Key::ArrowDown) {
-            actions.push(Action::StepCue(1));
-        }
-        if option(Key::Home) {
-            actions.push(Action::GoToTop);
-        }
-        // Snapshots: ⌘] and ⌘[ recall the next and the one before, ⌘U
-        // updates the one recalled last.
-        if pressed(Key::CloseBracket) {
-            actions.push(Action::RecallNextSnapshot);
-        }
-        if pressed(Key::OpenBracket) {
-            actions.push(Action::RecallPreviousSnapshot);
-        }
-        if pressed(Key::U) {
-            actions.push(Action::UpdateLastSnapshot);
-        }
-        // Quick Assign, as LiveProfessor has it on ⌘A (with Shift here, so
-        // text fields keep Select All).
-        if ctx.input_mut(|i| {
-            i.consume_shortcut(&KeyboardShortcut::new(
-                Modifiers::COMMAND | Modifiers::SHIFT,
-                Key::A,
-            ))
-        }) {
-            actions.push(Action::SetQuickAssign(!self.engine.quick_assign()));
-        }
-        // Space plays and stops, unless a field is being typed in.
-        if ctx.memory(|m| m.focused().is_none())
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space))
-        {
-            actions.push(Action::TogglePlay);
-        }
+        self.apply(action);
+        true
     }
 
-    fn update_title(&mut self, ctx: &egui::Context) {
+    fn update_title(&mut self, window: &mut Window) {
         let name = if self.engine.name().is_empty() {
             "Untitled"
         } else {
@@ -2365,7 +2382,7 @@ impl App {
             }
         );
         if title != self.shown_title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            window.set_window_title(&title);
             self.shown_title = title;
         }
     }
@@ -2503,8 +2520,33 @@ fn file_stem(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Start the steady tick that keeps meters, MIDI, OSC, agents and
+    /// plugin housekeeping going when nobody touches anything, and the
+    /// tidying up when the app quits.
+    pub fn start_ticking(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(33))
+                .await;
+            let alive = this.update(cx, |app, cx| {
+                app.logic();
+                cx.notify();
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+        cx.on_app_quit(|app, _| {
+            app.shutdown();
+            async {}
+        })
+        .detach();
+    }
+
+    /// Everything that is not drawing, once a tick.
+    fn logic(&mut self) {
         while let Some(message) = self.midi.try_recv() {
             if olh_core::midi::is_transport_message(&message.data) {
                 self.engine
@@ -2514,9 +2556,8 @@ impl eframe::App for App {
             self.learn_key(&message.data);
             self.engine.handle_midi_from(&message.port, &message.data);
         }
-        self.run_osc(ctx);
+        self.run_osc();
         self.serve_agents();
-        self.take_screenshots();
         self.handle_engine_events();
         self.editors.update(&mut self.engine);
         for (slot, picture) in self.editors.take_pictures() {
@@ -2540,7 +2581,6 @@ impl eframe::App for App {
             self.last_slow_poll = Instant::now();
             self.slow_poll();
         }
-        self.update_title(ctx);
         if self.open_editors_pending && self.started.elapsed() >= Duration::from_secs(2) {
             self.open_editors_pending = false;
             self.open_first_editors();
@@ -2549,24 +2589,30 @@ impl eframe::App for App {
             .exit_after
             .is_some_and(|seconds| self.started.elapsed().as_secs_f64() >= seconds)
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.exit_after = None;
+            self.ui_requests.push(UiRequest::Quit);
         }
-        // Meters and plugin housekeeping need a steady tick even when the
-        // user is not touching anything.
-        ctx.request_repaint_after(Duration::from_millis(33));
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Close editors, stop the audio and keep the settings, as the app
+    /// quits.
+    pub fn shutdown(&mut self) {
+        self.editors.close_all(&mut self.engine);
+        self.audio.stop(&mut self.engine);
+        self.settings.save();
+    }
+}
+
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_requests(window);
+        self.update_title(window);
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.25);
         self.last_frame = now;
 
-        let mut actions = Vec::new();
-        self.shortcuts(&ctx, &mut actions);
         let chains = self.build_views(dt);
         let hardware = self.hardware();
-
         let learning = self
             .engine
             .midi_learn_target()
@@ -2576,6 +2622,13 @@ impl eframe::App for App {
         let stats = self.engine.stats();
         self.last_stats = Some(stats);
         self.state.processing.update(&stats, dt);
+
+        let mut f = Frame {
+            window,
+            cx: &mut **cx,
+            act: self.act.clone(),
+        };
+
         let top = TopBarInfo {
             session_name: self.engine.name(),
             session_file: self
@@ -2610,182 +2663,105 @@ impl eframe::App for App {
                 labels: self.engine.midi_port_labels(),
             },
         };
-
-        // Every panel is ground with cards on it; the cards carry the edges.
-        let gap = theme::GAP as i8;
-        let panel = |id: &'static str, margin: Margin| (id, kit::ground_frame(margin));
-        let (id, frame) = panel(
-            "header",
-            Margin {
-                left: gap,
-                right: gap,
-                top: gap,
-                bottom: 0,
-            },
+        let gap = px(theme::GAP);
+        let header = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(gap)
+            .px(gap)
+            .pt(gap)
+            .child(ui::top_bar::header(&top, &mut self.state, &mut f))
+            .when_some(learning.as_deref(), |this, target| {
+                this.child(ui::top_bar::learn_notice(target, &mut f))
+            });
+        let status_bar = ui::top_bar::status_bar(
+            &self.status.text,
+            self.status.is_error,
+            &mut self.state,
+            &mut f,
         );
-        egui::Panel::top(id)
-            .frame(frame)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui::top_bar::header(ui, &top, &mut self.state, &mut actions);
-                if let Some(target) = &learning {
-                    ui.add_space(theme::GAP - ui.spacing().item_spacing.y);
-                    ui::top_bar::learn_notice(ui, target, &mut actions);
-                }
-            });
-        egui::Panel::bottom("status-bar")
-            .frame(kit::ground_frame(Margin {
-                left: 14,
-                right: 14,
-                top: 5,
-                bottom: 6,
-            }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui::top_bar::status_bar(
-                    ui,
-                    &self.status.text,
-                    self.status.is_error,
-                    &mut self.state,
-                );
-            });
-        if self.state.show_timeline {
-            egui::Panel::bottom("cpu-timeline")
-                .frame(kit::ground_frame(Margin {
-                    left: gap,
-                    right: gap,
-                    top: gap,
-                    bottom: 0,
-                }))
-                .show_separator_line(false)
-                .resizable(true)
-                .default_size(150.0)
-                .min_size(132.0)
-                .show(ui, |ui| {
-                    kit::card(ui, |ui| {
-                        ui::timeline::timeline_panel(
-                            ui,
-                            self.engine.load_history(),
-                            &mut self.state.timeline,
-                            &mut actions,
-                        );
-                    });
-                });
-        }
-        if self.state.show_browser {
-            egui::Panel::left("browser")
-                .frame(kit::ground_frame(Margin {
-                    left: gap,
-                    right: 0,
-                    top: gap,
-                    bottom: 0,
-                }))
-                .show_separator_line(false)
-                .resizable(true)
-                .default_size(246.0)
-                .min_size(246.0)
-                .show(ui, |ui| {
-                    kit::card(ui, |ui| {
-                        ui::browser::browser_panel(
-                            ui,
-                            &self.plugins,
-                            &chains,
-                            &mut self.state,
-                            &mut actions,
-                        );
-                    });
-                });
-        }
-        egui::Panel::right("show")
-            .frame(kit::ground_frame(Margin {
-                left: 0,
-                right: gap,
-                top: gap,
-                bottom: 0,
-            }))
-            .show_separator_line(false)
-            .resizable(true)
-            .default_size(260.0)
-            .min_size(232.0)
-            .show(ui, |ui| {
-                let outputs = self.midi_out.port_names();
-                let info = self.cue_info(&outputs);
-                let armed = self.engine.armed_cue_list();
-                let list = armed.and_then(|id| self.engine.cue_list(id));
-                let cues: Vec<ShowCue> = armed
-                    .map(|id| self.engine.cue_steps(id))
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|step| {
-                        let (_, cue) = self.engine.cue(step.cue)?;
-                        Some(ShowCue {
-                            id: cue.id,
-                            title: cue.title(),
-                            depth: step.depth,
-                            detail: cue_detail(cue, &info),
-                            running: info.running.contains(&cue.id),
-                        })
+        let timeline = self.state.show_timeline.then(|| {
+            let history = self.engine.load_history();
+            ui::timeline::timeline_panel(history, &mut self.state, &mut f)
+        });
+        let browser = self
+            .state
+            .show_browser
+            .then(|| ui::browser::browser_panel(&self.plugins, &chains, &mut self.state, &mut f));
+        let show_panel = {
+            let outputs = self.midi_out.port_names();
+            let info = self.cue_info(&outputs);
+            let armed = self.engine.armed_cue_list();
+            let list = armed.and_then(|id| self.engine.cue_list(id));
+            let cues: Vec<ShowCue> = armed
+                .map(|id| self.engine.cue_steps(id))
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|step| {
+                    let (_, cue) = self.engine.cue(step.cue)?;
+                    Some(ShowCue {
+                        id: cue.id,
+                        title: cue.title(),
+                        depth: step.depth,
+                        detail: cue_detail(cue, &info),
+                        running: info.running.contains(&cue.id),
                     })
-                    .collect();
-                let items = self.engine.snapshot_items();
-                let show = ShowInfo {
-                    snapshots: self.engine.snapshots(),
-                    items: &items,
-                    folders: self.engine.snapshot_folders(),
-                    options: self.engine.snapshot_options(),
-                    cue_list: list.map(|l| l.name.as_str()),
-                    cues: &cues,
-                    next_cue: armed.and_then(|id| self.engine.next_cue(id)),
-                    last_cue: armed.and_then(|id| self.engine.last_fired_cue(id)),
-                    last_recalled: self.engine.last_recalled_snapshot(),
-                    recall_mode: self.engine.recall_mode(),
-                };
-                ui::snapshots::show_panel(ui, &show, &mut self.state, &mut actions);
-            });
-        egui::CentralPanel::default()
-            .frame(kit::ground_frame(Margin {
-                left: gap,
-                right: gap,
-                top: gap,
-                bottom: 0,
-            }))
-            .show(ui, |ui| {
-                ui::chains::chains_panel(
-                    ui,
-                    &chains,
-                    &self.plugins,
-                    hardware,
-                    &mut self.state,
-                    &mut actions,
-                );
-            });
+                })
+                .collect();
+            let items = self.engine.snapshot_items();
+            let show = ShowInfo {
+                snapshots: self.engine.snapshots(),
+                items: &items,
+                folders: self.engine.snapshot_folders(),
+                options: self.engine.snapshot_options(),
+                cue_list: list.map(|l| l.name.as_str()),
+                cues: &cues,
+                next_cue: armed.and_then(|id| self.engine.next_cue(id)),
+                last_cue: armed.and_then(|id| self.engine.last_fired_cue(id)),
+                last_recalled: self.engine.last_recalled_snapshot(),
+                recall_mode: self.engine.recall_mode(),
+            };
+            ui::snapshots::show_panel(&show, &mut self.state, &mut f)
+        };
+        let chains_panel =
+            ui::chains::chains_panel(&chains, &self.plugins, hardware, &mut self.state, &mut f);
 
-        windows::param_windows(&ctx, &mut self.engine, &mut self.state, &mut actions);
-        windows::audio_settings_window(
-            &ctx,
+        // The floating windows, nearest last.
+        let mut panels: Vec<(usize, gpui_kit::AnyElement)> = Vec::new();
+        panels.extend(windows::param_windows(
+            &mut self.engine,
+            &mut self.state,
+            &mut f,
+        ));
+        panels.extend(windows::audio_settings_window(
             self.audio.devices(),
             self.audio.request(),
             self.audio.info(),
             &mut self.state,
-            &mut actions,
-        );
+            &mut f,
+        ));
         let timing = self.engine.timing();
-        windows::routing_window(
-            &ctx,
+        panels.extend(windows::routing_window(
             &chains,
             self.engine.routes(),
             &timing,
             hardware,
             &mut self.state,
-            &mut actions,
-        );
+            &mut f,
+        ));
         let mappings: Vec<_> = self
             .engine
             .mappings()
             .iter()
             .map(|m| (*m, windows::target_label(m.target, &self.engine)))
             .collect();
-        windows::mappings_window(&ctx, &mappings, &midi_ports, &mut self.state, &mut actions);
+        panels.extend(windows::mappings_window(
+            &mappings,
+            &midi_ports,
+            &mut self.state,
+            &mut f,
+        ));
         if self.state.show_controllers {
             let catalog = ui::controllers::TargetCatalog {
                 chains: self
@@ -2840,7 +2816,11 @@ impl eframe::App for App {
                 catalog: &catalog,
                 labels,
             };
-            ui::controllers::controllers_window(&ctx, &info, &mut self.state, &mut actions);
+            panels.extend(ui::controllers::controllers_window(
+                &info,
+                &mut self.state,
+                &mut f,
+            ));
         }
         if self.state.show_transport {
             let inputs = self.midi.port_names();
@@ -2855,12 +2835,15 @@ impl eframe::App for App {
                 inputs: &inputs,
                 labels: self.engine.midi_port_labels(),
             };
-            ui::transport::transport_window(&ctx, &info, &mut self.state, &mut actions);
+            panels.extend(ui::transport::transport_window(
+                &info,
+                &mut self.state,
+                &mut f,
+            ));
         }
         if self.state.show_osc {
             let status = self.osc.status();
             let clients = self.osc.clients().copied().collect();
-            let now = Instant::now();
             let log = self
                 .osc
                 .log()
@@ -2875,20 +2858,31 @@ impl eframe::App for App {
                 clients,
                 log,
             };
-            ui::osc::osc_window(&ctx, &info, &mut self.state, &mut actions);
+            panels.extend(ui::osc::osc_window(&info, &mut self.state, &mut f));
         }
-        ui::plugin_tools::rename_window(&ctx, &chains, &mut self.state, &mut actions);
-        ui::plugin_tools::save_preset_window(&ctx, &chains, &mut self.state, &mut actions);
-        ui::plugin_tools::snapshots_window(&ctx, &chains, &mut self.state, &mut actions);
-        ui::plugin_tools::replace_window(
-            &ctx,
+        panels.extend(ui::plugin_tools::rename_window(
+            &chains,
+            &mut self.state,
+            &mut f,
+        ));
+        panels.extend(ui::plugin_tools::save_preset_window(
+            &chains,
+            &mut self.state,
+            &mut f,
+        ));
+        panels.extend(ui::plugin_tools::snapshots_window(
+            &chains,
+            &mut self.state,
+            &mut f,
+        ));
+        panels.extend(ui::plugin_tools::replace_window(
             &chains,
             &self.plugins,
             &mut self.state,
-            &mut actions,
-        );
+            &mut f,
+        ));
         if self.state.snapshot_filter.is_some() {
-            let chains = self
+            let filter_chains = self
                 .engine
                 .chains()
                 .iter()
@@ -2910,24 +2904,27 @@ impl eframe::App for App {
             let info = ui::snapshot_filter::FilterInfo {
                 snapshots: self.engine.snapshots(),
                 default_filter: self.engine.default_snapshot_filter(),
-                chains,
+                chains: filter_chains,
                 recall_mode: self.engine.recall_mode(),
             };
-            ui::snapshot_filter::filter_window(&ctx, &info, &mut self.state, &mut actions);
+            panels.extend(ui::snapshot_filter::filter_window(
+                &info,
+                &mut self.state,
+                &mut f,
+            ));
         }
         if self.state.show_cue_lists {
             let outputs = self.midi_out.port_names();
             let params = self.cue_params();
             let info = cue_info(&self.engine, &outputs, &params);
-            ui::cues::cue_lists_window(&ctx, &info, &mut self.state, &mut actions);
+            panels.extend(ui::cues::cue_lists_window(&info, &mut self.state, &mut f));
         }
         if self.state.show_midi_routing {
             let routes = self.midi_route_views(now);
             let targets = self.midi_targets();
             let outputs = self.midi_out.port_names();
             let sources = self.midi_sources();
-            midi_ui::midi_routing_window(
-                &ctx,
+            panels.extend(midi_ui::midi_routing_window(
                 &MidiInfo {
                     routes: &routes,
                     targets: &targets,
@@ -2937,30 +2934,80 @@ impl eframe::App for App {
                     labels: self.engine.midi_port_labels(),
                 },
                 &mut self.state,
-                &mut actions,
-            );
+                &mut f,
+            ));
         }
+        panels.sort_by_key(|(depth, _)| *depth);
 
-        for action in actions {
-            self.apply(action);
-        }
+        let confirmation = self.confirming.as_ref().map(|(question, _)| {
+            let go = self.act.clone();
+            let back = self.act.clone();
+            kit::confirmation(
+                question,
+                move |_, _, cx| {
+                    go.with_app(cx, |app| {
+                        if let Some((_, action)) = app.confirming.take() {
+                            app.run(action);
+                        }
+                    })
+                },
+                move |_, _, cx| back.with_app(cx, |app| app.confirming = None),
+            )
+        });
 
-        if let Some((question, _)) = &self.confirming {
-            match kit::confirm(&ctx, question) {
-                Some(true) => {
-                    if let Some((_, action)) = self.confirming.take() {
-                        self.run(action);
-                    }
+        let main = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .gap(gap)
+            .px(gap)
+            .pt(gap)
+            .when_some(browser, |this, browser| {
+                this.child(div().w(px(246.0)).flex_none().h_full().child(browser))
+            })
+            .child(div().flex_1().min_w_0().h_full().child(chains_panel))
+            .child(div().w(px(260.0)).flex_none().h_full().child(show_panel));
+
+        let act = self.act.clone();
+        div()
+            .id("app")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::GROUND)
+            .text_color(theme::INK_BODY)
+            .font_family(theme::SANS)
+            .text_size(px(theme::SIZE_BODY))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                let typing = window.focused(cx).is_some();
+                act.with_app(cx, |app| {
+                    app.key_down(event, typing);
+                });
+            })
+            .child(header)
+            .child(main)
+            .when_some(timeline, |this, timeline| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .h(px(150.0))
+                        .px(gap)
+                        .pt(gap)
+                        .child(timeline),
+                )
+            })
+            .child(div().flex_none().child(status_bar))
+            .children(panels.into_iter().map(|(_, panel)| panel))
+            .children(confirmation)
+            .on_drag_move::<kit::PanelDrag>({
+                let act = self.act.clone();
+                move |event, _window, cx| {
+                    let drag = event.drag(cx).clone();
+                    let at = event.event.position - drag.grab.get();
+                    act.state(cx, |state| state.panels.move_to(drag.id, at));
                 }
-                Some(false) => self.confirming = None,
-                None => {}
-            }
-        }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.editors.close_all(&mut self.engine);
-        self.audio.stop(&mut self.engine);
-        self.settings.save();
+            })
     }
 }

@@ -5,10 +5,6 @@
 //! absolute cost: what a plugin adds to every buffer, and how far the slowest
 //! buffer is from the time one buffer lasts.
 
-use eframe::egui::{
-    self, text::LayoutJob, Color32, FontId, Rect, RichText, Role, Sense, Stroke, TextFormat, Ui,
-    WidgetInfo,
-};
 use olh_core::EngineStats;
 
 use super::{kit, theme};
@@ -107,8 +103,10 @@ pub fn millis(seconds: f32) -> String {
     }
 }
 
-/// Colour for a typical load: plain until half the buffer is used.
-fn typical_color(load: f32) -> Color32 {
+const GAP: f32 = 6.0;
+
+/// Colour for the typical load: calm, then amber, then red.
+fn typical_color(load: f32) -> gpui_kit::Rgba {
     if load >= 0.8 {
         theme::ALERT
     } else if load >= 0.5 {
@@ -119,7 +117,7 @@ fn typical_color(load: f32) -> Color32 {
 }
 
 /// Colour for a single slow buffer: red once it took longer than it lasts.
-fn peak_color(load: f32, calm: Color32) -> Color32 {
+fn peak_color(load: f32, calm: gpui_kit::Rgba) -> gpui_kit::Rgba {
     if load >= 1.0 {
         theme::ALERT
     } else if load >= 0.75 {
@@ -127,201 +125,6 @@ fn peak_color(load: f32, calm: Color32) -> Color32 {
     } else {
         calm
     }
-}
-
-const METER_SIZE: egui::Vec2 = egui::vec2(14.0, 13.0);
-const GAP: f32 = 6.0;
-
-/// The readout itself: label, a small meter, the typical time, the slowest
-/// recent buffer and the buffer's own duration. One widget, so that it has
-/// one explanation and one click target.
-pub fn processing_time(ui: &mut Ui, readout: &ProcessingReadout) -> egui::Response {
-    let words = FontId::proportional(theme::SIZE_SMALL);
-    let digits = theme::mono_medium(theme::SIZE_BODY);
-    let small_digits = theme::mono(theme::SIZE_SMALL);
-
-    // What to write, left to right. `None` is where the meter goes.
-    let run = |text: String, font: FontId, color: Color32, spacing: f32| {
-        Some(LayoutJob::single_section(
-            text,
-            TextFormat {
-                font_id: font,
-                color,
-                extra_letter_spacing: spacing,
-                ..Default::default()
-            },
-        ))
-    };
-    let mut runs = vec![
-        run(
-            "PROCESSING TIME".to_string(),
-            theme::semibold(theme::SIZE_CAPTION),
-            theme::INK_FAINT,
-            0.6,
-        ),
-        None,
-    ];
-    if readout.is_running() {
-        runs.push(run(
-            // Padded so the readout holds still as the digits change. Four
-            // characters cover everything below 10 ms, which is where a
-            // buffer that is keeping up lives.
-            format!("{:>4} ms", millis(readout.time)),
-            digits,
-            theme::INK,
-            0.0,
-        ));
-        runs.push(run(
-            "peak".to_string(),
-            words.clone(),
-            theme::INK_FAINT,
-            0.0,
-        ));
-        runs.push(run(
-            format!("{:>4}", millis(readout.peak)),
-            small_digits.clone(),
-            peak_color(readout.peak_load(), theme::INK_SOFT),
-            0.0,
-        ));
-        runs.push(run("of".to_string(), words, theme::INK_FAINT, 0.0));
-        runs.push(run(
-            format!("{} ms", millis(readout.buffer)),
-            small_digits,
-            theme::INK_FAINT,
-            0.0,
-        ));
-    } else {
-        runs.push(run("stopped".to_string(), words, theme::INK_FAINT, 0.0));
-    }
-
-    let painter = ui.painter().clone();
-    let pieces: Vec<_> = runs
-        .into_iter()
-        .map(|run| run.map(|job| painter.layout_job(job)))
-        .collect();
-    let width: f32 = pieces
-        .iter()
-        .map(|piece| {
-            piece
-                .as_ref()
-                .map_or(METER_SIZE.x, |galley| galley.size().x)
-        })
-        .sum::<f32>()
-        + GAP * (pieces.len() - 1) as f32;
-    let height = pieces
-        .iter()
-        .flatten()
-        .map(|galley| galley.size().y)
-        .fold(METER_SIZE.y, f32::max);
-
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
-    let spoken = if readout.is_running() {
-        format!(
-            "Processing time {} milliseconds, slowest lately {}, of {} available",
-            millis(readout.time),
-            millis(readout.peak),
-            millis(readout.buffer)
-        )
-    } else {
-        "Processing time: audio is stopped".to_string()
-    };
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &spoken));
-    if ui.is_rect_visible(rect) {
-        kit::focus_ring(ui, &response, 4.0);
-        let mut x = rect.left();
-        for piece in pieces {
-            match piece {
-                Some(galley) => {
-                    let size = galley.size();
-                    let y = rect.center().y - size.y / 2.0;
-                    painter.galley(egui::pos2(x, y), galley, theme::INK);
-                    x += size.x + GAP;
-                }
-                None => {
-                    let meter = Rect::from_min_size(
-                        egui::pos2(x, rect.center().y - METER_SIZE.y / 2.0),
-                        METER_SIZE,
-                    );
-                    paint_meter(&painter, meter, readout);
-                    x += METER_SIZE.x + GAP;
-                }
-            }
-        }
-    }
-
-    response.on_hover_ui(|ui| explanation(ui, readout))
-}
-
-/// The box fills from the bottom as the typical buffer takes more of the time
-/// there is; the line across it is the slowest recent buffer.
-fn paint_meter(painter: &egui::Painter, rect: Rect, readout: &ProcessingReadout) {
-    painter.rect_filled(rect, 3.0, theme::WELL);
-    if readout.is_running() {
-        let inner = rect.shrink(1.0);
-        let load = readout.load();
-        // Never quite empty while audio runs: it shows the engine is alive.
-        let filled = (inner.height() * load.clamp(0.0, 1.0)).max(1.5);
-        painter.rect_filled(
-            Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - filled), inner.max),
-            1.0,
-            typical_color(load),
-        );
-        let peak = readout.peak_load();
-        let y = inner.bottom() - inner.height() * peak.clamp(0.0, 1.0);
-        painter.line_segment(
-            [egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)],
-            Stroke::new(1.0, peak_color(peak, theme::INK)),
-        );
-    }
-    painter.rect_stroke(
-        rect,
-        3.0,
-        Stroke::new(1.0, theme::RING),
-        egui::StrokeKind::Inside,
-    );
-}
-
-fn explanation(ui: &mut Ui, readout: &ProcessingReadout) {
-    kit::tooltip_spacing(ui);
-    ui.label(kit::strong("Processing time"));
-    ui.label("How long the engine takes to process one buffer of audio.");
-    if readout.is_running() {
-        ui.add_space(4.0);
-        egui::Grid::new("processing-time-figures")
-            .num_columns(3)
-            .spacing([12.0, 2.0])
-            .show(ui, |ui| {
-                let dim = |text: String| RichText::new(text).color(theme::INK_FAINT);
-                ui.label("typical");
-                ui.monospace(format!("{:>6} ms", millis(readout.time)));
-                ui.label(dim(format!(
-                    "{:.1} % of the buffer",
-                    readout.load() * 100.0
-                )));
-                ui.end_row();
-
-                ui.label("slowest lately");
-                ui.monospace(format!("{:>6} ms", millis(readout.peak)));
-                ui.label(dim(format!("{:.1} %", readout.peak_load() * 100.0)));
-                ui.end_row();
-
-                ui.label("one buffer lasts");
-                ui.monospace(format!("{:>6} ms", millis(readout.buffer)));
-                ui.label(dim(format!(
-                    "{} samples at {} kHz",
-                    readout.frames,
-                    readout.sample_rate / 1000.0
-                )));
-                ui.end_row();
-            });
-        ui.add_space(4.0);
-        ui.label(kit::hint(
-            "A buffer that takes longer than it lasts is a dropout.",
-        ));
-    } else {
-        ui.label(kit::hint("Audio is stopped."));
-    }
-    ui.label(kit::hint("Click to show or hide the CPU timeline"));
 }
 
 #[cfg(test)]
