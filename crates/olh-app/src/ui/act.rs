@@ -97,8 +97,7 @@ impl<'a> Frame<'a> {
     }
 
     /// Count a text field as one, for [`Frame::text_fields`].
-    pub fn text_field(&mut self, input: &gpui_kit::Entity<gpui_kit::component::input::InputState>) {
-        use gpui_kit::Focusable;
+    pub fn text_field<T: gpui_kit::Focusable>(&mut self, input: &gpui_kit::Entity<T>) {
         let handle = input.read(self.cx).focus_handle(self.cx);
         self.text_fields.push(handle);
     }

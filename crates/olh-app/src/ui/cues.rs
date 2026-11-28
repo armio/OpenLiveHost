@@ -1869,13 +1869,12 @@ fn live_field<M: InputModeKind + 'static>(
         live.on_blur = None;
         std::mem::replace(&mut live.fresh, false)
     });
-    if sync {
-        let input = bound.read(f.cx).input.clone();
-        if input.read(f.cx).value().as_ref() != value {
-            let value = value.to_string();
-            let window = &mut *f.window;
-            input.update(f.cx, |i, cx| i.set_value(value, window, cx));
-        }
+    let input = bound.read(f.cx).input.clone();
+    f.text_field(&input);
+    if sync && input.read(f.cx).value().as_ref() != value {
+        let value = value.to_string();
+        let window = &mut *f.window;
+        input.update(f.cx, |i, cx| i.set_value(value, window, cx));
     }
     LiveField { bound, fresh }
 }
