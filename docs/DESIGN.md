@@ -178,6 +178,7 @@ room.
 | Notice | `notice`, `Tone` | A full ring where a card has a hairline: read this |
 | Empty state | `empty_state` | What belongs here, and how to put it there |
 | Confirmation | `confirm`, `Confirmation` | See below |
+| Edge | `edge_handle`, `Edge` | The gap between the chains and the timeline or a side column, dragged to resize it: a resize pointer, a line under it, double-click for the first size. Least sizes: timeline 132, plugin list 246, cues and snapshots 232 |
 
 The audio widgets (the gain module, meter, power button, load bar) are in
 `widgets.rs` and follow the same rules.

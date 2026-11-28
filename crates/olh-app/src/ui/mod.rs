@@ -318,6 +318,11 @@ pub struct AudioSettingsDraft {
 pub struct UiState {
     /// Where the floating windows are, and which is in front.
     pub panels: kit::Panels,
+    /// How big the timeline, the plugin list and the show column are.
+    pub panel_sizes: kit::PanelSizes,
+    /// Where the pointer went down on an edge, so a drag of it follows the
+    /// pointer from there and not from where the drag was recognised.
+    pub edge_pressed: Option<(kit::Edge, gpui_kit::Point<gpui_kit::Pixels>)>,
     pub selected_chain: Option<ChainId>,
     pub selected_snapshot: Option<SnapshotId>,
     pub browser_filter: String,

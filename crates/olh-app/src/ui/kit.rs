@@ -1158,6 +1158,208 @@ impl Panel {
     }
 }
 
+// --- panels that can be made bigger or smaller -------------------------------------
+
+/// A side of the window that can be made bigger or smaller by dragging its
+/// edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// The CPU timeline along the bottom: its height.
+    Timeline,
+    /// The plugin list on the left: its width.
+    Browser,
+    /// The cues and snapshots on the right: its width.
+    Show,
+}
+
+impl Edge {
+    /// The size it starts at, and goes back to when its edge is pressed
+    /// twice.
+    pub fn default_size(self) -> f32 {
+        match self {
+            Edge::Timeline => 150.0,
+            Edge::Browser => 246.0,
+            Edge::Show => 260.0,
+        }
+    }
+
+    /// The smallest it can be: room for its toolbar or its controls.
+    pub fn min_size(self) -> f32 {
+        match self {
+            Edge::Timeline => 132.0,
+            Edge::Browser => 246.0,
+            Edge::Show => 232.0,
+        }
+    }
+
+    /// Dragging along the pointer's way makes it bigger: up for the
+    /// timeline, right for the plugin list, left for the show column.
+    fn grows(self, from: Point<Pixels>, to: Point<Pixels>) -> f32 {
+        match self {
+            Edge::Timeline => f32::from(from.y - to.y),
+            Edge::Browser => f32::from(to.x - from.x),
+            Edge::Show => f32::from(from.x - to.x),
+        }
+    }
+}
+
+/// How big the sides of the window are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelSizes {
+    pub timeline: f32,
+    pub browser: f32,
+    pub show: f32,
+}
+
+impl Default for PanelSizes {
+    fn default() -> Self {
+        Self {
+            timeline: Edge::Timeline.default_size(),
+            browser: Edge::Browser.default_size(),
+            show: Edge::Show.default_size(),
+        }
+    }
+}
+
+impl PanelSizes {
+    pub fn get(&self, edge: Edge) -> f32 {
+        match edge {
+            Edge::Timeline => self.timeline,
+            Edge::Browser => self.browser,
+            Edge::Show => self.show,
+        }
+    }
+
+    /// Set a side's size, in whole pixels and never below its least.
+    pub fn set(&mut self, edge: Edge, size: f32) {
+        let size = if size.is_finite() {
+            size.round().max(edge.min_size())
+        } else {
+            edge.default_size()
+        };
+        match edge {
+            Edge::Timeline => self.timeline = size,
+            Edge::Browser => self.browser = size,
+            Edge::Show => self.show = size,
+        }
+    }
+
+    /// A side's size as it fits in a window `room` big along its way, with
+    /// `keep` left for the rest.
+    pub fn fitted(&self, edge: Edge, room: f32, keep: f32) -> f32 {
+        let most = (room - keep).max(edge.min_size());
+        self.get(edge).clamp(edge.min_size(), most)
+    }
+
+    /// The sizes as drawn in a window `width` by `height`: the chains keep
+    /// room for their cards between the side columns, and the header and
+    /// the chains keep theirs above the timeline. `browser` says whether
+    /// the plugin list is shown.
+    pub fn shown(&self, width: f32, height: f32, browser: bool) -> PanelSizes {
+        /// The least the chains between the columns keep.
+        const CHAINS: f32 = 420.0;
+        /// The least the header, the chains and the status bar keep.
+        const ABOVE: f32 = 360.0;
+        let browser_width = if browser {
+            self.fitted(Edge::Browser, width, Edge::Show.min_size() + CHAINS)
+        } else {
+            0.0
+        };
+        PanelSizes {
+            timeline: self.fitted(Edge::Timeline, height, ABOVE),
+            browser: if browser { browser_width } else { self.browser },
+            show: self.fitted(Edge::Show, width, browser_width + CHAINS),
+        }
+    }
+}
+
+/// An edge being dragged: which, and where the pointer and the size were
+/// when the drag began (learnt from its first move).
+#[derive(Clone)]
+pub struct EdgeDrag {
+    pub edge: Edge,
+    pub start: Rc<Cell<Option<DragStart>>>,
+}
+
+/// Where the pointer was and how big the side was when a drag of its edge
+/// began.
+type DragStart = (Point<Pixels>, f32);
+
+impl EdgeDrag {
+    /// The size the side has with the pointer at `at`, given its size `now`
+    /// and where the pointer went down on the edge (`pressed`), if known.
+    pub fn size_at(&self, pressed: Option<Point<Pixels>>, at: Point<Pixels>, now: f32) -> f32 {
+        let (from, size) = match self.start.get() {
+            Some(start) => start,
+            None => {
+                let start = (pressed.unwrap_or(at), now);
+                self.start.set(Some(start));
+                start
+            }
+        };
+        size + self.edge.grows(from, at)
+    }
+}
+
+/// The edge of a side of the window, to drag: as wide as the gap between
+/// the cards, with a line that shows under the pointer. Pressed twice, it
+/// puts the side back to its first size.
+pub fn edge_handle(edge: Edge, act: &Act) -> Stateful<Div> {
+    let across = edge == Edge::Timeline;
+    let reset = act.clone();
+    let line = div()
+        .rounded_full()
+        .bg(theme::with_alpha(theme::RING_LOUD, 0.0));
+    let line = if across {
+        line.h(px(2.0)).w(px(48.0))
+    } else {
+        line.w(px(2.0)).h(px(48.0))
+    };
+    div()
+        .id(match edge {
+            Edge::Timeline => "edge-timeline",
+            Edge::Browser => "edge-browser",
+            Edge::Show => "edge-show",
+        })
+        .group("edge")
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .map(|this| {
+            if across {
+                this.h(px(theme::GAP)).w_full().cursor_row_resize()
+            } else {
+                this.w(px(theme::GAP)).h_full().cursor_col_resize()
+            }
+        })
+        .child(line.group_hover("edge", |s| s.bg(theme::RING_LOUD)))
+        .tooltip(tooltip_text(match edge {
+            Edge::Timeline => "Drag to make the CPU timeline taller or shorter",
+            Edge::Browser => "Drag to make the plugin list wider or narrower",
+            Edge::Show => "Drag to make the cues and snapshots wider or narrower",
+        }))
+        .on_mouse_down(gpui_kit::MouseButton::Left, {
+            let act = act.clone();
+            move |event, _, cx| {
+                let at = event.position;
+                act.state(cx, |state| state.edge_pressed = Some((edge, at)));
+            }
+        })
+        .on_click(move |event, _, cx| {
+            if event.click_count() >= 2 {
+                reset.state(cx, |state| state.panel_sizes.set(edge, edge.default_size()));
+            }
+        })
+        .on_drag(
+            EdgeDrag {
+                edge,
+                start: Rc::new(Cell::new(None)),
+            },
+            |_, _, _, cx| cx.new(|_| NoGhost),
+        )
+}
+
 // --- the question asked before what cannot be undone ------------------------------
 
 /// A question asked before something that cannot be undone.
@@ -1216,6 +1418,58 @@ pub fn confirmation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sides_are_resized_by_dragging_their_edges() {
+        let mut sizes = PanelSizes::default();
+        let drag = EdgeDrag {
+            edge: Edge::Timeline,
+            start: Rc::new(Cell::new(None)),
+        };
+        let at = |x: f32, y: f32| gpui_kit::point(px(x), px(y));
+        // The drag is recognised a few pixels after the press: the size
+        // follows the pointer from where it went down.
+        assert_eq!(
+            drag.size_at(Some(at(10.0, 506.0)), at(10.0, 500.0), sizes.timeline),
+            156.0
+        );
+        // Up is taller; the size it began at counts, not the one since.
+        sizes.set(Edge::Timeline, drag.size_at(None, at(10.0, 446.0), 999.0));
+        assert_eq!(sizes.timeline, 210.0);
+        // Never below the least, and never more than the window leaves.
+        sizes.set(Edge::Timeline, drag.size_at(None, at(10.0, 900.0), 0.0));
+        assert_eq!(sizes.timeline, Edge::Timeline.min_size());
+        sizes.set(Edge::Timeline, 2000.0);
+        assert_eq!(sizes.fitted(Edge::Timeline, 900.0, 400.0), 500.0);
+        sizes.set(Edge::Timeline, f32::NAN);
+        assert_eq!(sizes.timeline, Edge::Timeline.default_size());
+        // The side columns leave the chains room, the timeline leaves the
+        // chains theirs; a small window gives each side its least.
+        sizes.set(Edge::Browser, 900.0);
+        sizes.set(Edge::Show, 900.0);
+        let shown = sizes.shown(1320.0, 820.0, true);
+        assert_eq!(shown.browser, 1320.0 - 232.0 - 420.0);
+        assert_eq!(shown.show, Edge::Show.min_size());
+        let shown = sizes.shown(1320.0, 820.0, false);
+        assert_eq!(shown.show, 900.0);
+        let shown = sizes.shown(400.0, 300.0, true);
+        assert_eq!(shown.browser, Edge::Browser.min_size());
+        assert_eq!(shown.show, Edge::Show.min_size());
+        assert_eq!(shown.timeline, Edge::Timeline.min_size());
+        // The plugin list grows to the right, the show column to the left.
+        let browser = EdgeDrag {
+            edge: Edge::Browser,
+            start: Rc::new(Cell::new(None)),
+        };
+        browser.size_at(None, at(250.0, 0.0), 246.0);
+        assert_eq!(browser.size_at(None, at(300.0, 0.0), 0.0), 296.0);
+        let show = EdgeDrag {
+            edge: Edge::Show,
+            start: Rc::new(Cell::new(None)),
+        };
+        show.size_at(None, at(1000.0, 0.0), 260.0);
+        assert_eq!(show.size_at(None, at(900.0, 0.0), 0.0), 360.0);
+    }
 
     #[test]
     fn floating_windows_come_to_the_front() {
