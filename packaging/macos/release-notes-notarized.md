@@ -13,7 +13,3 @@ Security → Microphone* changes it later).
 
 Hold **Shift** while it opens to start with an empty session. *Setup → Show
 log file* shows what it has been doing.
-
-## What's new
-
-<!-- Fill in before publishing. -->
