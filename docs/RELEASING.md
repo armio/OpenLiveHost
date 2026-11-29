@@ -12,8 +12,10 @@ opens like any other app: see the last section.
 
 ## A release
 
-1. Set the new version in `Cargo.toml` (`[workspace.package] version`) and
-   merge that to `main`.
+1. Set the new version in `Cargo.toml` (`[workspace.package] version`).
+   Write what is new in `packaging/macos/whats-new.md`, and make its first
+   line name the version: `<!-- What's new in 0.2.0. -->`. Merge that to
+   `main`.
 2. Tag it with the same version and push the tag:
 
    ```bash
@@ -24,12 +26,14 @@ opens like any other app: see the last section.
    git push origin v0.2.0
    ```
 
-3. In 15–20 minutes the workflow drafts a GitHub release with the disk
-   image. Write what is new under *What's new* (the install steps are
-   already there) and press *Publish*.
+3. In 15–20 minutes the workflow publishes the GitHub release: the disk
+   image, what is new, and how to install it. Nothing more to press.
 
 The workflow refuses a tag that does not match the version in `Cargo.toml`,
-so the app never says one version and the download another.
+so the app never says one version and the download another, and one whose
+version `whats-new.md` does not name, so a release never goes out with the
+last one's notes. Run again for a tag that already has a release (or a
+draft), it replaces the disk image and the notes and publishes it.
 
 To get a disk image without making a release, use *Actions → Release → Run
 workflow*: it is kept with the run, under *Artifacts*, for 30 days.
