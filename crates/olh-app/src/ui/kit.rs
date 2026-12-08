@@ -36,12 +36,14 @@ fn text(content: impl Into<SharedString>, size: f32, weight: FontWeight, color: 
         .child(content.into())
 }
 
-/// A section label: small capitals, quiet.
+/// A section or status label: small and quiet, written as it is said
+/// ("Plugin latency"), never in capitals. Hierarchy comes from size,
+/// weight and colour.
 pub fn caption(content: impl AsRef<str>) -> Div {
     text(
-        content.as_ref().to_uppercase(),
+        content.as_ref().to_string(),
         theme::SIZE_CAPTION,
-        theme::SEMIBOLD,
+        theme::MEDIUM,
         theme::INK_FAINT,
     )
 }

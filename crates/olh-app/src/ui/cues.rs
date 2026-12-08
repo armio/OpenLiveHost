@@ -861,7 +861,7 @@ fn picker<T: Clone + PartialEq + 'static>(
         let mut menu = menu.min_w(px(200.0)).max_h(px(420.0)).scrollable(true);
         for entry in entries.iter() {
             menu = match entry {
-                Entry::Heading(text) => menu.label(text.to_uppercase()),
+                Entry::Heading(text) => menu.label(text.to_string()),
                 Entry::Note(text) => menu.label(*text),
                 Entry::Choice(value, name) => {
                     let chosen = current.as_ref() == Some(value);

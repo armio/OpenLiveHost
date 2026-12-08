@@ -781,16 +781,16 @@ fn capitalised(text: &str) -> String {
 
 pub fn width_label(channels: usize) -> String {
     match channels {
-        1 => "MONO".to_string(),
-        2 => "STEREO".to_string(),
-        n => format!("{n} CH"),
+        1 => "Mono".to_string(),
+        2 => "Stereo".to_string(),
+        n => format!("{n} channels"),
     }
 }
 
-/// Short label for a chain's shape: its width, or `MONO → STEREO`.
+/// Short label for a chain's shape: its width, or `Mono → Stereo`.
 pub fn shape_label(shape: Shape) -> String {
     if shape.widens() {
-        format!("MONO → {}", width_label(shape.output))
+        format!("Mono → {}", width_label(shape.output).to_lowercase())
     } else {
         width_label(shape.output)
     }
@@ -965,8 +965,8 @@ mod tests {
         );
         // At the output the reverb would be mono.
         assert!(stereo_point_refusal(&vox, None).is_some());
-        assert_eq!(shape_label(vox.shape()), "MONO → STEREO");
-        assert_eq!(shape_label(Shape::even(2)), "STEREO");
+        assert_eq!(shape_label(vox.shape()), "Mono → stereo");
+        assert_eq!(shape_label(Shape::even(2)), "Stereo");
     }
 
     #[test]

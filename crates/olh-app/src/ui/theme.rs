@@ -137,9 +137,12 @@ pub const SIZE_TITLE: f32 = 20.0;
 pub const SIZE_HEADING: f32 = 16.0;
 pub const SIZE_BODY: f32 = 14.0;
 pub const SIZE_SMALL: f32 = 12.0;
-pub const SIZE_CAPTION: f32 = 11.0;
-/// Nothing on screen is set smaller than this.
-pub const SIZE_MIN: f32 = 11.0;
+/// Section and status labels: as small as type goes, told apart from small
+/// text by weight and colour, not by capitals.
+pub const SIZE_CAPTION: f32 = 12.0;
+/// Nothing on screen is set smaller than this (UI8's floor for interface
+/// text: below 12 px needs an unusually good reason).
+pub const SIZE_MIN: f32 = 12.0;
 
 /// DM Sans, the face of everything but figures.
 pub const SANS: &str = "DM Sans";

@@ -1353,7 +1353,7 @@ fn chain_menu(strip: &Strip<'_>) -> Vec<Entry> {
         let current = chain.shape() == shape;
         let refusal = (!current).then(|| shape_refusal(chain, shape)).flatten();
         let label = if shape.widens() {
-            "MONO IN, STEREO OUT".to_string()
+            "Mono in, stereo out".to_string()
         } else {
             width_label(shape.output)
         };
@@ -2991,8 +2991,8 @@ mod tests {
         // Every colour, and none; the current width ticked.
         assert!(find(&menu, &["Colour", "Teal"]).is_some());
         assert!(find(&menu, &["Colour", "No colour"]).unwrap().checked);
-        assert!(find(&menu, &["Width", "STEREO"]).unwrap().checked);
-        let mono_in = find(&menu, &["Width", "MONO IN, STEREO OUT"]).unwrap();
+        assert!(find(&menu, &["Width", "Stereo"]).unwrap().checked);
+        let mono_in = find(&menu, &["Width", "Mono in, stereo out"]).unwrap();
         assert_eq!(mono_in.tooltip().map(|t| t.as_ref()), Some(MONO_IN_HINT));
         assert!(matches!(
             press(mono_in)[..],

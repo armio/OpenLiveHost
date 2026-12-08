@@ -92,9 +92,13 @@ License; see `crates/olh-app/assets/fonts`).
 | Heading | 16, SemiBold | Chain names, dialog titles |
 | Body | 14 | Everything else |
 | Small | 12 | Hints, secondary figures |
-| Caption | 11, SemiBold, capitals, spaced | Section labels: `CUES`, `IN`, `CPU` |
+| Caption | 12, Medium, faint ink | Section and status labels: `Cues`, `In`, `Plugin latency` |
 
-Five sizes, no others. Nothing is set below 11. Figures that change (levels,
+Captions are written as they are said, never in capitals: they are told
+apart from small text by weight and colour (UI8's design guide: no
+small-capital labels over headings, casing is presentation and not data).
+Five sizes, no others. Nothing is set below 12, the floor UI8's typography
+guide sets for interface text. Figures that change (levels,
 gains, percentages, milliseconds, clock times) are in DM Mono so their width
 does not, and a negative gain is written with a minus sign as wide as the
 plus (`−6.0`, not `-6.0`) so the figures of neighbouring chains line up.

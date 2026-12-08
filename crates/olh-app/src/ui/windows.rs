@@ -1336,10 +1336,7 @@ pub fn routing_window(
         let label_width = sources
             .iter()
             .map(|s| measure(&s.label, theme::SIZE_SMALL))
-            .fold(
-                measure(&corner.to_uppercase(), theme::SIZE_CAPTION) + 4.0,
-                f32::max,
-            )
+            .fold(measure(corner, theme::SIZE_CAPTION) + 4.0, f32::max)
             .clamp(48.0, 200.0);
         // Column names stand on end, so every column is exactly as wide as
         // the cell to press.
