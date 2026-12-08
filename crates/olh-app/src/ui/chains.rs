@@ -1490,7 +1490,7 @@ fn end_module(
     let silent = MeterBars::default();
     let (label, what, gain_db, patch, bars, hardware_channels, channels) = match end {
         End::Input => (
-            "IN",
+            "In",
             "input gain",
             chain.input_gain_db,
             chain.input,
@@ -1499,7 +1499,7 @@ fn end_module(
             chain.input_channels,
         ),
         End::Output => (
-            "OUT",
+            "Out",
             "output gain",
             chain.output_gain_db,
             chain.output,
@@ -2024,9 +2024,9 @@ fn slot_meters(
         .flex_none()
         .w_full()
         .h(px(SLOT_METERS))
-        .child(caption(5.0, "IN"))
+        .child(caption(5.0, "In"))
         .child(meter(5.0, input))
-        .child(caption(17.0, "OUT"))
+        .child(caption(17.0, "Out"))
         .child(meter(17.0, output))
         .child(
             div()
