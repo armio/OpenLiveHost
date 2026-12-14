@@ -121,6 +121,8 @@ pub struct App {
     dropouts: u64,
     /// When that count started, in seconds since the UNIX epoch.
     dropouts_since: f64,
+    /// What opening the session reported, until it is dismissed.
+    session_notes: Vec<String>,
     /// An action that cannot be undone, waiting for an answer.
     confirming: Option<Pending>,
     /// The quit was answered (or nothing needed saving): the window may
@@ -228,6 +230,7 @@ impl App {
             marked_dropouts: 0,
             dropouts: 0,
             dropouts_since: epoch_now(),
+            session_notes: Vec::new(),
             confirming: None,
             quit_allowed: false,
             dialog_focus: cx.focus_handle(),
@@ -340,6 +343,7 @@ impl App {
                 settings: &mut self.settings,
                 audio: &mut self.audio,
                 dropouts: &mut self.dropouts,
+                session_notes: &mut self.session_notes,
                 rescan: &mut self.rescan,
                 midi: &self.midi,
                 midi_out: &self.midi_out,
@@ -353,11 +357,15 @@ impl App {
         let (engine, mut host) = self.host();
         match host.open_session(engine, path) {
             Ok(warnings) if warnings.is_empty() => self.info(format!("Opened {}", path.display())),
-            Ok(warnings) => self.error(format!(
-                "Opened with {} problem(s): {}",
-                warnings.len(),
-                warnings.join(" · ")
-            )),
+            Ok(warnings) => {
+                for warning in &warnings {
+                    log::warn!("opening {}: {warning}", path.display());
+                }
+                self.error(format!(
+                    "Opened {}, with issues: see Issues",
+                    path.display()
+                ))
+            }
             Err(err) => self.error(err),
         }
     }
@@ -1477,6 +1485,16 @@ impl App {
                     "Dropout counter reset; the CPU timeline keeps its marks".into(),
                 ))
             }
+            Action::ShowIssues => {
+                self.state.show_issues = true;
+                self.state.issue_focus = Some(0);
+                self.state.panels.raise("issues");
+                Ok(None)
+            }
+            Action::DismissSessionNotes => {
+                self.session_notes.clear();
+                Ok(None)
+            }
             Action::ShowLastDropout => {
                 self.state.show_timeline = true;
                 let history = self.engine.load_history();
@@ -2554,7 +2572,37 @@ impl App {
             }
             return true;
         }
+        // The Issues window, while it has the keyboard: Tab goes through its
+        // buttons, Return or Space presses one, Escape closes it. The show's
+        // shortcuts, with ⌥ or ⌘, still work.
+        if let Some(at) = self.state.issue_focus.filter(|_| self.state.show_issues) {
+            let chains = self.build_views(0.0);
+            let issues = ui::issues::issues(&chains, &self.state.meters, &self.session_notes);
+            let buttons = ui::issues::buttons(&issues);
+            match (command, m.alt, m.shift, key) {
+                (false, false, false, "escape") => {
+                    self.state.show_issues = false;
+                    self.state.issue_focus = None;
+                    return true;
+                }
+                (false, false, back, "tab") => {
+                    let n = buttons.len().max(1);
+                    self.state.issue_focus =
+                        Some(if back { (at + n - 1) % n } else { (at + 1) % n });
+                    return true;
+                }
+                (false, false, false, "enter" | "space") => {
+                    if let Some(fix) = buttons.get(at) {
+                        self.apply(fix.action());
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let action = match (command, m.alt, m.shift, key) {
+            // Issues: ⌘⇧I opens them with the keyboard on the first button.
+            (true, false, true, "i") => Action::ShowIssues,
             // Cue lists, as LiveProfessor has them: ⌥↑ and ⌥↓ step, ⌘⎋ stops
             // everything; ⌥↩ is GO and ⌥← is Back, ⌥ Home goes to the top.
             (true, false, false, "escape") => Action::StopAllCues,
@@ -2972,9 +3020,11 @@ impl Render for App {
             .when_some(learning.as_deref(), |this, target| {
                 this.child(ui::top_bar::learn_notice(target, &mut f))
             });
+        let issues = ui::issues::issues(&chains, &self.state.meters, &self.session_notes);
         let status_bar = ui::top_bar::status_bar(
             &self.status.text,
             self.status.is_error,
+            issues.len(),
             &mut self.state,
             &mut f,
         );
@@ -3037,6 +3087,7 @@ impl Render for App {
 
         // The floating windows, nearest last.
         let mut panels: Vec<(usize, gpui_kit::AnyElement)> = Vec::new();
+        panels.extend(ui::issues::issues_window(&issues, &mut self.state, &mut f));
         panels.extend(windows::param_windows(
             &mut self.engine,
             &mut self.state,

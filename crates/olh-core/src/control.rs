@@ -92,10 +92,12 @@ pub enum Window {
     PluginSnapshots,
     /// The pictures of plugin editors in the chains.
     Thumbnails,
+    /// What is wrong now: plugins missing or not running, and the rest.
+    Issues,
 }
 
 impl Window {
-    pub const ALL: [Window; 12] = [
+    pub const ALL: [Window; 13] = [
         Window::AudioSettings,
         Window::Routing,
         Window::Mappings,
@@ -108,6 +110,7 @@ impl Window {
         Window::PluginList,
         Window::PluginSnapshots,
         Window::Thumbnails,
+        Window::Issues,
     ];
 
     pub fn name(self) -> &'static str {
@@ -124,6 +127,7 @@ impl Window {
             Window::PluginList => "plugin_list",
             Window::PluginSnapshots => "plugin_snapshots",
             Window::Thumbnails => "thumbnails",
+            Window::Issues => "issues",
         }
     }
 }

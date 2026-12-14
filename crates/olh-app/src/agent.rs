@@ -170,6 +170,8 @@ pub struct AppHost<'a> {
     pub settings: &'a mut AppSettings,
     pub audio: &'a mut AudioManager,
     pub dropouts: &'a mut u64,
+    /// What opening the session reported, for the Issues window.
+    pub session_notes: &'a mut Vec<String>,
     pub rescan: &'a mut Option<Rescan>,
     pub midi: &'a MidiInputs,
     pub midi_out: &'a MidiOutputs,
@@ -304,6 +306,7 @@ impl Host for AppHost<'_> {
         self.state.param_windows.clear();
         self.presets.clear();
         engine.new_session();
+        self.session_notes.clear();
         *self.session_path = None;
         self.state.selected_chain = None;
     }
@@ -315,6 +318,8 @@ impl Host for AppHost<'_> {
         self.state.param_windows.clear();
         self.presets.clear();
         let warnings = engine.load_session(session);
+        self.session_notes.clone_from(&warnings);
+        self.state.show_issues |= !warnings.is_empty();
         learn_widths(engine, self.plugins);
         if engine.name().is_empty() {
             engine.set_name(file_stem(path));
@@ -570,6 +575,7 @@ impl Host for AppHost<'_> {
                     Window::Timeline => state.show_timeline = show,
                     Window::PluginList => state.show_browser = show,
                     Window::Thumbnails => state.show_thumbnails = show,
+                    Window::Issues => state.show_issues = show,
                     Window::PluginSnapshots => {
                         state.plugin_snapshots = if show {
                             Some(slot.ok_or("Name the plugin whose snapshots to show")?)
@@ -769,7 +775,10 @@ pub fn command_for(action: &ui::Action) -> Option<&'static str> {
         A::ClearLoadHistory => "clear_load_history",
         A::ExportLoadHistory => "export_load_history",
         A::ResetDropouts => "reset_dropouts",
-        A::ShowLastDropout => "show_window",
+        A::ShowLastDropout | A::ShowIssues => "show_window",
+        // What opening said is the operator's to read; an agent is told it
+        // by open_session, and reads each plugin's error from get_chain.
+        A::DismissSessionNotes => return None,
         A::ShowLog => "show_log",
     })
 }

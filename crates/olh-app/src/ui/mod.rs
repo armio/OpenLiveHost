@@ -32,6 +32,7 @@ pub mod chains;
 pub mod controllers;
 pub mod cues;
 pub mod drag;
+pub mod issues;
 pub mod kit;
 pub mod midi;
 pub mod osc;
@@ -397,6 +398,10 @@ pub struct UiState {
     pub audio_draft: AudioSettingsDraft,
     /// Whether the CPU timeline panel is shown (remembered in the settings).
     pub show_timeline: bool,
+    /// Whether the Issues window is shown, and which of its buttons has the
+    /// keyboard.
+    pub show_issues: bool,
+    pub issue_focus: Option<usize>,
     /// Whether the plugin list is shown (remembered in the settings).
     pub show_browser: bool,
     /// How far a rescan of the plugins has got, while one runs.
@@ -635,6 +640,10 @@ pub enum Action {
     ResetDropouts,
     /// Open the CPU timeline at the latest dropout.
     ShowLastDropout,
+    /// Open the Issues window, with the keyboard on its first button.
+    ShowIssues,
+    /// Forget what opening the session reported.
+    DismissSessionNotes,
     /// Show the log file in the Finder.
     ShowLog,
 }

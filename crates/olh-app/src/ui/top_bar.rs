@@ -1515,7 +1515,47 @@ pub fn learn_notice(target: &str, f: &mut Frame) -> AnyElement {
 }
 
 /// The line along the bottom: the last message and the processing time.
-pub fn status_bar(message: &str, is_error: bool, state: &mut UiState, f: &mut Frame) -> AnyElement {
+pub fn status_bar(
+    message: &str,
+    is_error: bool,
+    issues: usize,
+    state: &mut UiState,
+    f: &mut Frame,
+) -> AnyElement {
+    // How many problems are open, ahead of the last message: the message
+    // changes, the count stays until they are fixed.
+    let issues_button = (issues > 0).then(|| {
+        let label = super::issues::count_label(issues);
+        kit::row()
+            .id("status-issues")
+            .flex_none()
+            .role(gpui_kit::Role::Button)
+            .aria_label(format!("{label}: show them"))
+            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                "Meta+Shift+I"
+            } else {
+                "Control+Shift+I"
+            })
+            .gap(px(6.0))
+            .px(px(8.0))
+            .h(px(24.0))
+            .rounded(px(theme::RADIUS_ROW))
+            .border_1()
+            .border_color(theme::ALERT)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::ROW_HOVER))
+            .child(kit::led(Led::Alert))
+            .child(
+                div()
+                    .text_size(px(theme::SIZE_SMALL))
+                    .text_color(theme::INK)
+                    .child(label),
+            )
+            .tooltip(tip_text(
+                "What is wrong now, each with what it does and how to fix it (⌘⇧I)".to_string(),
+            ))
+            .on_click(f.click(|| Action::ShowIssues))
+    });
     let text = if is_error {
         div()
             .text_size(px(theme::SIZE_SMALL))
@@ -1546,6 +1586,7 @@ pub fn status_bar(message: &str, is_error: bool, state: &mut UiState, f: &mut Fr
         .pt(px(5.0))
         .pb(px(6.0))
         .gap(px(8.0))
+        .children(issues_button)
         .child(message_line)
         .child(
             processing::processing_time(&state.processing, f)

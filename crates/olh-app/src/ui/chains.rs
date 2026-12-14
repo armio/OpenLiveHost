@@ -2641,7 +2641,7 @@ fn add_list(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use olh_core::{ChainId, SlotId};
 
@@ -2798,7 +2798,7 @@ mod tests {
         assert_eq!(vst.len(), 2);
     }
 
-    fn chain(id: u64, name: &str, key_sources: &[u64]) -> ChainView {
+    pub(crate) fn chain(id: u64, name: &str, key_sources: &[u64]) -> ChainView {
         ChainView {
             id: ChainId(id),
             name: name.to_string(),
@@ -2825,7 +2825,7 @@ mod tests {
         }
     }
 
-    fn slot(id: u64, name: &str) -> SlotView {
+    pub(crate) fn slot(id: u64, name: &str) -> SlotView {
         SlotView {
             plugin: name.to_string(),
             kind: name.to_string(),
