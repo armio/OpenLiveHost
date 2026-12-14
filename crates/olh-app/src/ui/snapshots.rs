@@ -95,17 +95,27 @@ const SNAPSHOTS_MIN: f32 = CARD_PAD
 /// The line over the recall buttons that says what was recalled last and
 /// what is selected, with the gap under it.
 const RECALL_STATUS: f32 = 20.0 + 6.0;
-/// What the cue card holds besides its rows: its heading and GO.
-const CUES_FIXED: f32 = CARD_PAD + HEADING + theme::TOUCH_GAP + GO_HEIGHT + theme::TOUCH_GAP;
+/// The buttons under GO: Fire previous, and Stop cues.
+const SIDE_HEIGHT: f32 = theme::TOUCH;
+/// What the cue card holds besides its rows: its heading, GO, and the row
+/// under it.
+const CUES_FIXED: f32 = CARD_PAD
+    + HEADING
+    + theme::TOUCH_GAP
+    + GO_HEIGHT
+    + theme::TOUCH_GAP
+    + SIDE_HEIGHT
+    + theme::TOUCH_GAP;
 /// The least the cue card needs: one row under GO.
 const CUES_MIN: f32 = CUES_FIXED + ROW;
 
 // Checked when the app is built: rows are a fingertip high and GO is larger
-// still, and both cards fit the column of a 1280 by 800 window (about 470
-// high) without scrolling.
+// still, and both cards fit the column of a 1280 by 800 window without
+// scrolling (it is about 520 high there with the CPU timeline at its
+// default height; 500 leaves room to spare).
 const _: () = {
     assert!(ROW >= theme::TOUCH && GO_HEIGHT > theme::TOUCH);
-    assert!(CUES_MIN + theme::GAP + SNAPSHOTS_MIN <= 470.0);
+    assert!(CUES_MIN + theme::GAP + SNAPSHOTS_MIN <= 500.0);
 };
 
 /// How the column's height is shared: `(cues, snapshots)`.
@@ -555,28 +565,35 @@ fn cues_card(info: &ShowInfo<'_>, f: &mut Frame) -> Div {
         &f.act,
     );
 
-    let rows =
-        kit::column()
-            .id("cues")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .gap(px(ROW_GAP))
-            .when(info.cues.is_empty(), |this| {
-                this.child(kit::empty_state("No cues yet", NO_CUES))
-            })
-            .children(info.cues.iter().enumerate().map(|(index, cue)| {
-                cue_row(cue, last == Some(index), next == Some(index), &f.act)
-            }));
+    // Numbers stand in a column of their own when the list has any.
+    let numbered = info.cues.iter().any(|c| !c.number.is_empty());
+    let rows = kit::column()
+        .id("cues")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .gap(px(ROW_GAP))
+        .when(info.cues.is_empty(), |this| {
+            this.child(kit::empty_state("No cues yet", NO_CUES))
+        })
+        .children(info.cues.iter().enumerate().map(|(index, cue)| {
+            cue_row(
+                cue,
+                last == Some(index),
+                next == Some(index),
+                numbered,
+                &f.act,
+            )
+        }));
 
     kit::card()
         .gap(px(theme::TOUCH_GAP))
         .child(card_heading("Cues", place, menu))
+        .child(kit::row().flex_none().child(go))
         .child(
             kit::row()
                 .flex_none()
                 .gap(px(theme::TOUCH_GAP))
-                .child(go)
                 .child(back)
                 .child(stop),
         )
@@ -592,15 +609,15 @@ fn cue_label(cue: &ShowCue) -> String {
     }
 }
 
-/// A name that may run long, on two lines at most and cut in the middle
-/// beyond that, so names that begin alike still differ where they end.
+/// A name that may run long: on a second line rather than cut, so names
+/// that begin alike still differ where they end.
 fn two_lines(text: impl Into<SharedString>, size: f32) -> Div {
     div()
         .min_w_0()
         .text_size(px(size))
         .line_height(gpui_kit::relative(1.2))
         .line_clamp(2)
-        .text_ellipsis_middle()
+        .text_ellipsis()
         .child(text.into())
 }
 
@@ -664,7 +681,7 @@ fn go_button(next: Option<&ShowCue>, hint: &'static str, act: &Act) -> impl Into
         })
 }
 
-/// A glass button beside GO, as tall as it: a verb, and under it what it
+/// A glass button under GO, a fingertip high: a verb, and under it what it
 /// acts on.
 fn side_button(
     id: &'static str,
@@ -685,16 +702,12 @@ fn side_button(
         .role(gpui_kit::Role::Button)
         .aria_label(label)
         .aria_description(hint.clone())
-        .flex_none()
-        .w(px(if target.is_some() || id == "cue-back" {
-            112.0
-        } else {
-            84.0
-        }))
-        .h(px(GO_HEIGHT))
-        .px(px(12.0))
+        .flex_1()
+        .min_w_0()
+        .h(px(SIDE_HEIGHT))
+        .px(px(14.0))
         .justify_center()
-        .rounded(px(GO_HEIGHT / 2.0))
+        .rounded(px(SIDE_HEIGHT / 2.0))
         .bg(if enabled {
             theme::ROW
         } else {
@@ -730,7 +743,13 @@ fn side_button(
         })
 }
 
-fn cue_row(cue: &ShowCue, is_last: bool, is_next: bool, act: &Act) -> impl IntoElement {
+fn cue_row(
+    cue: &ShowCue,
+    is_last: bool,
+    is_next: bool,
+    numbered: bool,
+    act: &Act,
+) -> impl IntoElement {
     let id = cue.id;
     // Lit: fired last. A ring: GO fires it next. Pulsing: running.
     let light = if cue.running {
@@ -793,15 +812,17 @@ fn cue_row(cue: &ShowCue, is_last: bool, is_next: bool, act: &Act) -> impl IntoE
         .gap(px(8.0))
         .text_color(if is_last { theme::INK } else { theme::INK_SOFT })
         .when(is_last, |this| this.font_weight(theme::MEDIUM))
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(CUE_NUMBER))
-                .font_family(theme::MONO)
-                .text_size(px(theme::SIZE_SMALL))
-                .text_color(theme::INK_FAINT)
-                .child(cue.number.clone()),
-        )
+        .when(numbered, |this| {
+            this.child(
+                div()
+                    .flex_none()
+                    .min_w(px(CUE_NUMBER))
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::SIZE_SMALL))
+                    .text_color(theme::INK_FAINT)
+                    .child(cue.number.clone()),
+            )
+        })
         .child(two_lines(cue.name.clone(), CUE_NAME_SIZE).flex_1())
         .when(is_last, |this| {
             this.child(kit::caption("Last").flex_none().pr(px(4.0)))
@@ -934,16 +955,6 @@ pub fn numbered(snapshots: &[Snapshot], id: SnapshotId) -> Option<String> {
     Some(format!("{:02} {}", index + 1, snapshots[index].name))
 }
 
-/// Cut a name to `max` characters, with an ellipsis where it was cut.
-fn shorten(name: &str, max: usize) -> String {
-    if name.chars().count() <= max {
-        name.to_string()
-    } else {
-        let kept: String = name.chars().take(max.saturating_sub(1)).collect();
-        format!("{}…", kept.trim_end())
-    }
-}
-
 /// Where the show is with its snapshots, above the buttons that act on
 /// them: the last recall with a light, as its row has, and the selection
 /// in an outline, as its row has, when it is another snapshot.
@@ -1035,13 +1046,6 @@ fn recall_controls(info: &ShowInfo<'_>, state: &UiState, f: &Frame) -> Div {
         Some(i) => i + 1 < info.snapshots.len(),
         None => !info.snapshots.is_empty(),
     };
-    let wide = |pill: Pill| {
-        div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .child(pill.w_full())
-    };
     let buttons = kit::row()
         .flex_none()
         .h(px(theme::TOUCH))
@@ -1055,28 +1059,26 @@ fn recall_controls(info: &ShowInfo<'_>, state: &UiState, f: &Frame) -> Div {
             .enabled(at.is_some_and(|i| i > 0))
             .on_click(f.click(|| Action::RecallPreviousSnapshot)),
         )
-        .child(wide(
-            Pill::new("snapshot-recall", "Recall")
-                .enabled(selected.is_some())
-                .tooltip("Apply the selected snapshot, as its filter says")
-                .when_some(selected, |pill, id| {
-                    pill.on_click(f.click(move || Action::RecallSnapshot(id)))
-                }),
+        // Each says what it acts on, under the verb: "Update" / "Verse".
+        .child(side_button(
+            "snapshot-recall",
+            "Recall",
+            selected
+                .and_then(|id| info.snapshot(id))
+                .map(|s| s.name.clone()),
+            "Apply the selected snapshot, as its filter says".to_string(),
+            selected.is_some(),
+            move || selected.map_or(Action::RecallNextSnapshot, Action::RecallSnapshot),
+            &f.act,
         ))
-        .child(wide(
-            // A verb and where it writes: "Update Verse".
-            Pill::new(
-                "snapshot-update",
-                match &update_name {
-                    Some(name) => format!("Update {}", shorten(name, 16)),
-                    None => "Update".to_string(),
-                },
-            )
-            .enabled(to_update.is_some())
-            .tooltip(update_hint)
-            .when_some(to_update, |pill, id| {
-                pill.on_click(f.click(move || Action::UpdateSnapshot(id)))
-            }),
+        .child(side_button(
+            "snapshot-update",
+            "Update",
+            update_name.clone(),
+            update_hint,
+            to_update.is_some(),
+            move || to_update.map_or(Action::UpdateChosenSnapshot, Action::UpdateSnapshot),
+            &f.act,
         ))
         .child(
             kit::IconButton::new(
@@ -2017,8 +2019,6 @@ mod tests {
             Some(a)
         );
         assert_eq!(numbered(&snapshots, a).as_deref(), Some("02 Song 1"));
-        assert_eq!(shorten("Verse", 16), "Verse");
-        assert_eq!(shorten("Song 1 · second chorus", 10), "Song 1 ·…");
     }
 
     #[test]
