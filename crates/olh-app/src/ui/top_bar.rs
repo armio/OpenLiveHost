@@ -35,6 +35,8 @@ pub struct TopBarInfo<'a> {
     pub stats: EngineStats,
     /// Dropouts since the count was last reset.
     pub xruns: u64,
+    /// When the count started, in seconds since the UNIX epoch.
+    pub xruns_since: f64,
     pub tempo: f64,
     /// Description of the target waiting for a MIDI message, if any.
     pub learning: Option<String>,
@@ -60,8 +62,9 @@ pub struct TopBarInfo<'a> {
 /// The state of the audio device, as a light and a word.
 pub fn audio_light(stream: Option<&StreamInfo>, running: bool) -> (Led, String) {
     match stream {
+        // Says what matters during a show: nothing is heard.
         Some(stream) if running && stream.device_id == NULL_DEVICE_ID => {
-            (Led::Caution, "No device".to_string())
+            (Led::Caution, "No sound out".to_string())
         }
         Some(stream) if running => (Led::On, shorten(&stream.device_name, 22)),
         _ => (Led::Alert, "Stopped".to_string()),
@@ -171,6 +174,11 @@ fn cores_text(threads: usize) -> String {
              cores."
         ),
     }
+}
+
+/// Since when the dropouts are counted: "Counted since 17:34".
+pub fn dropouts_since(since: f64) -> String {
+    format!("Counted since {}", super::timeline::clock(since, false))
 }
 
 fn dropouts_light(xruns: u64) -> (Led, String) {
@@ -1069,24 +1077,32 @@ fn cpu_light_block(info: &TopBarInfo<'_>, state: &UiState, f: &mut Frame) -> Sta
 fn dropouts_block(info: &TopBarInfo<'_>, f: &mut Frame) -> Stateful<Div> {
     let (light, word) = dropouts_light(info.xruns);
     let xruns = info.xruns;
-    let tooltip = live_tooltip(f, "tip-dropouts", xruns, |&xruns| {
-        kit::column()
+    let since = dropouts_since(info.xruns_since);
+    let tooltip = live_tooltip(
+        f,
+        "tip-dropouts",
+        (xruns, since.clone()),
+        |(xruns, since)| {
+            kit::column()
             .gap(px(4.0))
             .child(kit::strong("Dropouts"))
             .child(tip_line(
                 "Times the audio device reported that processing was too slow and a buffer was \
                  late.",
             ))
-            .when(xruns > 0, |this| {
-                this.child(kit::hint("Click to reset the count"))
-            })
+            .child(tip_line(since.clone()))
+            .child(kit::hint(if *xruns > 0 {
+                "Click to see the latest on the CPU timeline"
+            } else {
+                "Click to see the CPU timeline"
+            }))
             .into_any_element()
-    });
+        },
+    );
     status_button("dropouts-block", kit::status_light("Dropouts", light, word))
+        .aria_label(format!("Dropouts: {xruns}. {since}"))
         .tooltip(tooltip)
-        .when(xruns > 0, |this| {
-            this.on_click(f.click(|| Action::ResetDropouts))
-        })
+        .on_click(f.click(|| Action::ShowLastDropout))
 }
 
 fn midi_block(info: &TopBarInfo<'_>, f: &mut Frame) -> Stateful<Div> {
@@ -1499,7 +1515,47 @@ pub fn learn_notice(target: &str, f: &mut Frame) -> AnyElement {
 }
 
 /// The line along the bottom: the last message and the processing time.
-pub fn status_bar(message: &str, is_error: bool, state: &mut UiState, f: &mut Frame) -> AnyElement {
+pub fn status_bar(
+    message: &str,
+    is_error: bool,
+    issues: usize,
+    state: &mut UiState,
+    f: &mut Frame,
+) -> AnyElement {
+    // How many problems are open, ahead of the last message: the message
+    // changes, the count stays until they are fixed.
+    let issues_button = (issues > 0).then(|| {
+        let label = super::issues::count_label(issues);
+        kit::row()
+            .id("status-issues")
+            .flex_none()
+            .role(gpui_kit::Role::Button)
+            .aria_label(format!("{label}: show them"))
+            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                "Meta+Shift+I"
+            } else {
+                "Control+Shift+I"
+            })
+            .gap(px(6.0))
+            .px(px(8.0))
+            .h(px(24.0))
+            .rounded(px(theme::RADIUS_ROW))
+            .border_1()
+            .border_color(theme::ALERT)
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::ROW_HOVER))
+            .child(kit::led(Led::Alert))
+            .child(
+                div()
+                    .text_size(px(theme::SIZE_SMALL))
+                    .text_color(theme::INK)
+                    .child(label),
+            )
+            .tooltip(tip_text(
+                "What is wrong now, each with what it does and how to fix it (⌘⇧I)".to_string(),
+            ))
+            .on_click(f.click(|| Action::ShowIssues))
+    });
     let text = if is_error {
         div()
             .text_size(px(theme::SIZE_SMALL))
@@ -1530,6 +1586,7 @@ pub fn status_bar(message: &str, is_error: bool, state: &mut UiState, f: &mut Fr
         .pt(px(5.0))
         .pb(px(6.0))
         .gap(px(8.0))
+        .children(issues_button)
         .child(message_line)
         .child(
             processing::processing_time(&state.processing, f)
@@ -1588,7 +1645,7 @@ mod tests {
         let null = stream(NULL_DEVICE_ID, "No audio device");
         assert_eq!(
             audio_light(Some(&null), true),
-            (Led::Caution, "No device".to_string())
+            (Led::Caution, "No sound out".to_string())
         );
         assert_eq!(audio_light(Some(&real), false).0, Led::Alert);
         assert_eq!(

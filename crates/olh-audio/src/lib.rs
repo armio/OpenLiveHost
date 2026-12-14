@@ -33,7 +33,7 @@
 
 use olh_core::{AudioConfig, RtProcessor};
 
-pub use manager::AudioManager;
+pub use manager::{AudioManager, RestartError};
 
 #[cfg(target_os = "macos")]
 mod coreaudio;

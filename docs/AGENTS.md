@@ -251,7 +251,7 @@ as it came:
 | `rename_chain` | `chain`, `name` | Rename a chain. |
 | `duplicate_chain` | `chain` | Make a copy of a chain, with its plugins and their settings, right after it. The copy is muted until it is unmuted. |
 | `move_chain` | `chain`, `index?`, `by?` | Move a chain to another place among the chains. |
-| `set_chain` | `chain`, `input_gain_db?`, `output_gain_db?`, `mute?`, `bypass?`, `midi_mute?`, `snapshot_safe?`, `color?` | Set any of a chain's gains and switches. Returns the chain as it is then. |
+| `set_chain` | `chain`, `input_gain_db?`, `output_gain_db?`, `mute?`, `bypass?`, `midi_mute?`, `snapshot_safe?`, `color?`, `pinned?` | Set any of a chain's gains and switches. `pinned` keeps its output in view beside the strips (one chain at a time, kept with the session). Returns the chain as it is then. |
 | `set_chain_shape` | `chain`, `outputs`, `inputs?` | Make a chain this many channels wide, in and out. |
 | `set_stereo_from` | `chain`, `slot?` | Where a mono-in chain turns stereo: at this plugin (which takes mono in and gives stereo out), or at the chain's output. |
 | `set_chain_input` | `chain`, `first?` | Patch a chain's inputs to consecutive hardware inputs, or to nothing. |

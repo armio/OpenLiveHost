@@ -30,6 +30,10 @@ use crate::ui::act::{Act, Frame};
 pub struct ShowCue {
     pub id: CueId,
     pub title: String,
+    /// Its number, shown in a column of its own; may be empty.
+    pub number: String,
+    /// Its name (or what it does, with neither a name nor a number).
+    pub name: String,
     /// How deep inside groups stepped into it is.
     pub depth: usize,
     /// What it does, in a few words.
@@ -50,6 +54,8 @@ pub struct ShowInfo<'a> {
     pub cues: &'a [ShowCue],
     pub next_cue: Option<CueId>,
     pub last_cue: Option<CueId>,
+    /// Some cue is still waiting or fading: Stop cues has something to stop.
+    pub cues_running: bool,
     /// The snapshot recalled last, from the list, a cue or a MIDI control.
     pub last_recalled: Option<SnapshotId>,
     pub recall_mode: RecallMode,
@@ -65,30 +71,51 @@ impl ShowInfo<'_> {
 const HEADING: f32 = theme::TOUCH;
 /// GO is the largest thing on screen that is pressed.
 const GO_HEIGHT: f32 = 52.0;
+/// A cue's name, and the destinations buttons name: larger than body text,
+/// so a cue is read at a glance.
+const CUE_NAME_SIZE: f32 = 15.0;
+/// The column cue numbers stand in.
+const CUE_NUMBER: f32 = 28.0;
 /// A cue or snapshot row, and the gap to the next one.
 const ROW: f32 = theme::ROW_HEIGHT;
 const ROW_GAP: f32 = 4.0;
 /// A card's own padding, top and bottom together.
 const CARD_PAD: f32 = 2.0 * theme::PAD;
-/// The least the snapshots card needs: its heading, two rows, and its two
-/// rows of controls.
+/// The least the snapshots card needs: its heading, a row, the line that
+/// says what was recalled last and what is selected, and its two rows of
+/// controls. (A second row would no longer fit a 1280 by 800 window; the
+/// list scrolls.)
 const SNAPSHOTS_MIN: f32 = CARD_PAD
     + HEADING
     + theme::TOUCH_GAP
-    + (2.0 * ROW + ROW_GAP)
+    + ROW
     + theme::TOUCH_GAP
-    + (2.0 * theme::TOUCH + theme::TOUCH_GAP);
-/// What the cue card holds besides its rows: its heading and GO.
-const CUES_FIXED: f32 = CARD_PAD + HEADING + theme::TOUCH_GAP + GO_HEIGHT + theme::TOUCH_GAP;
+    + (2.0 * theme::TOUCH + theme::TOUCH_GAP)
+    + RECALL_STATUS;
+/// The line over the recall buttons that says what was recalled last and
+/// what is selected, with the gap under it.
+const RECALL_STATUS: f32 = 20.0 + 6.0;
+/// The buttons under GO: Fire previous, and Stop cues.
+const SIDE_HEIGHT: f32 = theme::TOUCH;
+/// What the cue card holds besides its rows: its heading, GO, and the row
+/// under it.
+const CUES_FIXED: f32 = CARD_PAD
+    + HEADING
+    + theme::TOUCH_GAP
+    + GO_HEIGHT
+    + theme::TOUCH_GAP
+    + SIDE_HEIGHT
+    + theme::TOUCH_GAP;
 /// The least the cue card needs: one row under GO.
 const CUES_MIN: f32 = CUES_FIXED + ROW;
 
 // Checked when the app is built: rows are a fingertip high and GO is larger
-// still, and both cards fit the column of a 1280 by 800 window (about 470
-// high) without scrolling.
+// still, and both cards fit the column of a 1280 by 800 window without
+// scrolling (it is about 520 high there with the CPU timeline at its
+// default height; 500 leaves room to spare).
 const _: () = {
     assert!(ROW >= theme::TOUCH && GO_HEIGHT > theme::TOUCH);
-    assert!(CUES_MIN + theme::GAP + SNAPSHOTS_MIN <= 470.0);
+    assert!(CUES_MIN + theme::GAP + SNAPSHOTS_MIN <= 500.0);
 };
 
 /// How the column's height is shared: `(cues, snapshots)`.
@@ -498,7 +525,7 @@ fn cues_card(info: &ShowInfo<'_>, f: &mut Frame) -> Div {
 
     // The one lit control on screen. It says what it is about to do.
     let go = go_button(
-        next.map(|index| info.cues[index].title.clone()),
+        next.map(|index| &info.cues[index]),
         match (next, info.cues.is_empty()) {
             (Some(_), _) => "Fire the next cue (⌥↩)",
             (None, true) => "There are no cues to fire yet",
@@ -506,52 +533,113 @@ fn cues_card(info: &ShowInfo<'_>, f: &mut Frame) -> Div {
         },
         &f.act,
     );
-    let back = Pill::new("cue-back", "Back")
-        .height(GO_HEIGHT)
-        .min_width(76.0)
-        .enabled(last.is_some_and(|index| index > 0))
-        .tooltip("Fire the cue before the one fired last (⌥←)")
-        .on_click(f.click(|| Action::PreviousCue));
+    // Not "Back": it fires a cue, and says which.
+    let previous = last
+        .filter(|index| *index > 0)
+        .map(|index| &info.cues[index - 1]);
+    let back = side_button(
+        "cue-back",
+        "Fire previous",
+        previous.map(cue_label),
+        match previous {
+            Some(cue) => format!("Fire {}, the cue before the one fired last (⌥←)", cue.title),
+            None => "No cue before the one fired last".to_string(),
+        },
+        previous.is_some(),
+        || Action::PreviousCue,
+        &f.act,
+    );
+    // Always in its place, so GO never moves: it lights up while there is
+    // something to stop, and stops it without firing anything.
+    let stop = side_button(
+        "cue-stop",
+        "Stop cues",
+        None,
+        if info.cues_running {
+            "Stop every wait and fade the cues have going, where it is (⌘⎋)".to_string()
+        } else {
+            "Nothing is waiting or fading".to_string()
+        },
+        info.cues_running,
+        || Action::StopAllCues,
+        &f.act,
+    );
 
-    let rows =
-        kit::column()
-            .id("cues")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .gap(px(ROW_GAP))
-            .when(info.cues.is_empty(), |this| {
-                this.child(kit::empty_state("No cues yet", NO_CUES))
-            })
-            .children(info.cues.iter().enumerate().map(|(index, cue)| {
-                cue_row(cue, last == Some(index), next == Some(index), &f.act)
-            }));
+    // Numbers stand in a column of their own when the list has any.
+    let numbered = info.cues.iter().any(|c| !c.number.is_empty());
+    let rows = kit::column()
+        .id("cues")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scrollbar()
+        .gap(px(ROW_GAP))
+        .when(info.cues.is_empty(), |this| {
+            this.child(kit::empty_state("No cues yet", NO_CUES))
+        })
+        .children(info.cues.iter().enumerate().map(|(index, cue)| {
+            cue_row(
+                cue,
+                last == Some(index),
+                next == Some(index),
+                numbered,
+                &f.act,
+            )
+        }));
 
     kit::card()
         .gap(px(theme::TOUCH_GAP))
         .child(card_heading("Cues", place, menu))
+        .child(kit::row().flex_none().child(go))
         .child(
             kit::row()
                 .flex_none()
                 .gap(px(theme::TOUCH_GAP))
-                .child(go)
-                .child(back),
+                .child(back)
+                .child(stop),
         )
         .child(rows)
 }
 
+/// A cue as a button names it: number and name, `02 Song 1`.
+fn cue_label(cue: &ShowCue) -> String {
+    if cue.number.is_empty() {
+        cue.name.clone()
+    } else {
+        format!("{} {}", cue.number, cue.name)
+    }
+}
+
+/// A name that may run long: on a second line rather than cut, so names
+/// that begin alike still differ where they end.
+fn two_lines(text: impl Into<SharedString>, size: f32) -> Div {
+    div()
+        .min_w_0()
+        .text_size(px(size))
+        .line_height(gpui_kit::relative(1.2))
+        .line_clamp(2)
+        .text_ellipsis()
+        .child(text.into())
+}
+
 /// GO: the largest thing on screen that is pressed, lit green while there
 /// is a cue for it to fire, and saying which.
-fn go_button(detail: Option<String>, hint: &'static str, act: &Act) -> impl IntoElement {
-    let enabled = detail.is_some();
+fn go_button(next: Option<&ShowCue>, hint: &'static str, act: &Act) -> impl IntoElement {
+    let enabled = next.is_some();
     let (fill, ink) = if enabled {
         (theme::SIGNAL, theme::SIGNAL_INK)
     } else {
         (theme::ROW, theme::INK_FAINT)
     };
     let act = act.clone();
+    let label = match next {
+        Some(cue) => format!("GO, fires {}", cue.title),
+        None => format!("GO, {}", hint.to_lowercase()),
+    };
     kit::row()
         .id("cue-go")
+        .role(gpui_kit::Role::Button)
+        .aria_label(label)
+        .aria_keyshortcuts("Alt+Enter")
         .flex_1()
         .min_w_0()
         .h(px(GO_HEIGHT))
@@ -561,7 +649,6 @@ fn go_button(detail: Option<String>, hint: &'static str, act: &Act) -> impl Into
         .rounded(px(GO_HEIGHT / 2.0))
         .bg(fill)
         .text_color(ink)
-        .whitespace_nowrap()
         .child(
             div()
                 .flex_none()
@@ -569,10 +656,22 @@ fn go_button(detail: Option<String>, hint: &'static str, act: &Act) -> impl Into
                 .font_weight(theme::SEMIBOLD)
                 .child("GO"),
         )
-        .when_some(detail, |this, detail| {
-            this.child(one_line(
-                div().text_size(px(theme::SIZE_BODY)).child(detail),
-            ))
+        .when_some(next, |this, cue| {
+            this.child(
+                kit::row()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .when(!cue.number.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .font_family(theme::MONO)
+                                .text_size(px(theme::SIZE_BODY))
+                                .child(cue.number.clone()),
+                        )
+                    })
+                    .child(two_lines(cue.name.clone(), theme::SIZE_BODY)),
+            )
         })
         .tooltip(kit::tooltip_text(hint))
         .when(enabled, |this| {
@@ -582,7 +681,75 @@ fn go_button(detail: Option<String>, hint: &'static str, act: &Act) -> impl Into
         })
 }
 
-fn cue_row(cue: &ShowCue, is_last: bool, is_next: bool, act: &Act) -> impl IntoElement {
+/// A glass button under GO, a fingertip high: a verb, and under it what it
+/// acts on.
+fn side_button(
+    id: &'static str,
+    verb: &'static str,
+    target: Option<String>,
+    hint: String,
+    enabled: bool,
+    action: impl Fn() -> Action + 'static,
+    act: &Act,
+) -> impl IntoElement {
+    let act = act.clone();
+    let label = match &target {
+        Some(target) => format!("{verb}: {target}"),
+        None => verb.to_string(),
+    };
+    kit::column()
+        .id(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(label)
+        .aria_description(hint.clone())
+        .flex_1()
+        .min_w_0()
+        .h(px(SIDE_HEIGHT))
+        .px(px(14.0))
+        .justify_center()
+        .rounded(px(SIDE_HEIGHT / 2.0))
+        .bg(if enabled {
+            theme::ROW
+        } else {
+            theme::ROW_QUIET
+        })
+        .text_color(if enabled {
+            theme::INK_SOFT
+        } else {
+            theme::INK_FAINT
+        })
+        .child(
+            div()
+                .text_size(px(theme::SIZE_SMALL))
+                .font_weight(theme::MEDIUM)
+                .whitespace_nowrap()
+                .child(verb),
+        )
+        .when_some(target, |this, target| {
+            this.child(one_line(
+                div()
+                    .text_size(px(theme::SIZE_CAPTION))
+                    .text_color(theme::INK_FAINT)
+                    .text_ellipsis_middle()
+                    .child(target),
+            ))
+        })
+        .tooltip(kit::tooltip_text(hint))
+        .when(enabled, |this| {
+            this.cursor_pointer()
+                .hover(|s| s.bg(theme::ROW_HOVER))
+                .active(|s| s.opacity(0.85))
+                .on_click(move |_, _, cx| act.send(cx, action()))
+        })
+}
+
+fn cue_row(
+    cue: &ShowCue,
+    is_last: bool,
+    is_next: bool,
+    numbered: bool,
+    act: &Act,
+) -> impl IntoElement {
     let id = cue.id;
     // Lit: fired last. A ring: GO fires it next. Pulsing: running.
     let light = if cue.running {
@@ -633,16 +800,46 @@ fn cue_row(cue: &ShowCue, is_last: bool, is_next: bool, act: &Act) -> impl IntoE
         });
 
     let fire = act.clone();
+    // The number in a column of its own, so it never moves; the name at
+    // the size of a destination, on a second line when it is long.
     let title = div()
         .id(("cue-title", id.0))
         .flex_1()
         .min_w_0()
-        .h_full()
+        .py(px(4.0))
         .flex()
         .items_center()
+        .gap(px(8.0))
         .text_color(if is_last { theme::INK } else { theme::INK_SOFT })
         .when(is_last, |this| this.font_weight(theme::MEDIUM))
-        .child(kit::line(cue.title.clone()))
+        .when(numbered, |this| {
+            this.child(
+                div()
+                    .flex_none()
+                    .min_w(px(CUE_NUMBER))
+                    .font_family(theme::MONO)
+                    .text_size(px(theme::SIZE_SMALL))
+                    .text_color(theme::INK_FAINT)
+                    .child(cue.number.clone()),
+            )
+        })
+        .child(two_lines(cue.name.clone(), CUE_NAME_SIZE).flex_1())
+        .when(is_last, |this| {
+            this.child(kit::caption("Last").flex_none().pr(px(4.0)))
+        })
+        .role(gpui_kit::Role::ListItem)
+        .aria_label(format!(
+            "{}{}{}",
+            cue.title,
+            if is_last { ", fired last" } else { "" },
+            if is_next {
+                ", GO fires it next"
+            } else if cue.running {
+                ", running"
+            } else {
+                ""
+            }
+        ))
         .tooltip(kit::tooltip_text(format!(
             "{} · Fire now is in the menu",
             cue.detail
@@ -655,7 +852,7 @@ fn cue_row(cue: &ShowCue, is_last: bool, is_next: bool, act: &Act) -> impl IntoE
 
     kit::row_frame(is_last, !is_last)
         .flex_none()
-        .h(px(ROW))
+        .min_h(px(ROW))
         .gap(px(4.0))
         .pl(px(8.0 + 12.0 * cue.depth.min(4) as f32))
         .pr(px(0.0))
@@ -740,25 +937,116 @@ fn store(state: &mut UiState, actions: &mut Vec<Action>, count: usize) {
     state.new_snapshot_name.clear();
 }
 
+/// The snapshot Update writes to, and ⌘U with it: the one selected, or
+/// else the one recalled last. One that is gone is neither.
+pub fn update_target(
+    selected: Option<SnapshotId>,
+    last_recalled: Option<SnapshotId>,
+    snapshots: &[Snapshot],
+) -> Option<SnapshotId> {
+    let exists = |id: &SnapshotId| snapshots.iter().any(|s| s.id == *id);
+    selected.filter(exists).or(last_recalled.filter(exists))
+}
+
+/// A snapshot as the show column names it outside its row: its number in
+/// the list and its name, `02 Song 1`.
+pub fn numbered(snapshots: &[Snapshot], id: SnapshotId) -> Option<String> {
+    let index = snapshots.iter().position(|s| s.id == id)?;
+    Some(format!("{:02} {}", index + 1, snapshots[index].name))
+}
+
+/// Where the show is with its snapshots, above the buttons that act on
+/// them: the last recall with a light, as its row has, and the selection
+/// in an outline, as its row has, when it is another snapshot.
+fn recall_status(info: &ShowInfo<'_>, selected: Option<SnapshotId>) -> Div {
+    let last = info
+        .last_recalled
+        .and_then(|id| numbered(info.snapshots, id));
+    let chosen = selected
+        .filter(|id| Some(*id) != info.last_recalled)
+        .and_then(|id| numbered(info.snapshots, id));
+    let part = |label: &'static str, name: Option<String>| {
+        kit::row()
+            .min_w_0()
+            .gap(px(6.0))
+            .child(kit::caption(label).flex_none())
+            .child(one_line(
+                div()
+                    .text_size(px(theme::SIZE_SMALL))
+                    .text_color(if name.is_some() {
+                        theme::INK_BODY
+                    } else {
+                        theme::INK_FAINT
+                    })
+                    .child(name.unwrap_or_else(|| "None yet".to_string())),
+            ))
+    };
+    kit::row()
+        .flex_none()
+        .h(px(RECALL_STATUS - 6.0))
+        .gap(px(12.0))
+        .child(
+            kit::row()
+                .id("snapshot-last-recall")
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.0))
+                .child(kit::led(if last.is_some() { Led::On } else { Led::Off }))
+                .child(part("Last recall", last.clone()))
+                .role(gpui_kit::Role::Status)
+                .aria_label(format!(
+                    "Last recall: {}",
+                    last.as_deref().unwrap_or("none yet")
+                )),
+        )
+        .when_some(chosen, |this, chosen| {
+            this.child(
+                kit::row()
+                    .id("snapshot-selection")
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .size(px(10.0))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme::RING_LOUD),
+                    )
+                    .child(part("Selected", Some(chosen.clone())))
+                    .role(gpui_kit::Role::Status)
+                    .aria_label(format!("Selected: {chosen}")),
+            )
+        })
+}
+
 /// Previous, Recall, Update, Next.
 fn recall_controls(info: &ShowInfo<'_>, state: &UiState, f: &Frame) -> Div {
     let selected = state.selected_snapshot;
     let at = info
         .last_recalled
         .and_then(|id| info.snapshots.iter().position(|s| s.id == id));
-    // The selected snapshot, or else the one recalled last.
-    let to_update = selected.or(info.last_recalled);
-    let update_hint = match (selected, info.last_recalled) {
-        (Some(_), _) => "Overwrite the selected snapshot with what is set now",
-        (None, Some(_)) => "Overwrite the snapshot recalled last with what is set now (⌘U)",
-        (None, None) => "Select a snapshot to overwrite it with what is set now",
+    // The selected snapshot, or else the one recalled last: the button
+    // names it, and ⌘U writes to the same one.
+    let to_update = update_target(selected, info.last_recalled, info.snapshots);
+    let update_name = to_update
+        .and_then(|id| info.snapshot(id))
+        .map(|s| s.name.clone());
+    let update_hint = match (to_update, update_name.as_deref()) {
+        (Some(id), Some(name)) if Some(id) == selected && Some(id) != info.last_recalled => {
+            format!("Overwrite {name}, the selected snapshot, with what is set now (⌘U)")
+        }
+        (Some(_), Some(name)) => {
+            format!("Overwrite {name}, the last recall, with what is set now (⌘U)")
+        }
+        _ => "Select a snapshot to overwrite it with what is set now".to_string(),
     };
     let has_next = match at {
         Some(i) => i + 1 < info.snapshots.len(),
         None => !info.snapshots.is_empty(),
     };
-    let wide = |pill: Pill| div().flex_1().min_w_0().child(pill.w_full());
-    kit::row()
+    let buttons = kit::row()
         .flex_none()
         .h(px(theme::TOUCH))
         .gap(px(theme::TOUCH_GAP))
@@ -771,21 +1059,26 @@ fn recall_controls(info: &ShowInfo<'_>, state: &UiState, f: &Frame) -> Div {
             .enabled(at.is_some_and(|i| i > 0))
             .on_click(f.click(|| Action::RecallPreviousSnapshot)),
         )
-        .child(wide(
-            Pill::new("snapshot-recall", "Recall")
-                .enabled(selected.is_some())
-                .tooltip("Apply the selected snapshot, as its filter says")
-                .when_some(selected, |pill, id| {
-                    pill.on_click(f.click(move || Action::RecallSnapshot(id)))
-                }),
+        // Each says what it acts on, under the verb: "Update" / "Verse".
+        .child(side_button(
+            "snapshot-recall",
+            "Recall",
+            selected
+                .and_then(|id| info.snapshot(id))
+                .map(|s| s.name.clone()),
+            "Apply the selected snapshot, as its filter says".to_string(),
+            selected.is_some(),
+            move || selected.map_or(Action::RecallNextSnapshot, Action::RecallSnapshot),
+            &f.act,
         ))
-        .child(wide(
-            Pill::new("snapshot-update", "Update")
-                .enabled(to_update.is_some())
-                .tooltip(update_hint)
-                .when_some(to_update, |pill, id| {
-                    pill.on_click(f.click(move || Action::UpdateSnapshot(id)))
-                }),
+        .child(side_button(
+            "snapshot-update",
+            "Update",
+            update_name.clone(),
+            update_hint,
+            to_update.is_some(),
+            move || to_update.map_or(Action::UpdateChosenSnapshot, Action::UpdateSnapshot),
+            &f.act,
         ))
         .child(
             kit::IconButton::new(
@@ -795,7 +1088,12 @@ fn recall_controls(info: &ShowInfo<'_>, state: &UiState, f: &Frame) -> Div {
             )
             .enabled(has_next)
             .on_click(f.click(|| Action::RecallNextSnapshot)),
-        )
+        );
+    kit::column()
+        .flex_none()
+        .gap(px(6.0))
+        .child(recall_status(info, selected))
+        .child(buttons)
 }
 
 /// What the settings menu needs, kept for when it opens.
@@ -857,7 +1155,7 @@ impl Settings {
                     &[
                         ("Next snapshot", ControlTarget::NextSnapshot),
                         ("Previous snapshot", ControlTarget::PreviousSnapshot),
-                        ("Update the last recalled", ControlTarget::UpdateSnapshot),
+                        ("Update last recall", ControlTarget::UpdateSnapshot),
                     ],
                 )
             })
@@ -1476,7 +1774,7 @@ fn snapshot_row(
             .flex()
             .justify_center()
             .child(kit::led(Led::On))
-            .tooltip(kit::tooltip_text("Recalled last"))
+            .tooltip(kit::tooltip_text("Last recall"))
             .into_any_element()
     } else {
         div().w(px(14.0)).flex_none().into_any_element()
@@ -1697,6 +1995,32 @@ mod tests {
         assert_eq!(share_height(900.0, 0, gap).0, CUES_MIN);
     }
 
+    /// Recall A, select B: Update and ⌘U both write to B, and say so; with
+    /// nothing selected they write to A.
+    #[test]
+    fn update_and_its_shortcut_write_to_the_snapshot_named() {
+        let snapshot = |id: u64, name: &str| Snapshot {
+            id: SnapshotId(id),
+            name: name.into(),
+            ..Default::default()
+        };
+        let snapshots = vec![
+            snapshot(1, "Intro"),
+            snapshot(2, "Song 1"),
+            snapshot(3, "Verse"),
+        ];
+        let (a, b) = (SnapshotId(2), SnapshotId(3));
+        assert_eq!(update_target(Some(b), Some(a), &snapshots), Some(b));
+        assert_eq!(update_target(None, Some(a), &snapshots), Some(a));
+        assert_eq!(update_target(None, None, &snapshots), None);
+        // A selection that was deleted falls back to the last recall.
+        assert_eq!(
+            update_target(Some(SnapshotId(9)), Some(a), &snapshots),
+            Some(a)
+        );
+        assert_eq!(numbered(&snapshots, a).as_deref(), Some("02 Song 1"));
+    }
+
     #[test]
     fn a_dropped_snapshot_moves_as_if_it_were_taken_out_first() {
         let snapshot = |id: u64, folder: Option<u64>| Snapshot {
@@ -1721,6 +2045,7 @@ mod tests {
             cues: &[],
             next_cue: None,
             last_cue: None,
+            cues_running: false,
             last_recalled: None,
             recall_mode: RecallMode::Parameters,
         };

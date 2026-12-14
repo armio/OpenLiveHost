@@ -792,6 +792,63 @@ fn start_draft(
     draft.threads = request.threads;
 }
 
+/// A device as the audio settings name it: its name, *None* for no device,
+/// or the system's default.
+fn device_label(devices: &[DeviceInfo], id: &Option<String>) -> String {
+    match id.as_deref() {
+        None => "System default".to_string(),
+        Some(NULL_DEVICE_ID) => "None".to_string(),
+        Some(id) => devices
+            .iter()
+            .find(|d| d.id == id)
+            .map_or_else(|| format!("{id} (not connected)"), |d| d.name.clone()),
+    }
+}
+
+/// What restarting audio with the draft would change, one line each:
+/// `Output: Built-in → Scarlett`. Empty when it would change nothing.
+pub fn audio_changes(
+    devices: &[DeviceInfo],
+    request: &StreamRequest,
+    stream: Option<&StreamInfo>,
+    draft: &AudioSettingsDraft,
+) -> Vec<String> {
+    let mut now = AudioSettingsDraft::default();
+    start_draft(&mut now, request, stream);
+    let mut changes = Vec::new();
+    for (what, before, after) in [
+        ("Input", &now.input, &draft.input),
+        ("Output", &now.output, &draft.output),
+    ] {
+        if before != after {
+            changes.push(format!(
+                "{what}: {} → {}",
+                device_label(devices, before),
+                device_label(devices, after)
+            ));
+        }
+    }
+    if let (Some(before), Some(after)) = (now.sample_rate, draft.sample_rate) {
+        if (before - after).abs() >= 0.5 {
+            changes.push(format!("Sample rate: {before:.0} → {after:.0} Hz"));
+        }
+    }
+    if let (Some(before), Some(after)) = (now.buffer_size, draft.buffer_size) {
+        if before != after {
+            changes.push(format!("Buffer size: {before} → {after} samples"));
+        }
+    }
+    if now.threads != draft.threads {
+        let cores = |n: Option<usize>| n.map_or("Automatic".to_string(), |n| n.to_string());
+        changes.push(format!(
+            "Cores: {} → {}",
+            cores(now.threads),
+            cores(draft.threads)
+        ));
+    }
+    changes
+}
+
 /// Choose the device for the inputs (or the outputs). The rate is kept if
 /// the devices now chosen can all run at it, else one they can is taken:
 /// the clock device's own, or the first they share.
@@ -961,6 +1018,9 @@ pub fn audio_settings_window(
     devices: &[DeviceInfo],
     request: &StreamRequest,
     stream: Option<&StreamInfo>,
+    // The settings that last started as asked, when what runs now is not
+    // them: a way back.
+    go_back: Option<&StreamRequest>,
     state: &mut UiState,
     f: &mut Frame,
 ) -> Option<(usize, AnyElement)> {
@@ -994,8 +1054,8 @@ pub fn audio_settings_window(
                         .child(kit::strong("No audio device is open")),
                 )
                 .child(kit::soft(
-                    "The session runs, but nothing is heard. Choose a device below and press \
-                     Apply.",
+                    "No sound is going out: the session runs on the computer's clock. Choose \
+                     a device below and press Restart audio.",
                 )),
         ),
         Some(stream) => kit::notice(
@@ -1175,6 +1235,38 @@ pub fn audio_settings_window(
         (input_device, output_device),
         (Some(a), Some(b)) if a.id != b.id
     );
+    let changes = audio_changes(devices, request, stream, draft);
+    let summary = if changes.is_empty() {
+        kit::hint("Nothing has changed: Restart audio starts it again as it is.").into_any_element()
+    } else {
+        kit::column()
+            .gap(px(2.0))
+            .child(kit::caption("Restart audio changes"))
+            .children(changes.into_iter().map(kit::body))
+            .into_any_element()
+    };
+    let way_back = go_back.map(|previous| {
+        let label = device_label(devices, &previous.output);
+        let previous = previous.clone();
+        kit::notice(
+            Tone::Caution,
+            kit::column()
+                .gap(px(8.0))
+                .child(kit::soft(format!(
+                    "The device chosen did not start. {label} worked before; its settings \
+                     are the ones kept for the next launch."
+                )))
+                .child(
+                    kit::row().child(kit::fill()).child(
+                        Pill::new("audio-go-back", format!("Go back to {label}"))
+                            .tooltip("Restart audio with the settings that worked last")
+                            .on_click(
+                                f.click(move || Action::ApplyAudioSettings(previous.clone())),
+                            ),
+                    ),
+                ),
+        )
+    });
     let buttons = kit::row()
         .pt(px(2.0))
         .gap(px(theme::TOUCH_GAP))
@@ -1185,10 +1277,14 @@ pub fn audio_settings_window(
                 .on_click(f.click(|| Action::RefreshDevices)),
         )
         .child(
-            Pill::new("audio-apply", "Apply")
-                .kind(Kind::Signal)
+            // Not the signal colour: GO is the one green control.
+            Pill::new("audio-apply", "Restart audio")
+                .kind(Kind::Ink)
                 .min_width(88.0)
-                .tooltip("Restart audio with these settings. Sound stops for a moment.")
+                .tooltip(
+                    "Stop audio and start it with these settings. Sound stops for a \
+                     moment; a device that is not connected changes nothing.",
+                )
                 .on_click(f.click_with(|state, actions| {
                     let draft = &state.audio_draft;
                     actions.push(Action::ApplyAudioSettings(StreamRequest {
@@ -1204,6 +1300,7 @@ pub fn audio_settings_window(
     let content = kit::column()
         .gap(px(12.0))
         .child(status)
+        .children(way_back)
         .child(settings)
         .children(latency)
         .child(kit::hint(if two_devices {
@@ -1214,6 +1311,7 @@ pub fn audio_settings_window(
             "Input and output can be different devices: they are combined while audio runs, \
              clocked by the output."
         }))
+        .child(summary)
         .child(buttons);
 
     Some(
@@ -1911,6 +2009,37 @@ mod tests {
             input_latency: Default::default(),
             output_latency: Default::default(),
         }
+    }
+
+    #[test]
+    fn restarting_audio_lists_only_what_changes() {
+        let built_in = device("built-in", &[48_000.0], (16, 512));
+        let scarlett = device("scarlett", &[48_000.0, 96_000.0], (16, 512));
+        let devices = [built_in, scarlett];
+        let request = StreamRequest {
+            sample_rate: Some(48_000.0),
+            buffer_size: Some(128),
+            ..StreamRequest::device("built-in")
+        };
+        let mut draft = AudioSettingsDraft::default();
+        start_draft(&mut draft, &request, None);
+        assert!(audio_changes(&devices, &request, None, &draft).is_empty());
+
+        draft.output = Some("scarlett".into());
+        draft.buffer_size = Some(64);
+        assert_eq!(
+            audio_changes(&devices, &request, None, &draft),
+            [
+                "Output: built-in → scarlett".to_string(),
+                "Buffer size: 128 → 64 samples".to_string()
+            ]
+        );
+        // A device chosen and then unplugged says so.
+        draft.output = Some("gone".into());
+        assert_eq!(
+            audio_changes(&devices, &request, None, &draft)[0],
+            "Output: built-in → gone (not connected)"
+        );
     }
 
     #[test]

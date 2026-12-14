@@ -45,8 +45,8 @@ pub mod util;
 pub use buffer::AudioBuffer;
 pub use cues::{Cue, CueAction, CueList, CueTarget, GroupMode, PatchChange, Step};
 pub use engine::{
-    Chain, ChainMeters, ChainTiming, Engine, EngineError, EngineEvent, EngineStats, HardwarePatch,
-    PluginMeters, SidechainPatch, SidechainSource, Slot, Timing, MAX_CHAIN_CHANNELS,
+    Chain, ChainLinks, ChainMeters, ChainTiming, Engine, EngineError, EngineEvent, EngineStats,
+    HardwarePatch, PluginMeters, SidechainPatch, SidechainSource, Slot, Timing, MAX_CHAIN_CHANNELS,
 };
 pub use graph::{AudioConfig, RtProcessor};
 pub use load::{CoreKind, CoreProbe, LoadHistory, LoadMarker, LoadPoint, LoadSummary, MarkerKind};

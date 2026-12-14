@@ -861,6 +861,45 @@ pub enum HardwarePatch {
     Custom,
 }
 
+/// What a chain takes with it when it is removed (see
+/// [`Engine::chain_links`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainLinks {
+    pub plugins: usize,
+    /// Audio connections: patches to the hardware, feeds to and from other
+    /// chains, sidechains. One each, however many channels.
+    pub routes: usize,
+    /// MIDI routes that play its plugins.
+    pub midi_routes: usize,
+    /// MIDI controls (learned, or assigned in a controller map) that drive
+    /// it or its plugins.
+    pub controls: usize,
+}
+
+impl ChainLinks {
+    /// Nothing would go with the chain.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Whether a control drives this chain, or one of these plugins of it.
+fn controls_chain(target: &ControlTarget, id: ChainId, slots: &[SlotId]) -> bool {
+    match *target {
+        ControlTarget::ChainInputGain { chain }
+        | ControlTarget::ChainOutputGain { chain }
+        | ControlTarget::ChainMute { chain }
+        | ControlTarget::ChainBypass { chain }
+        | ControlTarget::ChainMidiMute { chain } => chain == id,
+        ControlTarget::SlotBypass { slot }
+        | ControlTarget::SlotMidiMute { slot }
+        | ControlTarget::SlotOff { slot }
+        | ControlTarget::SlotMute { slot }
+        | ControlTarget::Param { slot, .. } => slots.contains(&slot),
+        _ => false,
+    }
+}
+
 /// Engine status for display.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EngineStats {
@@ -945,6 +984,9 @@ pub struct Engine {
     controller_maps: Vec<crate::controllers::ControllerMap>,
     active_map: Option<crate::session::ControllerMapId>,
     touch_turn: Option<crate::session::ControlId>,
+    /// The chain kept in view beside the others (see
+    /// [`Session::pinned_chain`]).
+    pinned_chain: Option<ChainId>,
     control_runtime: controller_runtime::ControlRuntime,
     /// Values of the parameters controls drive, kept for feedback.
     param_cache: HashMap<(SlotId, u32), f32>,
@@ -1022,6 +1064,7 @@ impl Engine {
             controller_maps: Vec::new(),
             active_map: None,
             touch_turn: None,
+            pinned_chain: None,
             control_runtime: Default::default(),
             param_cache: HashMap::new(),
             one_shot_high: HashMap::new(),
@@ -1526,6 +1569,62 @@ impl Engine {
         Ok(())
     }
 
+    /// What removing a chain would take with it besides itself: its
+    /// plugins, its connections (a patch or a feed counts once, however many
+    /// channels it has), the MIDI routes that play its plugins, and the
+    /// controls that drive it or them.
+    pub fn chain_links(&self, id: ChainId) -> ChainLinks {
+        let Some(chain) = self.chains.iter().find(|c| c.id == id) else {
+            return ChainLinks::default();
+        };
+        let slot_ids: Vec<SlotId> = chain.slots.iter().map(|s| s.id).collect();
+        let ours = |slot: &SlotId| slot_ids.contains(slot);
+        // Each connection by what is at its other end.
+        let mut connections = std::collections::HashSet::new();
+        for route in &self.routes {
+            let from_us = matches!(route.from, Source::Chain { chain, .. } if chain == id);
+            let to_us = match route.to {
+                Dest::Chain { chain, .. } => chain == id,
+                Dest::Sidechain { slot, .. } => ours(&slot),
+                Dest::Hardware { .. } => false,
+            };
+            if !(from_us || to_us) {
+                continue;
+            }
+            let from = match route.from {
+                Source::Hardware { .. } => None,
+                Source::Chain { chain, .. } => Some(chain),
+            };
+            let to = match route.to {
+                Dest::Hardware { .. } => (0, None, None),
+                Dest::Chain { chain, .. } => (1, Some(chain), None),
+                Dest::Sidechain { slot, .. } => (2, None, Some(slot)),
+            };
+            connections.insert((from, to));
+        }
+        let midi_routes = self
+            .midi_routes
+            .iter()
+            .filter(|r| {
+                r.to.slot().is_some_and(|s| ours(&s)) || r.from.slot().is_some_and(|s| ours(&s))
+            })
+            .count();
+        let drives = |target: &ControlTarget| controls_chain(target, id, &slot_ids);
+        let controls = self.mappings.iter().filter(|m| drives(&m.target)).count()
+            + self
+                .controller_maps
+                .iter()
+                .flat_map(|map| &map.assignments)
+                .filter(|a| drives(&a.target))
+                .count();
+        ChainLinks {
+            plugins: slot_ids.len(),
+            routes: connections.len(),
+            midi_routes,
+            controls,
+        }
+    }
+
     pub fn remove_chain(&mut self, id: ChainId) -> Result<(), EngineError> {
         let index = self.chain_index(id)?;
         let chain = self.chains.remove(index);
@@ -1541,22 +1640,36 @@ impl Engine {
         // A plugin elsewhere may have been keyed from this chain.
         self.sync_sidechains();
         self.drop_midi_routes_to(&slot_ids);
-        self.mappings.retain(|m| match m.target {
-            ControlTarget::ChainInputGain { chain }
-            | ControlTarget::ChainOutputGain { chain }
-            | ControlTarget::ChainMute { chain }
-            | ControlTarget::ChainBypass { chain }
-            | ControlTarget::ChainMidiMute { chain } => chain != id,
-            ControlTarget::SlotBypass { slot }
-            | ControlTarget::SlotMidiMute { slot }
-            | ControlTarget::SlotOff { slot }
-            | ControlTarget::SlotMute { slot }
-            | ControlTarget::Param { slot, .. } => !slot_ids.contains(&slot),
-            _ => true,
-        });
+        let gone = |target: &ControlTarget| controls_chain(target, id, &slot_ids);
+        self.mappings.retain(|m| !gone(&m.target));
+        // Controller maps' assignments drive nothing once it is gone.
+        for map in &mut self.controller_maps {
+            map.assignments.retain(|a| !gone(&a.target));
+        }
+        if self.pinned_chain == Some(id) {
+            self.pinned_chain = None;
+        }
         self.tidy_snapshot_filters();
         self.modified = true;
         self.commit();
+        Ok(())
+    }
+
+    /// The chain kept in view beside the others, if it is still there.
+    pub fn pinned_chain(&self) -> Option<ChainId> {
+        self.pinned_chain
+            .filter(|id| self.chains.iter().any(|c| c.id == *id))
+    }
+
+    /// Keep a chain in view beside the others, or none. Kept in the session.
+    pub fn set_pinned_chain(&mut self, id: Option<ChainId>) -> Result<(), EngineError> {
+        if let Some(id) = id {
+            self.chain_index(id)?;
+        }
+        if self.pinned_chain != id {
+            self.pinned_chain = id;
+            self.modified = true;
+        }
         Ok(())
     }
 
@@ -3968,6 +4081,7 @@ impl Engine {
             controller_maps: self.controller_maps.clone(),
             active_controller_map: self.active_map,
             touch_and_turn: self.touch_turn,
+            pinned_chain: self.pinned_chain,
             next_id: self.next_id,
         }
     }
@@ -4337,6 +4451,7 @@ impl Engine {
             .active_controller_map
             .filter(|id| self.controller_maps.iter().any(|m| m.id == *id));
         self.touch_turn = session.touch_and_turn;
+        self.pinned_chain = session.pinned_chain;
         self.control_runtime = Default::default();
         self.snapshots = session.snapshots;
         self.snapshot_folders = session.snapshot_folders;

@@ -92,10 +92,12 @@ pub enum Window {
     PluginSnapshots,
     /// The pictures of plugin editors in the chains.
     Thumbnails,
+    /// What is wrong now: plugins missing or not running, and the rest.
+    Issues,
 }
 
 impl Window {
-    pub const ALL: [Window; 12] = [
+    pub const ALL: [Window; 13] = [
         Window::AudioSettings,
         Window::Routing,
         Window::Mappings,
@@ -108,6 +110,7 @@ impl Window {
         Window::PluginList,
         Window::PluginSnapshots,
         Window::Thumbnails,
+        Window::Issues,
     ];
 
     pub fn name(self) -> &'static str {
@@ -124,6 +127,7 @@ impl Window {
             Window::PluginList => "plugin_list",
             Window::PluginSnapshots => "plugin_snapshots",
             Window::Thumbnails => "thumbnails",
+            Window::Issues => "issues",
         }
     }
 }
@@ -894,9 +898,17 @@ fn carry_out(engine: &mut Engine, host: &mut dyn Host, command: &Command) -> Res
             midi_mute,
             snapshot_safe,
             color,
+            pinned,
         } => {
             let id = r::chain(engine, chain)?;
             let color = color.as_deref().map(parse_color).transpose()?;
+            match pinned {
+                Some(true) => engine.set_pinned_chain(Some(id)).map_err(engine_err)?,
+                Some(false) if engine.pinned_chain() == Some(id) => {
+                    engine.set_pinned_chain(None).map_err(engine_err)?
+                }
+                _ => {}
+            }
             if let Some(color) = color {
                 engine.set_chain_color(id, color).map_err(engine_err)?;
             }

@@ -427,11 +427,6 @@ impl Pill {
         self
     }
 
-    pub fn height(mut self, height: f32) -> Self {
-        self.height = height;
-        self
-    }
-
     pub fn min_width(mut self, width: f32) -> Self {
         self.min_width = width;
         self
@@ -529,7 +524,16 @@ impl RenderOnce for Pill {
         let padding = if self.kind == Kind::Ghost { 6.0 } else { 14.0 };
         let enabled = self.enabled;
         let tooltip = self.tooltip.clone();
+        // What a screen reader says: the words on it, and what they are
+        // about when the tooltip adds to them.
+        let label: SharedString = match &self.detail {
+            Some(detail) => format!("{} {detail}", self.text).into(),
+            None => self.text.clone(),
+        };
         self.base
+            .role(gpui_kit::Role::Button)
+            .aria_label(label)
+            .when_some(tooltip.clone(), |this, text| this.aria_description(text))
             .flex()
             .flex_row()
             .flex_none()
@@ -672,6 +676,8 @@ impl RenderOnce for IconButton {
         let disc = ICON_DISC.min(self.size);
         let selected = self.selected;
         self.base
+            .role(gpui_kit::Role::Button)
+            .aria_label(self.name.clone())
             .group("icon-button")
             .size(px(self.size))
             .flex_none()
@@ -1371,14 +1377,102 @@ pub struct Confirmation {
     pub body: String,
     /// The button that goes ahead, named after the action: "Remove chain".
     pub confirm: String,
+    /// A second way on, named after what it does: "Quit without saving".
+    pub alternative: Option<String>,
 }
 
-/// The question over a dimmed window, with a way back and a way on.
+/// One of the buttons of a question, in the order they are shown and Tab
+/// goes through them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Alternative,
+    Cancel,
+    Confirm,
+}
+
+impl Confirmation {
+    /// The buttons, left to right.
+    pub fn answers(&self) -> Vec<Answer> {
+        let mut answers = Vec::new();
+        if self.alternative.is_some() {
+            answers.push(Answer::Alternative);
+        }
+        answers.extend([Answer::Cancel, Answer::Confirm]);
+        answers
+    }
+
+    /// The button that has the keyboard when the question opens: Cancel,
+    /// so that a key pressed by habit changes nothing.
+    pub fn first_focus(&self) -> usize {
+        self.answers()
+            .iter()
+            .position(|a| *a == Answer::Cancel)
+            .unwrap_or(0)
+    }
+
+    /// The button Tab (or Shift-Tab, `back`) moves the keyboard to, round
+    /// the question and never out of it.
+    pub fn next_focus(&self, at: usize, back: bool) -> usize {
+        let n = self.answers().len();
+        if back {
+            (at + n - 1) % n
+        } else {
+            (at + 1) % n
+        }
+    }
+}
+
+/// What stops the cues from inside a question.
+pub type StopCues = Box<dyn Fn(&mut Window, &mut Gpui)>;
+
+/// The question over a dimmed window, with a way back and a way (or two)
+/// on. `focused` is the button the keyboard is on: it is ringed, Return
+/// or Space presses it, and a screen reader announces it. `stop_cues`,
+/// given while cues run, adds their Stop under the question.
 pub fn confirmation(
     question: &Confirmation,
-    go: impl Fn(&ClickEvent, &mut Window, &mut Gpui) + 'static,
-    back: impl Fn(&ClickEvent, &mut Window, &mut Gpui) + 'static,
+    focused: usize,
+    focus: &gpui_kit::FocusHandle,
+    answer: impl Fn(Answer, &mut Window, &mut Gpui) + 'static,
+    stop_cues: Option<StopCues>,
 ) -> impl IntoElement {
+    let answer = Rc::new(answer);
+    let answers = question.answers();
+    let buttons = answers.iter().enumerate().map(|(index, which)| {
+        let (id, label, kind) = match which {
+            Answer::Alternative => (
+                "confirm-alternative",
+                question.alternative.clone().unwrap_or_default(),
+                Kind::Glass,
+            ),
+            Answer::Cancel => ("confirm-back", "Cancel".to_string(), Kind::Glass),
+            Answer::Confirm => ("confirm-go", question.confirm.clone(), Kind::Ink),
+        };
+        let has_focus = index == focused;
+        let answer = answer.clone();
+        let which = *which;
+        div()
+            .id(("confirm-ring", index))
+            .p(px(2.0))
+            .rounded(px(theme::TOUCH))
+            .border_2()
+            .border_color(if has_focus {
+                theme::RING_LOUD
+            } else {
+                theme::with_alpha(theme::RING_LOUD, 0.0)
+            })
+            .child({
+                let pill = Pill::new(id, label)
+                    .kind(kind)
+                    .on_click(move |_, window, cx| answer(which, window, cx));
+                // The ringed button is the one a screen reader announces.
+                if has_focus {
+                    pill.aria_active_descendant()
+                } else {
+                    pill
+                }
+            })
+    });
     div()
         .id("confirmation")
         .absolute()
@@ -1390,7 +1484,16 @@ pub fn confirmation(
         .justify_center()
         .child(
             column()
-                .w(px(400.0))
+                .id("confirmation-dialog")
+                .track_focus(focus)
+                .role(gpui_kit::Role::AlertDialog)
+                .aria_label(question.title.clone())
+                .aria_description(question.body.clone())
+                .w(px(if question.alternative.is_some() {
+                    480.0
+                } else {
+                    400.0
+                }))
                 .gap(px(10.0))
                 .p(px(20.0))
                 .bg(theme::POPOVER)
@@ -1403,15 +1506,32 @@ pub fn confirmation(
                 .child(
                     row()
                         .pt(px(6.0))
-                        .gap(px(theme::TOUCH_GAP))
+                        .gap(px(theme::TOUCH_GAP - 4.0))
                         .child(fill())
-                        .child(Pill::new("confirm-back", "Cancel").on_click(back))
-                        .child(
-                            Pill::new("confirm-go", question.confirm.clone())
-                                .kind(Kind::Ink)
-                                .on_click(go),
-                        ),
-                ),
+                        .children(buttons),
+                )
+                .child(hint(
+                    "Tab moves between the buttons · Return presses the ringed one · \
+                     Escape cancels",
+                ))
+                // While cues run, stopping them is never held up by a
+                // question: it loses nothing.
+                .when_some(stop_cues, |this, stop| {
+                    this.child(
+                        row()
+                            .pt(px(4.0))
+                            .gap(px(theme::TOUCH_GAP))
+                            .border_t_1()
+                            .border_color(theme::HAIRLINE)
+                            .child(body("Cues are running").flex_1())
+                            .child(
+                                Pill::new("confirm-stop-cues", "Stop cues")
+                                    .kind(Kind::Glass)
+                                    .tooltip("Stop every running fade and wait (⌘⎋)")
+                                    .on_click(move |_, window, cx| stop(window, cx)),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -1469,6 +1589,31 @@ mod tests {
         };
         show.size_at(None, at(1000.0, 0.0), 260.0);
         assert_eq!(show.size_at(None, at(900.0, 0.0), 0.0), 360.0);
+    }
+
+    #[test]
+    fn a_question_starts_on_cancel_and_keeps_the_keyboard() {
+        let mut question = Confirmation {
+            title: "Remove Main?".into(),
+            body: "This cannot be undone.".into(),
+            confirm: "Remove Main".into(),
+            alternative: None,
+        };
+        assert_eq!(question.answers(), [Answer::Cancel, Answer::Confirm]);
+        assert_eq!(question.first_focus(), 0);
+        // Tab goes round the two buttons and never leaves the question.
+        assert_eq!(question.next_focus(0, false), 1);
+        assert_eq!(question.next_focus(1, false), 0);
+        assert_eq!(question.next_focus(0, true), 1);
+
+        question.alternative = Some("Quit without saving".into());
+        assert_eq!(
+            question.answers(),
+            [Answer::Alternative, Answer::Cancel, Answer::Confirm]
+        );
+        assert_eq!(question.answers()[question.first_focus()], Answer::Cancel);
+        assert_eq!(question.next_focus(2, false), 0);
+        assert_eq!(question.next_focus(0, true), 2);
     }
 
     #[test]

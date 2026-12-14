@@ -763,9 +763,25 @@ pub fn chains_panel(
         let ui = ui.read(f.cx);
         (ui.scroll.clone(), ui.focus.clone())
     };
+    if let Some(index) = state
+        .reveal_chain
+        .take()
+        .and_then(|id| chains.iter().position(|c| c.id == id))
+    {
+        let max = f32::from(scroll.max_offset().x);
+        let x = (index as f32 * (CARD_WIDTH + theme::GAP)).min(max);
+        let y = scroll.offset().y;
+        scroll.set_offset(point(px(-x), y));
+    }
+    let pinned = chains
+        .iter()
+        .find(|c| c.pinned)
+        .map(|chain| pinned_card(chain, state, f));
     let viewport = div()
         .relative()
-        .size_full()
+        .flex_1()
+        .min_w_0()
+        .h_full()
         .child(
             div()
                 .id("chains-scroll")
@@ -821,7 +837,13 @@ pub fn chains_panel(
             let geometry = geometry.clone();
             move |bounds| geometry.borrow_mut().panel = Some(bounds)
         }))
-        .child(viewport)
+        .child(
+            kit::row()
+                .size_full()
+                .gap(px(theme::GAP))
+                .child(viewport)
+                .children(pinned),
+        )
         .when_some(bar, |this, (bar, panel)| {
             let (left, top) = (f32::from(panel.left()), f32::from(panel.top()));
             let line = drag::drop_bar(bar.vertical, bar.refused).absolute();
@@ -861,7 +883,7 @@ fn empty(f: &mut Frame) -> AnyElement {
                 .gap(px(theme::GAP))
                 .child(
                     Pill::new("add-stereo-chain", "Add stereo chain")
-                        .kind(Kind::Signal)
+                        .kind(Kind::Glass)
                         .min_width(170.0)
                         .on_click(f.click(|| Action::AddChain(Shape::even(2)))),
                 )
@@ -1303,6 +1325,116 @@ fn latency_tip(chain: &ChainView, hardware: HardwareView) -> Tip {
     tip
 }
 
+/// How wide the card of the chain kept in view is.
+pub const PINNED_WIDTH: f32 = 168.0;
+
+/// What may be wrong with the chain kept in view, worst first.
+pub fn pinned_alerts(chain: &ChainView, meters: Option<&super::MeterState>) -> Vec<(Led, String)> {
+    let mut alerts = Vec::new();
+    let faults = meters.map_or(0, |m| m.faults);
+    if faults > 0 {
+        alerts.push((Led::Alert, format!("Plugin faults: {faults}")));
+    }
+    if meters.is_some_and(|m| m.output.hold.iter().any(|h| *h >= 1.0)) {
+        alerts.push((Led::Alert, "Clipping at the output".to_string()));
+    }
+    if chain.output == HardwarePatch::None {
+        alerts.push((Led::Caution, "Plays to no output".to_string()));
+    }
+    alerts
+}
+
+/// The chain kept in view: beside the strips, so its output can be watched
+/// however far they are scrolled. Looking at it cannot open the output: a
+/// muted chain is unmuted on its own strip.
+fn pinned_card(chain: &ChainView, state: &UiState, f: &mut Frame) -> AnyElement {
+    let id = chain.id;
+    let meters = state.meters.get(&id);
+    let silent = MeterBars::default();
+    let bars = meters.map_or(&silent, |m| &m.output);
+    let alerts = pinned_alerts(chain, meters);
+    let name = div()
+        .id(("pinned-name", id.0))
+        .role(gpui_kit::Role::Button)
+        .aria_label(format!(
+            "{}, kept in view: show it in the chains",
+            chain.name
+        ))
+        .min_h(px(theme::TOUCH))
+        .flex()
+        .items_center()
+        .rounded(px(theme::RADIUS_ROW))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::ROW_HOVER))
+        .child(
+            kit::heading(chain.name.clone())
+                .min_w_0()
+                .line_clamp(2)
+                .text_ellipsis(),
+        )
+        .on_click(f.click(move || Action::ShowChain(id)));
+    let meter = widgets::meter_bars(chain.channels, bars.level.clone(), bars.hold.clone())
+        .w_full()
+        .h(px((6.0 * chain.channels.min(8) as f32).max(12.0)));
+    let patch = if chain.output == HardwarePatch::None {
+        "Out: none".to_string()
+    } else {
+        format!("Out: {}", patch_label(chain.output, chain.channels))
+    };
+    let mute = if chain.mute {
+        kit::row()
+            .id(("pinned-muted", id.0))
+            .role(gpui_kit::Role::Status)
+            .aria_label(format!("{} is muted; unmute it on its strip", chain.name))
+            .h(px(theme::TOUCH))
+            .px(px(theme::PAD))
+            .gap(px(6.0))
+            .rounded(px(theme::RADIUS_ROW))
+            .border_1()
+            .border_color(theme::ALERT)
+            .child(kit::led(Led::Alert))
+            .child(kit::status_word("Muted"))
+            .into_any_element()
+    } else {
+        Pill::new(("pinned-mute", id.0), format!("Mute {}", chain.name))
+            .kind(Kind::Glass)
+            .tooltip("Mute this chain. To unmute, use its own strip.")
+            .on_click(f.click(move || Action::SetMute(id, true)))
+            .into_any_element()
+    };
+    kit::card()
+        .id(("pinned", id.0))
+        .relative()
+        .flex_none()
+        .w(px(PINNED_WIDTH))
+        .h_full()
+        .gap(px(theme::GAP))
+        .overflow_hidden()
+        .when_some(chain.color, |card, color| {
+            card.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(theme::CHAIN_BAND))
+                    .bg(theme::chain_color(color)),
+            )
+        })
+        .child(kit::caption("Kept in view"))
+        .child(name)
+        .child(meter)
+        .child(kit::soft(patch))
+        .child(mute)
+        .children(alerts.into_iter().map(|(light, words)| {
+            kit::row()
+                .gap(px(6.0))
+                .child(kit::led(light))
+                .child(kit::body(words).min_w_0())
+        }))
+        .into_any_element()
+}
+
 fn chain_menu(strip: &Strip<'_>) -> Vec<Entry> {
     let chain = strip.chain;
     let id = chain.id;
@@ -1390,6 +1522,17 @@ fn chain_menu(strip: &Strip<'_>) -> Vec<Entry> {
             .into(),
     );
     entries.push(Entry::Separator);
+    let pinned = chain.pinned;
+    entries.push(
+        item("Keep in view")
+            .checked(pinned)
+            .hint(
+                "Its output level, mute and alerts stay at the side of the chains, \
+                 however far they are scrolled. One chain at a time; kept with the session.",
+            )
+            .action(move || Action::SetPinnedChain((!pinned).then_some(id)))
+            .into(),
+    );
     let bypassed = chain.bypass;
     entries.push(
         item("Bypass chain")
@@ -1435,8 +1578,10 @@ fn chain_menu(strip: &Strip<'_>) -> Vec<Entry> {
     entries.push(Entry::Separator);
     // Red is a light and a fill here, never a word: the ellipsis says a
     // question follows.
+    // Named, so what goes is never in doubt; the question then says what
+    // goes with it.
     entries.push(
-        item("Remove chain…")
+        item(format!("Remove {}…", chain.name))
             .action(move || Action::RemoveChain(id))
             .into(),
     );
@@ -2496,7 +2641,7 @@ fn add_list(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use olh_core::{ChainId, SlotId};
 
@@ -2653,7 +2798,7 @@ mod tests {
         assert_eq!(vst.len(), 2);
     }
 
-    fn chain(id: u64, name: &str, key_sources: &[u64]) -> ChainView {
+    pub(crate) fn chain(id: u64, name: &str, key_sources: &[u64]) -> ChainView {
         ChainView {
             id: ChainId(id),
             name: name.to_string(),
@@ -2666,6 +2811,7 @@ mod tests {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            pinned: false,
             midi_mute: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,
@@ -2679,7 +2825,7 @@ mod tests {
         }
     }
 
-    fn slot(id: u64, name: &str) -> SlotView {
+    pub(crate) fn slot(id: u64, name: &str) -> SlotView {
         SlotView {
             plugin: name.to_string(),
             kind: name.to_string(),
@@ -2952,6 +3098,25 @@ mod tests {
     }
 
     #[test]
+    fn the_chain_kept_in_view_says_what_is_wrong_with_its_output() {
+        let mut main = chain(1, "Main", &[]);
+        main.output = HardwarePatch::Consecutive(0);
+        assert!(pinned_alerts(&main, None).is_empty());
+        let mut meters = crate::ui::MeterState {
+            faults: 2,
+            ..Default::default()
+        };
+        meters.output.hold = vec![0.5, 1.0];
+        let words: Vec<String> = pinned_alerts(&main, Some(&meters))
+            .into_iter()
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(words, ["Plugin faults: 2", "Clipping at the output"]);
+        main.output = HardwarePatch::None;
+        assert_eq!(pinned_alerts(&main, None)[0].1, "Plays to no output");
+    }
+
+    #[test]
     fn the_chain_menu_has_every_item_and_says_what_cannot_be_done() {
         let mut vox = chain(1, "Vox", &[]);
         vox.slots = vec![slot(10, "EQ")];
@@ -2968,15 +3133,29 @@ mod tests {
                 "Move left",
                 "Move right",
                 "—",
+                "Keep in view",
                 "Bypass chain",
                 "Snapshot safe",
                 "MIDI learn ›",
                 "—",
-                "Remove chain…"
+                "Remove Vox…"
             ]
         );
         // The first chain cannot go further left.
         assert!(!find(&menu, &["Move left"]).unwrap().enabled);
+        // Kept in view: one press pins it, and on a pinned chain lets it go.
+        assert!(matches!(
+            press(find(&menu, &["Keep in view"]).unwrap())[..],
+            [Action::SetPinnedChain(Some(ChainId(1)))]
+        ));
+        let mut vox = chain(1, "Vox", &[]);
+        vox.slots = vec![slot(10, "EQ")];
+        vox.pinned = true;
+        let pinned = [vox, chain(2, "Keys", &[1])];
+        let menu_pinned = chain_menu(&strip(&pinned, 0));
+        let keep = find(&menu_pinned, &["Keep in view"]).unwrap();
+        assert!(keep.checked);
+        assert!(matches!(press(keep)[..], [Action::SetPinnedChain(None)]));
         assert!(matches!(
             press(find(&menu, &["Move right"]).unwrap())[..],
             [Action::MoveChain(ChainId(1), 1)]

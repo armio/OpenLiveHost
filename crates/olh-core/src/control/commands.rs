@@ -268,6 +268,10 @@ commands! {
         /// Its colour on screen: blue, teal, indigo, violet, pink, sand,
         /// sage, slate, or none.
         color: Option<String>,
+        /// Kept in view beside the other chains however far they are
+        /// scrolled, with its meter, mute and alerts (one chain at a time:
+        /// the main output, usually).
+        pinned: Option<bool>,
     }
 
     /// Make a chain this many channels wide, in and out.

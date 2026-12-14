@@ -3897,3 +3897,78 @@ fn chains_have_colours_that_are_kept_and_copied() {
     old_engine.load_session(Session::from_json(&old).unwrap());
     assert!(old_engine.chains().iter().all(|c| c.color().is_none()));
 }
+
+/// A bus with no plugins still takes its routes and controls with it:
+/// they are counted before it is removed, and counting changes nothing.
+#[test]
+fn removing_a_bus_counts_its_routes_and_controls_first() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let vox = engine.add_chain("Vox", 2);
+    let keys = engine.add_chain("Keys", 2);
+    let main = engine.add_chain("Main", 2);
+    // Main plays to the hardware and is fed by two chains: three routes,
+    // however many channels each has.
+    engine.set_chain_output(main, Some(0)).unwrap();
+    engine.set_chain_feed(main, vox, true).unwrap();
+    engine.set_chain_feed(main, keys, true).unwrap();
+    engine.set_mapping(
+        MidiTrigger::Cc {
+            channel: 0,
+            controller: 7,
+        },
+        ControlTarget::ChainMute { chain: main },
+    );
+    engine.clear_modified();
+    let routes_before = engine.routes().to_vec();
+
+    let links = engine.chain_links(main);
+    assert_eq!(
+        links,
+        olh_core::ChainLinks {
+            plugins: 0,
+            routes: 3,
+            midi_routes: 0,
+            controls: 1,
+        }
+    );
+    assert!(!links.is_empty());
+    // Asking is not removing: the mix is as it was (what Cancel leaves).
+    assert!(!engine.is_modified());
+    assert_eq!(engine.routes(), routes_before.as_slice());
+    assert_eq!(engine.mappings().len(), 1);
+
+    // Vox: only its feed into Main.
+    assert_eq!(engine.chain_links(vox).routes, 1);
+
+    engine.remove_chain(main).unwrap();
+    assert!(engine.routes().is_empty());
+    assert!(engine.mappings().is_empty());
+    // An empty chain nothing is patched to has nothing to ask about.
+    let lone = engine.add_chain("Spare", 2);
+    assert!(engine.chain_links(lone).is_empty());
+}
+
+/// The chain kept in view is part of the session, and forgotten with the
+/// chain.
+#[test]
+fn the_pinned_chain_is_kept_in_the_session() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let vox = engine.add_chain("Vox", 2);
+    let main = engine.add_chain("Main", 2);
+    assert_eq!(engine.pinned_chain(), None);
+    engine.clear_modified();
+    engine.set_pinned_chain(Some(main)).unwrap();
+    assert!(engine.is_modified());
+    let session = engine.to_session();
+    assert_eq!(session.pinned_chain, Some(main));
+
+    let mut other = Engine::new(Box::new(BuiltinLoader));
+    other.load_session(Session::from_json(&session.to_json().unwrap()).unwrap());
+    assert_eq!(other.pinned_chain(), Some(main));
+
+    engine.remove_chain(main).unwrap();
+    assert_eq!(engine.pinned_chain(), None);
+    assert!(engine.set_pinned_chain(Some(main)).is_err());
+    engine.set_pinned_chain(Some(vox)).unwrap();
+    assert_eq!(engine.pinned_chain(), Some(vox));
+}

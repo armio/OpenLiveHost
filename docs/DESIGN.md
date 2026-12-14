@@ -259,8 +259,24 @@ plugins and one after.
 - An unset value says so in words: *Not connected*, *None*, not a dash.
 - An empty list says what belongs in it and how to put it there.
 - A confirmation names the thing and what is lost, and its button names the
-  action: *Remove Lead Vox?* … *Remove chain*. Never *Are you sure?*, never
-  *OK*. The questions are in `questions.rs`, with tests.
+  action: *Remove Lead Vox?* … *Remove Lead Vox*. Never *Are you sure?*,
+  never *OK*. What else goes with it is counted first (*Removing Main affects
+  3 routes and 1 MIDI control*), and a change that interrupts the sound says
+  so before it happens (*Restart audio*, with what changes). The questions
+  are in `questions.rs`, with tests.
+- A button that writes or fires says where: verb and destination, *Update
+  Verse*, *Fire previous · 02 Song 1*, *Mute Main*. A keyboard shortcut acts
+  on the same thing its button names (⌘U updates the snapshot *Update*
+  names: the one selected, else the last recall).
+- What happened last is a light and words, *Last recall · 01 Verse*; what is
+  chosen is an outline, *Selected*. Neither is green fill: the one green
+  button is GO.
+- Cue names and destinations are 15 px or more, with their number in a column
+  of its own and a second line for a long name; 11 px is for labels and
+  figures only.
+- Leaving a session with unsaved changes (New, Open, Quit, the close button,
+  ⌘Q) asks *Save*, *Don’t save* or *Cancel*. Nothing closes until it is
+  answered, and a save that is cancelled or fails closes nothing.
 - An ellipsis on a menu item means a question or a dialog follows.
 - The same thing has the same name everywhere: a *chain* is never a channel
   or a track; a *dropout* is never an xrun or a glitch.
@@ -282,11 +298,23 @@ And by construction:
   dB, Home for unity). A press anywhere else takes the keyboard back from
   a text field, so Space plays and stops again as soon as typing is done.
 - Every menu opens from a button: nothing needs a right-click.
+- Buttons (`Pill`, `IconButton`) give the accessibility tree their role and
+  their name, and their tooltip as the description; GO, the cue rows, the
+  recall status, the chain kept in view and the issue count name what they
+  are about and their state (*Last*, *Muted*).
+- A question takes the keyboard when it opens, with the ring on *Cancel*,
+  keeps it (Tab and Shift-Tab go round its buttons, Return presses the
+  ringed one, Escape cancels) and gives it back to what had it once it is
+  answered. While it is open nothing behind it can be pressed and GO, ⌘U
+  and the other shortcuts wait; ⌘⎋ and its own *Stop cues* (shown while cues
+  run) still stop the cues.
+- The Issues window (⌘⇧I, or the count in the status line) is worked the
+  same way: Tab goes through every fix, Return presses it, Escape closes.
 
-Not done: the interface is drawn with GPUI, which does not yet give the
-app's own controls Tab focus, screen-reader descriptions or zooming the
-whole window; the show does not need them (it is run by sight, on a touch
-screen or with a mouse), so they are not provided. Nothing has been tried
+Not done: apart from questions and the Issues window, the app's own controls
+have no Tab focus, and the window cannot be zoomed as a whole; the show is
+run by sight, on a touch screen or with a mouse. None of this has been tried
+with VoiceOver. Nothing has been tried
 on a touch screen on a real Mac (the sizes are measured, the feel is not),
 and the timeline graph itself answers only to the pointer (its range
 buttons cover most of what dragging and scrolling do).

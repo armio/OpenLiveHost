@@ -32,6 +32,7 @@ pub mod chains;
 pub mod controllers;
 pub mod cues;
 pub mod drag;
+pub mod issues;
 pub mod kit;
 pub mod midi;
 pub mod osc;
@@ -128,6 +129,8 @@ impl SlotView {
 pub struct ChainView {
     pub id: ChainId,
     pub name: String,
+    /// Kept in view beside the others, however far they are scrolled.
+    pub pinned: bool,
     /// The colour it is known by on screen, if any.
     pub color: Option<olh_core::ChainColor>,
     /// How wide it is: at its output, and from its stereo point on.
@@ -324,6 +327,8 @@ pub struct UiState {
     /// pointer from there and not from where the drag was recognised.
     pub edge_pressed: Option<(kit::Edge, gpui_kit::Point<gpui_kit::Pixels>)>,
     pub selected_chain: Option<ChainId>,
+    /// A chain to bring into view in the strips on the next frame.
+    pub reveal_chain: Option<ChainId>,
     pub selected_snapshot: Option<SnapshotId>,
     pub browser_filter: String,
     pub browser_format: Option<PluginFormat>,
@@ -393,6 +398,10 @@ pub struct UiState {
     pub audio_draft: AudioSettingsDraft,
     /// Whether the CPU timeline panel is shown (remembered in the settings).
     pub show_timeline: bool,
+    /// Whether the Issues window is shown, and which of its buttons has the
+    /// keyboard.
+    pub show_issues: bool,
+    pub issue_focus: Option<usize>,
     /// Whether the plugin list is shown (remembered in the settings).
     pub show_browser: bool,
     /// How far a rescan of the plugins has got, while one runs.
@@ -408,6 +417,12 @@ pub enum Action {
     OpenSession,
     SaveSession,
     SaveSessionAs,
+    /// Save, then (once saved) do this.
+    SaveThen(Box<Action>),
+    /// Close the window and quit, asking first about unsaved changes.
+    Quit,
+    /// Quit now, whatever there is to save.
+    QuitNow,
 
     AddChain(Shape),
     RemoveChain(ChainId),
@@ -416,6 +431,11 @@ pub enum Action {
     SetChainColor(ChainId, Option<olh_core::ChainColor>),
     /// Make a muted copy of a chain, right after it.
     DuplicateChain(ChainId),
+    /// Keep a chain in view beside the others, or none (kept in the
+    /// session).
+    SetPinnedChain(Option<ChainId>),
+    /// Bring a chain's strip into view, and select it.
+    ShowChain(ChainId),
     /// Make a chain this wide in and out (see [`Shape`]).
     SetChainShape(ChainId, Shape),
     /// Turn a mono-in chain stereo at this plugin (`None`: at its output).
@@ -531,8 +551,9 @@ pub enum Action {
     /// Recall the snapshot after, or before, the one recalled last.
     RecallNextSnapshot,
     RecallPreviousSnapshot,
-    /// Store what is set now in the snapshot recalled last.
-    UpdateLastSnapshot,
+    /// Store what is set now in the snapshot the Update button names: the
+    /// one selected, or else the one recalled last (⌘U).
+    UpdateChosenSnapshot,
     SetSnapshotFilter(SnapshotId, SnapshotFilter),
     SetDefaultSnapshotFilter(SnapshotFilter),
     SetSnapshotOptions(SnapshotOptions),
@@ -615,8 +636,14 @@ pub enum Action {
     ToggleTimeline,
     ClearLoadHistory,
     ExportLoadHistory,
-    /// Start counting dropouts from zero again.
+    /// Start counting dropouts from zero again. The timeline keeps its marks.
     ResetDropouts,
+    /// Open the CPU timeline at the latest dropout.
+    ShowLastDropout,
+    /// Open the Issues window, with the keyboard on its first button.
+    ShowIssues,
+    /// Forget what opening the session reported.
+    DismissSessionNotes,
     /// Show the log file in the Finder.
     ShowLog,
 }
@@ -866,6 +893,7 @@ mod tests {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            pinned: false,
             midi_mute: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,
