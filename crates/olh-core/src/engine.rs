@@ -984,6 +984,9 @@ pub struct Engine {
     controller_maps: Vec<crate::controllers::ControllerMap>,
     active_map: Option<crate::session::ControllerMapId>,
     touch_turn: Option<crate::session::ControlId>,
+    /// The chain kept in view beside the others (see
+    /// [`Session::pinned_chain`]).
+    pinned_chain: Option<ChainId>,
     control_runtime: controller_runtime::ControlRuntime,
     /// Values of the parameters controls drive, kept for feedback.
     param_cache: HashMap<(SlotId, u32), f32>,
@@ -1061,6 +1064,7 @@ impl Engine {
             controller_maps: Vec::new(),
             active_map: None,
             touch_turn: None,
+            pinned_chain: None,
             control_runtime: Default::default(),
             param_cache: HashMap::new(),
             one_shot_high: HashMap::new(),
@@ -1642,9 +1646,30 @@ impl Engine {
         for map in &mut self.controller_maps {
             map.assignments.retain(|a| !gone(&a.target));
         }
+        if self.pinned_chain == Some(id) {
+            self.pinned_chain = None;
+        }
         self.tidy_snapshot_filters();
         self.modified = true;
         self.commit();
+        Ok(())
+    }
+
+    /// The chain kept in view beside the others, if it is still there.
+    pub fn pinned_chain(&self) -> Option<ChainId> {
+        self.pinned_chain
+            .filter(|id| self.chains.iter().any(|c| c.id == *id))
+    }
+
+    /// Keep a chain in view beside the others, or none. Kept in the session.
+    pub fn set_pinned_chain(&mut self, id: Option<ChainId>) -> Result<(), EngineError> {
+        if let Some(id) = id {
+            self.chain_index(id)?;
+        }
+        if self.pinned_chain != id {
+            self.pinned_chain = id;
+            self.modified = true;
+        }
         Ok(())
     }
 
@@ -4056,6 +4081,7 @@ impl Engine {
             controller_maps: self.controller_maps.clone(),
             active_controller_map: self.active_map,
             touch_and_turn: self.touch_turn,
+            pinned_chain: self.pinned_chain,
             next_id: self.next_id,
         }
     }
@@ -4425,6 +4451,7 @@ impl Engine {
             .active_controller_map
             .filter(|id| self.controller_maps.iter().any(|m| m.id == *id));
         self.touch_turn = session.touch_and_turn;
+        self.pinned_chain = session.pinned_chain;
         self.control_runtime = Default::default();
         self.snapshots = session.snapshots;
         self.snapshot_folders = session.snapshot_folders;

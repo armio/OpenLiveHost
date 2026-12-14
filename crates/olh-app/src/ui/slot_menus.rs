@@ -556,6 +556,7 @@ pub mod tests {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            pinned: false,
             midi_mute: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,

@@ -124,6 +124,7 @@ pub fn chain_summary(engine: &Engine, id: ChainId) -> Value {
         "bypass": chain.bypass(),
         "midi_mute": chain.midi_mute(),
         "snapshot_safe": chain.snapshot_safe(),
+        "pinned": engine.pinned_chain() == Some(id),
         "plugins": chain
             .slots()
             .iter()

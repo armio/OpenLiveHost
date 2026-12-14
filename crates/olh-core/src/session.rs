@@ -546,6 +546,10 @@ pub struct Session {
     /// The control that follows the parameter clicked last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touch_and_turn: Option<ControlId>,
+    /// The chain kept in view beside the others however far they are
+    /// scrolled: the main output, usually.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_chain: Option<ChainId>,
     /// OSC control: on or off, its ports, and where send-OSC cues send to.
     #[serde(
         default,
@@ -589,6 +593,7 @@ impl Default for Session {
             controller_maps: Vec::new(),
             active_controller_map: None,
             touch_and_turn: None,
+            pinned_chain: None,
             next_id: 1,
         }
     }

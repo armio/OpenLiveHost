@@ -799,6 +799,12 @@ impl App {
             }
             Action::RenameChain(id, name) => done(self.engine.rename_chain(id, name)),
             Action::SetChainColor(id, color) => done(self.engine.set_chain_color(id, color)),
+            Action::SetPinnedChain(id) => done(self.engine.set_pinned_chain(id)),
+            Action::ShowChain(id) => {
+                self.state.selected_chain = Some(id);
+                self.state.reveal_chain = Some(id);
+                Ok(None)
+            }
             Action::SetChainShape(id, shape) => done(self.engine.set_chain_shape(id, shape)),
             Action::SetStereoFrom(id, slot) => done(self.engine.set_stereo_from(id, slot)),
             Action::MoveChain(id, delta) => {
@@ -1833,6 +1839,7 @@ impl App {
                 mute: chain.mute(),
                 bypass: chain.bypass(),
                 snapshot_safe: chain.snapshot_safe(),
+                pinned: self.engine.pinned_chain() == Some(chain.id()),
                 midi_mute: chain.midi_mute(),
                 input: self.engine.chain_input(id),
                 output: self.engine.chain_output(id),

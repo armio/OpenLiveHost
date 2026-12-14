@@ -128,6 +128,8 @@ impl SlotView {
 pub struct ChainView {
     pub id: ChainId,
     pub name: String,
+    /// Kept in view beside the others, however far they are scrolled.
+    pub pinned: bool,
     /// The colour it is known by on screen, if any.
     pub color: Option<olh_core::ChainColor>,
     /// How wide it is: at its output, and from its stereo point on.
@@ -324,6 +326,8 @@ pub struct UiState {
     /// pointer from there and not from where the drag was recognised.
     pub edge_pressed: Option<(kit::Edge, gpui_kit::Point<gpui_kit::Pixels>)>,
     pub selected_chain: Option<ChainId>,
+    /// A chain to bring into view in the strips on the next frame.
+    pub reveal_chain: Option<ChainId>,
     pub selected_snapshot: Option<SnapshotId>,
     pub browser_filter: String,
     pub browser_format: Option<PluginFormat>,
@@ -422,6 +426,11 @@ pub enum Action {
     SetChainColor(ChainId, Option<olh_core::ChainColor>),
     /// Make a muted copy of a chain, right after it.
     DuplicateChain(ChainId),
+    /// Keep a chain in view beside the others, or none (kept in the
+    /// session).
+    SetPinnedChain(Option<ChainId>),
+    /// Bring a chain's strip into view, and select it.
+    ShowChain(ChainId),
     /// Make a chain this wide in and out (see [`Shape`]).
     SetChainShape(ChainId, Shape),
     /// Turn a mono-in chain stereo at this plugin (`None`: at its output).
@@ -873,6 +882,7 @@ mod tests {
             mute: false,
             bypass: false,
             snapshot_safe: false,
+            pinned: false,
             midi_mute: false,
             input: HardwarePatch::None,
             output: HardwarePatch::None,

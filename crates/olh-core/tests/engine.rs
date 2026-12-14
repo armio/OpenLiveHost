@@ -3947,3 +3947,28 @@ fn removing_a_bus_counts_its_routes_and_controls_first() {
     let lone = engine.add_chain("Spare", 2);
     assert!(engine.chain_links(lone).is_empty());
 }
+
+/// The chain kept in view is part of the session, and forgotten with the
+/// chain.
+#[test]
+fn the_pinned_chain_is_kept_in_the_session() {
+    let mut engine = Engine::new(Box::new(BuiltinLoader));
+    let vox = engine.add_chain("Vox", 2);
+    let main = engine.add_chain("Main", 2);
+    assert_eq!(engine.pinned_chain(), None);
+    engine.clear_modified();
+    engine.set_pinned_chain(Some(main)).unwrap();
+    assert!(engine.is_modified());
+    let session = engine.to_session();
+    assert_eq!(session.pinned_chain, Some(main));
+
+    let mut other = Engine::new(Box::new(BuiltinLoader));
+    other.load_session(Session::from_json(&session.to_json().unwrap()).unwrap());
+    assert_eq!(other.pinned_chain(), Some(main));
+
+    engine.remove_chain(main).unwrap();
+    assert_eq!(engine.pinned_chain(), None);
+    assert!(engine.set_pinned_chain(Some(main)).is_err());
+    engine.set_pinned_chain(Some(vox)).unwrap();
+    assert_eq!(engine.pinned_chain(), Some(vox));
+}
