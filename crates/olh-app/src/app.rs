@@ -3305,11 +3305,18 @@ impl Render for App {
 
         let confirmation = self.confirming.as_ref().map(|pending| {
             let act = self.act.clone();
+            let stop_cues = self.engine.cues_running().then(|| {
+                let act = self.act.clone();
+                Box::new(move |_: &mut Window, cx: &mut gpui_kit::App| {
+                    act.with_app(cx, |app| app.run(Action::StopAllCues))
+                }) as kit::StopCues
+            });
             kit::confirmation(
                 &pending.question,
                 pending.focus,
                 &self.dialog_focus,
                 move |answer, _, cx| act.with_app(cx, |app| app.answer(answer)),
+                stop_cues,
             )
         });
 

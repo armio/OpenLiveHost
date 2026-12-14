@@ -1422,14 +1422,19 @@ impl Confirmation {
     }
 }
 
+/// What stops the cues from inside a question.
+pub type StopCues = Box<dyn Fn(&mut Window, &mut Gpui)>;
+
 /// The question over a dimmed window, with a way back and a way (or two)
 /// on. `focused` is the button the keyboard is on: it is ringed, Return
-/// or Space presses it, and a screen reader announces it.
+/// or Space presses it, and a screen reader announces it. `stop_cues`,
+/// given while cues run, adds their Stop under the question.
 pub fn confirmation(
     question: &Confirmation,
     focused: usize,
     focus: &gpui_kit::FocusHandle,
     answer: impl Fn(Answer, &mut Window, &mut Gpui) + 'static,
+    stop_cues: Option<StopCues>,
 ) -> impl IntoElement {
     let answer = Rc::new(answer);
     let answers = question.answers();
@@ -1508,7 +1513,25 @@ pub fn confirmation(
                 .child(hint(
                     "Tab moves between the buttons · Return presses the ringed one · \
                      Escape cancels",
-                )),
+                ))
+                // While cues run, stopping them is never held up by a
+                // question: it loses nothing.
+                .when_some(stop_cues, |this, stop| {
+                    this.child(
+                        row()
+                            .pt(px(4.0))
+                            .gap(px(theme::TOUCH_GAP))
+                            .border_t_1()
+                            .border_color(theme::HAIRLINE)
+                            .child(body("Cues are running").flex_1())
+                            .child(
+                                Pill::new("confirm-stop-cues", "Stop cues")
+                                    .kind(Kind::Glass)
+                                    .tooltip("Stop every running fade and wait (⌘⎋)")
+                                    .on_click(move |_, window, cx| stop(window, cx)),
+                            ),
+                    )
+                }),
         )
 }
 

@@ -3102,8 +3102,10 @@ pub(crate) mod tests {
         let mut main = chain(1, "Main", &[]);
         main.output = HardwarePatch::Consecutive(0);
         assert!(pinned_alerts(&main, None).is_empty());
-        let mut meters = crate::ui::MeterState::default();
-        meters.faults = 2;
+        let mut meters = crate::ui::MeterState {
+            faults: 2,
+            ..Default::default()
+        };
         meters.output.hold = vec![0.5, 1.0];
         let words: Vec<String> = pinned_alerts(&main, Some(&meters))
             .into_iter()

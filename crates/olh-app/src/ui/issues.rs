@@ -317,9 +317,13 @@ mod tests {
     fn invalid_audio_is_an_issue_of_its_chain() {
         let main = chain(2, "Main", &[]);
         let mut meters = HashMap::new();
-        let mut state = MeterState::default();
-        state.faults = 4;
-        meters.insert(ChainId(2), state);
+        meters.insert(
+            ChainId(2),
+            MeterState {
+                faults: 4,
+                ..Default::default()
+            },
+        );
         let found = issues(&[main], &meters, &[]);
         assert_eq!(found.len(), 1);
         assert!(found[0].effect.contains("silenced"));
