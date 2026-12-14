@@ -567,7 +567,7 @@ impl App {
             Plan::Ask(_) if self.confirming.is_some() => {
                 self.error("Answer the question on screen first");
             }
-            Plan::Ask(pending) => self.confirming = Some(pending),
+            Plan::Ask(pending) => self.confirming = Some(*pending),
         }
     }
 
@@ -3426,7 +3426,7 @@ fn epoch_now() -> f64 {
 /// What [`App::apply`] does with an action: run it now, or ask first.
 enum Plan {
     Run(Action),
-    Ask(Pending),
+    Ask(Box<Pending>),
 }
 
 /// Leaving a session with unsaved changes asks whether to save; an action
@@ -3444,7 +3444,7 @@ fn plan(
         Action::Quit => Leaving::Quit,
         _ => {
             return match question_for(&action) {
-                Some(question) => Plan::Ask(Pending::new(question, action, None)),
+                Some(question) => Plan::Ask(Box::new(Pending::new(question, action, None))),
                 None => Plan::Run(action),
             }
         }
@@ -3452,11 +3452,11 @@ fn plan(
     if !unsaved {
         return Plan::Run(leaving_action(leaving));
     }
-    Plan::Ask(Pending::new(
+    Plan::Ask(Box::new(Pending::new(
         questions::unsaved_changes(session, leaving),
         Action::SaveThen(Box::new(leaving_action(leaving))),
         Some(leaving_action(leaving)),
-    ))
+    )))
 }
 
 /// The way on once the session may be left, with or without saving.
