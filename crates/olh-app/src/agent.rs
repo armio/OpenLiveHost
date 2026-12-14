@@ -769,6 +769,7 @@ pub fn command_for(action: &ui::Action) -> Option<&'static str> {
         A::ClearLoadHistory => "clear_load_history",
         A::ExportLoadHistory => "export_load_history",
         A::ResetDropouts => "reset_dropouts",
+        A::ShowLastDropout => "show_window",
         A::ShowLog => "show_log",
     })
 }

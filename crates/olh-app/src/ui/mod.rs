@@ -631,8 +631,10 @@ pub enum Action {
     ToggleTimeline,
     ClearLoadHistory,
     ExportLoadHistory,
-    /// Start counting dropouts from zero again.
+    /// Start counting dropouts from zero again. The timeline keeps its marks.
     ResetDropouts,
+    /// Open the CPU timeline at the latest dropout.
+    ShowLastDropout,
     /// Show the log file in the Finder.
     ShowLog,
 }

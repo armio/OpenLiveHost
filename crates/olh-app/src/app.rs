@@ -119,6 +119,8 @@ pub struct App {
     /// Dropouts since the count in the header was last reset. Unlike the
     /// device's own count it carries on across audio restarts.
     dropouts: u64,
+    /// When that count started, in seconds since the UNIX epoch.
+    dropouts_since: f64,
     /// An action that cannot be undone, waiting for an answer.
     confirming: Option<Pending>,
     /// The quit was answered (or nothing needed saving): the window may
@@ -225,6 +227,7 @@ impl App {
             last_slow_poll: Instant::now(),
             marked_dropouts: 0,
             dropouts: 0,
+            dropouts_since: epoch_now(),
             confirming: None,
             quit_allowed: false,
             dialog_focus: cx.focus_handle(),
@@ -1469,7 +1472,32 @@ impl App {
             }
             Action::ResetDropouts => {
                 self.dropouts = 0;
-                Ok(None)
+                self.dropouts_since = epoch_now();
+                Ok(Some(
+                    "Dropout counter reset; the CPU timeline keeps its marks".into(),
+                ))
+            }
+            Action::ShowLastDropout => {
+                self.state.show_timeline = true;
+                let history = self.engine.load_history();
+                let latest = history
+                    .markers()
+                    .filter(|m| m.kind == MarkerKind::Dropout)
+                    .map(|m| m.time)
+                    .last();
+                let timeline = &mut self.state.timeline;
+                match latest {
+                    Some(time) => {
+                        timeline.all = false;
+                        timeline.end =
+                            ui::timeline::view_end_at(time, timeline.span, history.now());
+                        Ok(Some(format!(
+                            "Latest dropout: {}",
+                            ui::timeline::clock(time, true)
+                        )))
+                    }
+                    None => Ok(Some("No dropout on the CPU timeline".into())),
+                }
             }
         }
     }
@@ -2908,6 +2936,7 @@ impl Render for App {
             stream: self.audio.info(),
             stats,
             xruns: self.dropouts,
+            xruns_since: self.dropouts_since,
             tempo: self.engine.tempo(),
             learning: learning.clone(),
             midi_ports: midi_ports.len(),
@@ -2951,7 +2980,11 @@ impl Render for App {
         );
         let timeline = self.state.show_timeline.then(|| {
             let history = self.engine.load_history();
-            ui::timeline::timeline_panel(history, &mut self.state, &mut f)
+            let counter = ui::timeline::DropoutCounter {
+                count: self.dropouts,
+                since: self.dropouts_since,
+            };
+            ui::timeline::timeline_panel(history, counter, &mut self.state, &mut f)
         });
         let browser = self
             .state
@@ -3347,4 +3380,11 @@ impl Render for App {
                 }
             })
     }
+}
+
+/// Now, in seconds since the UNIX epoch.
+fn epoch_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
 }

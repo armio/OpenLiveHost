@@ -98,7 +98,7 @@ pub fn percent(load: f32) -> String {
 }
 
 /// Local clock time of a timeline timestamp.
-fn clock(time: f64, with_seconds: bool) -> String {
+pub fn clock(time: f64, with_seconds: bool) -> String {
     match Local.timestamp_opt(time.floor() as i64, 0).single() {
         Some(local) => local
             .format(if with_seconds { "%H:%M:%S" } else { "%H:%M" })
@@ -282,10 +282,26 @@ fn marker_color(kind: MarkerKind) -> Rgba {
     }
 }
 
+/// The dropout count in the header, and since when it counts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DropoutCounter {
+    pub count: u64,
+    /// Seconds since the UNIX epoch.
+    pub since: f64,
+}
+
+/// Where the view should end to show the latest dropout, a quarter of the
+/// way in from the right; `None` (the present) when that is where it is.
+pub fn view_end_at(dropout: f64, span: f64, now: f64) -> Option<f64> {
+    let end = dropout + span / 4.0;
+    (end < now).then_some(end)
+}
+
 /// The CPU timeline panel: the stretch of time shown and the figures for
 /// it above, the graph below.
 pub fn timeline_panel(
     history: &LoadHistory,
+    counter: DropoutCounter,
     state: &mut crate::ui::UiState,
     f: &mut Frame,
 ) -> AnyElement {
@@ -303,7 +319,7 @@ pub fn timeline_panel(
     kit::card()
         .size_full()
         .gap(px(4.0))
-        .child(toolbar(timeline, summary, &f.act))
+        .child(toolbar(timeline, summary, counter, &f.act))
         .child(graph(history, timeline, now, &f.act))
         .into_any_element()
 }
@@ -313,6 +329,7 @@ pub fn timeline_panel(
 fn toolbar(
     timeline: &TimelineState,
     summary: Option<olh_core::LoadSummary>,
+    counter: DropoutCounter,
     act: &Act,
 ) -> gpui_kit::Div {
     // The stretch of time on screen. `None` is "all of it"; a stretch that
@@ -433,9 +450,24 @@ fn toolbar(
                         .on_click(act.click(|| Action::ExportLoadHistory)),
                 )
                 .child(
-                    Pill::new("timeline-clear", "Clear")
+                    Pill::new("timeline-reset", "Reset counter")
                         .kind(Kind::Ghost)
-                        .tooltip("Forget everything recorded so far")
+                        .enabled(counter.count > 0)
+                        .tooltip(format!(
+                            "Dropouts in the header: {}, {}. Start again from zero; the graph \
+                             keeps its marks.",
+                            counter.count,
+                            crate::ui::top_bar::dropouts_since(counter.since).to_lowercase()
+                        ))
+                        .on_click(act.click(|| Action::ResetDropouts)),
+                )
+                .child(
+                    Pill::new("timeline-clear", "Clear history")
+                        .kind(Kind::Ghost)
+                        .tooltip(
+                            "Forget the graph and its marks. The dropout counter in the header \
+                             is kept.",
+                        )
                         .on_click(act.click(|| Action::ClearLoadHistory)),
                 )
                 .child(
@@ -897,6 +929,14 @@ mod tests {
         assert_eq!(zoomed(1000.0, 40_000.0, 0.5, -10_000.0, 2000.0).0, MAX_SPAN);
         // At the right edge of the live view it stays live.
         assert_eq!(zoomed(1000.0, 100.0, 1.0, 50.0, 1000.0).1, None);
+    }
+
+    #[test]
+    fn the_latest_dropout_opens_a_quarter_in_from_the_right() {
+        // Long ago: the view looks back to it.
+        assert_eq!(view_end_at(1000.0, 300.0, 5000.0), Some(1075.0));
+        // A moment ago: the present already shows it.
+        assert_eq!(view_end_at(4990.0, 300.0, 5000.0), None);
     }
 
     #[test]
