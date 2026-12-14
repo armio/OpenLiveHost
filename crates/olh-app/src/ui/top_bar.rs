@@ -60,8 +60,9 @@ pub struct TopBarInfo<'a> {
 /// The state of the audio device, as a light and a word.
 pub fn audio_light(stream: Option<&StreamInfo>, running: bool) -> (Led, String) {
     match stream {
+        // Says what matters during a show: nothing is heard.
         Some(stream) if running && stream.device_id == NULL_DEVICE_ID => {
-            (Led::Caution, "No device".to_string())
+            (Led::Caution, "No sound out".to_string())
         }
         Some(stream) if running => (Led::On, shorten(&stream.device_name, 22)),
         _ => (Led::Alert, "Stopped".to_string()),
@@ -1588,7 +1589,7 @@ mod tests {
         let null = stream(NULL_DEVICE_ID, "No audio device");
         assert_eq!(
             audio_light(Some(&null), true),
-            (Led::Caution, "No device".to_string())
+            (Led::Caution, "No sound out".to_string())
         );
         assert_eq!(audio_light(Some(&real), false).0, Led::Alert);
         assert_eq!(

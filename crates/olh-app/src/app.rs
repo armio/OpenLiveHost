@@ -17,7 +17,7 @@ use olh_core::builtin::{self, tone};
 use olh_core::control::Host as _;
 use olh_core::midi_route::{note_name, MidiDest, MidiSource, ValueRange};
 use olh_core::session::{
-    CueId, CueListId, Dest, MidiRouteId, Route, Source, PLUGIN_SETTINGS_EXTENSION,
+    CueId, CueListId, Dest, MidiRouteId, Route, SnapshotId, Source, PLUGIN_SETTINGS_EXTENSION,
     SESSION_EXTENSION,
 };
 use olh_core::{
@@ -36,6 +36,7 @@ use crate::ui::act::{Act, Frame};
 use crate::ui::cues::{cue_detail, CueInfo, NewCue};
 use crate::ui::kit::{self, Confirmation};
 use crate::ui::midi::{self as midi_ui, KeyEnd, MidiInfo, MidiTarget, RouteView};
+use crate::ui::questions::Leaving;
 use crate::ui::snapshots::{ShowCue, ShowInfo};
 use crate::ui::top_bar::TopBarInfo;
 use crate::ui::{
@@ -68,6 +69,34 @@ struct Status {
     is_error: bool,
 }
 
+/// A question waiting for an answer, and what each answer does.
+struct Pending {
+    question: Confirmation,
+    /// The main button's action.
+    go: Action,
+    /// The second way on, if there is one ("Quit without saving").
+    alternative: Option<Action>,
+    /// The button the keyboard is on (see [`Confirmation::answers`]).
+    focus: usize,
+    /// What had the keyboard before the question, to give it back after.
+    return_to: Option<gpui_kit::FocusHandle>,
+    /// The question has taken the keyboard.
+    focused: bool,
+}
+
+impl Pending {
+    fn new(question: Confirmation, go: Action, alternative: Option<Action>) -> Self {
+        Self {
+            focus: question.first_focus(),
+            question,
+            go,
+            alternative,
+            return_to: None,
+            focused: false,
+        }
+    }
+}
+
 pub struct App {
     /// Keeps macOS from napping the app or sleeping while a show runs.
     _show: olh_audio::cores::ShowActivity,
@@ -90,8 +119,16 @@ pub struct App {
     /// Dropouts since the count in the header was last reset. Unlike the
     /// device's own count it carries on across audio restarts.
     dropouts: u64,
-    /// An action that cannot be undone, waiting for a yes.
-    confirming: Option<(Confirmation, Action)>,
+    /// An action that cannot be undone, waiting for an answer.
+    confirming: Option<Pending>,
+    /// The quit was answered (or nothing needed saving): the window may
+    /// close.
+    quit_allowed: bool,
+    /// The question's own keyboard focus, so that Tab and Return stay in
+    /// it.
+    dialog_focus: gpui_kit::FocusHandle,
+    /// What to give the keyboard back to once a question has gone.
+    restore_focus: Option<gpui_kit::FocusHandle>,
     shown_title: String,
     started: Instant,
     open_editors_pending: bool,
@@ -189,6 +226,9 @@ impl App {
             marked_dropouts: 0,
             dropouts: 0,
             confirming: None,
+            quit_allowed: false,
+            dialog_focus: cx.focus_handle(),
+            restore_focus: None,
             shown_title: String::new(),
             started: Instant::now(),
             open_editors_pending: options.open_editors,
@@ -507,23 +547,93 @@ impl App {
 
     /// Carry out an action, asking first if it cannot be undone.
     pub(crate) fn apply(&mut self, action: Action) {
-        match self.question_for(&action) {
-            Some(question) => self.confirming = Some((question, action)),
-            None => self.run(action),
+        let leaving = match action {
+            Action::NewSession => Some(Leaving::New),
+            Action::OpenSession => Some(Leaving::Open),
+            Action::Quit => Some(Leaving::Quit),
+            _ => None,
+        };
+        // The way on once the session may be left, with or without saving.
+        let leave = |leaving: Leaving| match leaving {
+            Leaving::New => Action::NewSession,
+            Leaving::Open => Action::OpenSession,
+            Leaving::Quit => Action::QuitNow,
+        };
+        let pending = match leaving {
+            Some(leaving) if self.engine.is_modified() => Some(Pending::new(
+                questions::unsaved_changes(self.engine.name(), leaving),
+                Action::SaveThen(Box::new(leave(leaving))),
+                Some(leave(leaving)),
+            )),
+            Some(leaving) => {
+                self.run(leave(leaving));
+                return;
+            }
+            None => self
+                .question_for(&action)
+                .map(|question| Pending::new(question, action, None)),
+        };
+        match pending {
+            // One question at a time: another one waits until this is
+            // answered (the first is not replaced under the user's finger).
+            Some(_) if self.confirming.is_some() => {
+                self.error("Answer the question on screen first");
+            }
+            Some(pending) => self.confirming = Some(pending),
+            None => {}
         }
+    }
+
+    /// Answer the question on screen. The question goes before its action
+    /// runs, so an action that asks again (a save that is cancelled) can.
+    pub(crate) fn answer(&mut self, answer: kit::Answer) {
+        let Some(pending) = self.confirming.take() else {
+            return;
+        };
+        match answer {
+            kit::Answer::Cancel => {}
+            kit::Answer::Confirm => self.run(pending.go),
+            kit::Answer::Alternative => {
+                if let Some(action) = pending.alternative {
+                    self.run(action);
+                }
+            }
+        }
+        // The keyboard goes back where it was, once the frame is drawn.
+        self.restore_focus = pending.return_to;
     }
 
     /// What to ask before `action`, if it destroys something.
     fn question_for(&self, action: &Action) -> Option<Confirmation> {
         match action {
-            Action::NewSession | Action::OpenSession if self.engine.is_modified() => {
-                Some(questions::discard_changes(self.engine.name()))
-            }
             Action::RemoveChain(id) => {
                 let chain = self.engine.chain(*id)?;
-                // An empty chain is as quick to make again as to remove.
-                (!chain.slots().is_empty())
-                    .then(|| questions::remove_chain(chain.name(), chain.slots().len()))
+                let links = self.engine.chain_links(*id);
+                // An empty chain nothing is patched to or controls is as
+                // quick to make again as to remove.
+                (!links.is_empty()).then(|| questions::remove_chain(chain.name(), links))
+            }
+            // Sound that is going out stops for a moment: say what changes,
+            // and let it be put off.
+            Action::ApplyAudioSettings(request) => {
+                let info = self.audio.info()?;
+                if info.device_id == NULL_DEVICE_ID {
+                    return None;
+                }
+                let draft = ui::AudioSettingsDraft {
+                    input: request.input.clone(),
+                    output: request.output.clone(),
+                    sample_rate: request.sample_rate,
+                    buffer_size: request.buffer_size,
+                    threads: request.threads,
+                };
+                let changes = ui::windows::audio_changes(
+                    self.audio.devices(),
+                    self.audio.request(),
+                    Some(info),
+                    &draft,
+                );
+                Some(questions::restart_audio(&info.device_name, &changes))
             }
             Action::ReplacePlugin(id, plugin) => {
                 let slot = self.engine.slot(*id)?;
@@ -622,6 +732,25 @@ impl App {
                 Ok(None)
             }
             Action::SaveSessionAs => self.save_as(),
+            // Save, and only once it is saved go on: a save that is
+            // cancelled or fails leaves the session, its editors and the
+            // audio as they are.
+            Action::SaveThen(then) => {
+                self.perform(Action::SaveSession)?;
+                if self.engine.is_modified() {
+                    return Err("Not saved, so nothing was closed".into());
+                }
+                self.perform(*then)
+            }
+            Action::Quit => {
+                // Asked through `apply`; here when nothing needs saving.
+                self.perform(Action::QuitNow)
+            }
+            Action::QuitNow => {
+                self.quit_allowed = true;
+                self.ui_requests.push(UiRequest::Quit);
+                Ok(None)
+            }
 
             Action::AddChain(shape) => {
                 let name = format!("Chain {}", self.engine.chains().len() + 1);
@@ -1069,11 +1198,13 @@ impl App {
                 self.state.selected_snapshot = Some(id);
                 Ok(Some(format!("Stored snapshot “{name}”")))
             }
-            Action::UpdateSnapshot(id) => self
-                .engine
-                .update_snapshot(id)
-                .map(|()| Some("Snapshot updated".into()))
-                .map_err(|e| e.to_string()),
+            Action::UpdateSnapshot(id) => {
+                let name = self.engine.snapshot(id).map(|s| s.name.clone());
+                self.engine
+                    .update_snapshot(id)
+                    .map(|()| Some(format!("Updated snapshot “{}”", name.unwrap_or_default())))
+                    .map_err(|e| e.to_string())
+            }
             Action::RecallSnapshot(id) => {
                 let name = self
                     .engine
@@ -1106,13 +1237,10 @@ impl App {
                         .map(|s| format!("Recalled snapshot “{}”", s.name))
                 }))
             }
-            Action::UpdateLastSnapshot => Ok(Some(match self.engine.update_last_snapshot() {
-                Some(id) => format!(
-                    "Updated snapshot “{}”",
-                    self.engine.snapshot(id).map_or("", |s| s.name.as_str())
-                ),
-                None => "No snapshot has been recalled to update".to_string(),
-            })),
+            Action::UpdateChosenSnapshot => match self.snapshot_to_update() {
+                Some(id) => self.perform(Action::UpdateSnapshot(id)),
+                None => Ok(Some("Select or recall a snapshot to update it".to_string())),
+            },
             Action::SetSnapshotFilter(id, filter) => {
                 done(self.engine.set_snapshot_filter(id, filter))
             }
@@ -1573,7 +1701,12 @@ impl App {
                             taking: None,
                         });
                 }
-                UiRequest::Quit => window.remove_window(),
+                // Asked for by the app itself, an agent that has dealt with
+                // unsaved changes, or the launch check: no question.
+                UiRequest::Quit => {
+                    self.quit_allowed = true;
+                    window.remove_window();
+                }
                 UiRequest::ToggleFullscreen => window.toggle_fullscreen(),
             }
         }
@@ -1977,10 +2110,7 @@ impl App {
             "project/openproject" => Some(Action::OpenSession),
             "project/saveproject" => Some(Action::SaveSession),
             "project/saveas" => Some(Action::SaveSessionAs),
-            "application/quit" | "general/exit" => {
-                self.ui_requests.push(UiRequest::Quit);
-                None
-            }
+            "application/quit" | "general/exit" => Some(Action::Quit),
             "chains/addnewchain" => Some(Action::AddChain(olh_core::layout::Shape::even(2))),
             "options/audio&midioptions" => {
                 self.state.show_audio_settings = true;
@@ -2365,6 +2495,30 @@ impl App {
             m.control
         };
         let key = keystroke.key.as_str();
+        // While a question is open the keyboard answers it, and stays in
+        // it: GO, Update and the other shortcuts wait. Stopping the cues
+        // is the one thing that gets past it, as it never loses anything.
+        if self.confirming.is_some() {
+            match (command, m.alt, m.shift, key) {
+                (true, false, false, "escape") => self.run(Action::StopAllCues),
+                (false, false, false, "escape") => self.answer(kit::Answer::Cancel),
+                (false, false, back, "tab") => {
+                    if let Some(pending) = self.confirming.as_mut() {
+                        pending.focus = pending.question.next_focus(pending.focus, back);
+                    }
+                }
+                (false, false, false, "enter" | "space") => {
+                    let answer = self
+                        .confirming
+                        .as_ref()
+                        .and_then(|p| p.question.answers().get(p.focus).copied())
+                        .unwrap_or(kit::Answer::Cancel);
+                    self.answer(answer);
+                }
+                _ => {}
+            }
+            return true;
+        }
         let action = match (command, m.alt, m.shift, key) {
             // Cue lists, as LiveProfessor has them: ⌥↑ and ⌥↓ step, ⌘⎋ stops
             // everything; ⌥↩ is GO and ⌥← is Back, ⌥ Home goes to the top.
@@ -2375,10 +2529,11 @@ impl App {
             (false, true, false, "down") => Action::StepCue(1),
             (false, true, false, "home") => Action::GoToTop,
             // Snapshots: ⌘] and ⌘[ recall the next and the one before, ⌘U
-            // updates the one recalled last.
+            // updates the one the Update button names (the selected one,
+            // or else the last recall).
             (true, false, false, "]") => Action::RecallNextSnapshot,
             (true, false, false, "[") => Action::RecallPreviousSnapshot,
-            (true, false, false, "u") => Action::UpdateLastSnapshot,
+            (true, false, false, "u") => Action::UpdateChosenSnapshot,
             // Quick Assign, as LiveProfessor has it on ⌘A (with Shift here,
             // so text fields keep Select All).
             (true, false, true, "a") => Action::SetQuickAssign(!self.engine.quick_assign()),
@@ -2617,6 +2772,33 @@ impl App {
         }
     }
 
+    /// The snapshot Update writes to, and ⌘U with it: the one selected, or
+    /// else the one recalled last.
+    fn snapshot_to_update(&self) -> Option<SnapshotId> {
+        ui::snapshots::update_target(
+            self.state.selected_snapshot,
+            self.engine.last_recalled_snapshot(),
+            self.engine.snapshots(),
+        )
+    }
+
+    /// The window's close button asks about unsaved changes, as Quit does:
+    /// nothing is closed or stopped until it is answered.
+    pub fn ask_before_closing(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |app, cx| {
+                if app.quit_allowed || !app.engine.is_modified() {
+                    return true;
+                }
+                app.apply(Action::Quit);
+                cx.notify();
+                false
+            })
+            .unwrap_or(true)
+        });
+    }
+
     /// Close editors, stop the audio and keep the settings, as the app
     /// quits. Done once, however the app goes.
     pub fn shutdown(&mut self) {
@@ -2669,6 +2851,17 @@ impl Render for App {
         if window.is_fullscreen() != self.full_screen {
             self.full_screen = window.is_fullscreen();
             crate::menus::full_screen_changed(cx, self.full_screen);
+        }
+        // A question takes the keyboard while it is open, and gives it back
+        // to what had it once it is answered.
+        if let Some(pending) = self.confirming.as_mut() {
+            if !pending.focused {
+                pending.focused = true;
+                pending.return_to = window.focused(cx);
+                self.dialog_focus.focus(window, cx);
+            }
+        } else if let Some(handle) = self.restore_focus.take() {
+            handle.focus(window, cx);
         }
         // Nothing has the keyboard: the app takes it, for the shortcuts.
         if window.focused(cx).is_none() {
@@ -2771,6 +2964,12 @@ impl Render for App {
                     Some(ShowCue {
                         id: cue.id,
                         title: cue.title(),
+                        number: cue.number.clone(),
+                        name: if cue.name.is_empty() && cue.number.is_empty() {
+                            cue.title()
+                        } else {
+                            cue.name.clone()
+                        },
                         depth: step.depth,
                         detail: cue_detail(cue, &info),
                         running: info.running.contains(&cue.id),
@@ -2787,6 +2986,7 @@ impl Render for App {
                 cues: &cues,
                 next_cue: armed.and_then(|id| self.engine.next_cue(id)),
                 last_cue: armed.and_then(|id| self.engine.last_fired_cue(id)),
+                cues_running: self.engine.cues_running(),
                 last_recalled: self.engine.last_recalled_snapshot(),
                 recall_mode: self.engine.recall_mode(),
             };
@@ -2802,10 +3002,15 @@ impl Render for App {
             &mut self.state,
             &mut f,
         ));
+        let go_back = self
+            .audio
+            .last_working()
+            .filter(|_| !self.audio.running_as_asked());
         panels.extend(windows::audio_settings_window(
             self.audio.devices(),
             self.audio.request(),
             self.audio.info(),
+            go_back,
             &mut self.state,
             &mut f,
         ));
@@ -3007,19 +3212,13 @@ impl Render for App {
         }
         panels.sort_by_key(|(depth, _)| *depth);
 
-        let confirmation = self.confirming.as_ref().map(|(question, _)| {
-            let go = self.act.clone();
-            let back = self.act.clone();
+        let confirmation = self.confirming.as_ref().map(|pending| {
+            let act = self.act.clone();
             kit::confirmation(
-                question,
-                move |_, _, cx| {
-                    go.with_app(cx, |app| {
-                        if let Some((_, action)) = app.confirming.take() {
-                            app.run(action);
-                        }
-                    })
-                },
-                move |_, _, cx| back.with_app(cx, |app| app.confirming = None),
+                &pending.question,
+                pending.focus,
+                &self.dialog_focus,
+                move |answer, _, cx| act.with_app(cx, |app| app.answer(answer)),
             )
         });
 

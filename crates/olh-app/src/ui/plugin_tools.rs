@@ -119,7 +119,7 @@ pub fn rename_window(
                 .gap(px(theme::TOUCH_GAP))
                 .child(
                     Pill::new("rename-plugin-go", "Rename")
-                        .kind(Kind::Signal)
+                        .kind(Kind::Ink)
                         .on_click(f.click_with(move |state, actions| {
                             if let Some((_, typed)) = state.renaming_plugin.take() {
                                 actions.push(Action::RenamePlugin(id, Some(typed)));
@@ -188,7 +188,7 @@ pub fn save_preset_window(
         .child(
             kit::row().child(
                 Pill::new("save-preset-go", "Save")
-                    .kind(Kind::Signal)
+                    .kind(Kind::Ink)
                     .enabled(!name.is_empty())
                     .on_click(f.click_with(move |state, actions| {
                         let typed = state.saving_preset.as_ref().map(|(_, t)| t.trim());
@@ -258,7 +258,7 @@ pub fn snapshots_window(
         .child(
             kit::row().child(
                 Pill::new("plugin-snapshot-store", "Store new")
-                    .kind(Kind::Signal)
+                    .kind(Kind::Glass)
                     .enabled(slot.loaded)
                     .tooltip("Store what it is set to now")
                     .on_click(f.click(move || Action::AddPluginSnapshot(id))),

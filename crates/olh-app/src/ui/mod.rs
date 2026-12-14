@@ -408,6 +408,12 @@ pub enum Action {
     OpenSession,
     SaveSession,
     SaveSessionAs,
+    /// Save, then (once saved) do this.
+    SaveThen(Box<Action>),
+    /// Close the window and quit, asking first about unsaved changes.
+    Quit,
+    /// Quit now, whatever there is to save.
+    QuitNow,
 
     AddChain(Shape),
     RemoveChain(ChainId),
@@ -531,8 +537,9 @@ pub enum Action {
     /// Recall the snapshot after, or before, the one recalled last.
     RecallNextSnapshot,
     RecallPreviousSnapshot,
-    /// Store what is set now in the snapshot recalled last.
-    UpdateLastSnapshot,
+    /// Store what is set now in the snapshot the Update button names: the
+    /// one selected, or else the one recalled last (⌘U).
+    UpdateChosenSnapshot,
     SetSnapshotFilter(SnapshotId, SnapshotFilter),
     SetDefaultSnapshotFilter(SnapshotFilter),
     SetSnapshotOptions(SnapshotOptions),

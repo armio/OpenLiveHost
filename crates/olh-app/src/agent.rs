@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use olh_audio::midi::{MidiInputs, MidiOutputs};
-use olh_audio::{AudioManager, StreamRequest};
+use olh_audio::{AudioManager, RestartError, StreamRequest};
 use olh_core::control::{self, AudioRequest, Command, Host, Ui, Window};
 use olh_core::session::Session;
 use olh_core::{ChainMeters, Engine, PluginDescriptor, PluginMeters, SlotId};
@@ -221,22 +221,52 @@ impl AppHost<'_> {
         Ok(())
     }
 
-    /// Restart audio as asked, and remember it for the next launch.
+    /// Restart audio as asked. Only once it runs are the settings kept for
+    /// the next launch: a device that is not there leaves audio as it was,
+    /// and one that fails to start leaves the settings that worked, with a
+    /// way back to them (see [`AudioManager::last_working`]).
     pub fn apply_audio(
         &mut self,
         engine: &mut Engine,
         request: StreamRequest,
     ) -> Result<(), String> {
-        self.settings.input_device = request.input.clone();
-        self.settings.output_device = request.output.clone();
-        self.settings.sample_rate = request.sample_rate;
-        self.settings.buffer_size = request.buffer_size;
-        self.settings.processing_threads = request.threads;
-        self.settings.save();
-        self.state.audio_draft = Default::default();
-        self.audio
-            .start(engine, request)
-            .map_err(|e| format!("Audio device: {e} — running without a device"))
+        let name = |audio: &AudioManager, id: &str| {
+            audio
+                .devices()
+                .iter()
+                .find(|d| d.id == id)
+                .map_or_else(|| id.to_string(), |d| d.name.clone())
+        };
+        match self.audio.restart(engine, request.clone()) {
+            Ok(()) => {
+                self.settings.input_device = request.input.clone();
+                self.settings.output_device = request.output.clone();
+                self.settings.sample_rate = request.sample_rate;
+                self.settings.buffer_size = request.buffer_size;
+                self.settings.processing_threads = request.threads;
+                self.settings.save();
+                self.state.audio_draft = Default::default();
+                Ok(())
+            }
+            Err(RestartError::Missing(device)) => Err(format!(
+                "Audio device: {} is not connected. Audio goes on as it was; nothing was changed",
+                name(self.audio, &device)
+            )),
+            Err(RestartError::Failed(reason)) => {
+                let back = self
+                    .audio
+                    .last_working()
+                    .and_then(|r| r.output.clone().or(r.input.clone()))
+                    .map(|id| name(self.audio, &id));
+                Err(match back {
+                    Some(back) => format!(
+                        "Audio device: {reason} — no sound is going out. The settings that \
+                         worked are kept: Audio device → Go back to {back}"
+                    ),
+                    None => format!("Audio device: {reason} — no sound is going out"),
+                })
+            }
+        }
     }
 
     fn audio_status(&self) -> Value {
@@ -599,7 +629,8 @@ pub fn command_for(action: &ui::Action) -> Option<&'static str> {
         A::SetAgentControl(_) => return None,
         A::NewSession => "new_session",
         A::OpenSession => "open_session",
-        A::SaveSession | A::SaveSessionAs => "save_session",
+        A::SaveSession | A::SaveSessionAs | A::SaveThen(_) => "save_session",
+        A::Quit | A::QuitNow => "quit",
         A::AddChain(_) => "add_chain",
         A::RemoveChain(_) => "remove_chain",
         A::RenameChain(..) => "rename_chain",
@@ -674,7 +705,7 @@ pub fn command_for(action: &ui::Action) -> Option<&'static str> {
         A::RemoveThumbnail(_) => "remove_thumbnail",
         A::OpenParams(_) => "open_params",
         A::CaptureSnapshot(_) => "capture_snapshot",
-        A::UpdateSnapshot(_) | A::UpdateLastSnapshot => "update_snapshot",
+        A::UpdateSnapshot(_) | A::UpdateChosenSnapshot => "update_snapshot",
         A::RecallSnapshot(_) => "recall_snapshot",
         A::RenameSnapshot(..) => "rename_snapshot",
         A::DeleteSnapshot(_) => "delete_snapshot",

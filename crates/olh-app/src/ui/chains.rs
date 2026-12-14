@@ -861,7 +861,7 @@ fn empty(f: &mut Frame) -> AnyElement {
                 .gap(px(theme::GAP))
                 .child(
                     Pill::new("add-stereo-chain", "Add stereo chain")
-                        .kind(Kind::Signal)
+                        .kind(Kind::Glass)
                         .min_width(170.0)
                         .on_click(f.click(|| Action::AddChain(Shape::even(2)))),
                 )
@@ -1435,8 +1435,10 @@ fn chain_menu(strip: &Strip<'_>) -> Vec<Entry> {
     entries.push(Entry::Separator);
     // Red is a light and a fill here, never a word: the ellipsis says a
     // question follows.
+    // Named, so what goes is never in doubt; the question then says what
+    // goes with it.
     entries.push(
-        item("Remove chain…")
+        item(format!("Remove {}…", chain.name))
             .action(move || Action::RemoveChain(id))
             .into(),
     );
@@ -2972,7 +2974,7 @@ mod tests {
                 "Snapshot safe",
                 "MIDI learn ›",
                 "—",
-                "Remove chain…"
+                "Remove Vox…"
             ]
         );
         // The first chain cannot go further left.

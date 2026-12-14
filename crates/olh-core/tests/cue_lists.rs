@@ -701,3 +701,52 @@ fn an_absurd_id_in_a_file_does_not_make_ids_collide() {
     assert_ne!(b, rig.chain);
     assert_ne!(a, b);
 }
+
+/// Two fades and a wait running: Stop cues stops all of them in one go,
+/// fires nothing, and leaves GO where it was.
+#[test]
+fn stop_cues_stops_two_fades_and_a_wait_without_firing_another() {
+    let mut rig = Rig::new();
+    let chain = rig.chain;
+    let other = rig.engine.add_chain("Keys", 2);
+    let first = rig.add(None, group("Song 1 · verse", GroupMode::FireAll));
+    rig.add(
+        Some(first),
+        timed(cue(output_gain(chain, -40.0)), 0.0, 10.0, 0.0),
+    );
+    rig.add(
+        Some(first),
+        timed(cue(output_gain(other, -40.0)), 0.0, 8.0, 0.0),
+    );
+    rig.add(
+        Some(first),
+        timed(cue(output_gain(chain, 6.0)), 20.0, 0.0, 0.0),
+    );
+    // The next step begins with the same words.
+    let second = rig.add(None, group("Song 1 · verse 2", GroupMode::FireAll));
+    rig.add(Some(second), cue(output_gain(chain, -3.0)));
+
+    assert!(!rig.engine.cues_running());
+    rig.engine.go().unwrap();
+    rig.wait(2.0);
+    assert!(rig.engine.cues_running());
+    let held = (
+        rig.output_gain(),
+        rig.engine.chain(other).unwrap().output_gain_db(),
+    );
+
+    rig.engine.stop_all_cues();
+    assert!(!rig.engine.cues_running());
+    rig.wait(30.0);
+    assert_eq!(
+        (
+            rig.output_gain(),
+            rig.engine.chain(other).unwrap().output_gain_db()
+        ),
+        held,
+        "both fades stopped where they were, and the wait never fired"
+    );
+    // Nothing else was fired: GO still has the second step next.
+    assert_eq!(rig.engine.last_fired_cue(rig.list), Some(first));
+    assert_eq!(rig.engine.next_cue(rig.list), Some(second));
+}

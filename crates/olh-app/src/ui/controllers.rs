@@ -924,7 +924,7 @@ fn control_column(
     let (map_id, kind) = (map.id, control.kind);
     let act = f.act.clone();
     let add = Pill::new(("control-drive", cid.0), "Drive something")
-        .kind(Kind::Signal)
+        .kind(Kind::Glass)
         .dropdown_menu(move |menu, window, cx| {
             target_menu(
                 menu,
@@ -1213,7 +1213,7 @@ fn plugin_targets(slot: SlotId) -> [(&'static str, ControlTarget); 4] {
 const SNAPSHOT_TARGETS: [(&str, ControlTarget); 3] = [
     ("Next snapshot", ControlTarget::NextSnapshot),
     ("Previous snapshot", ControlTarget::PreviousSnapshot),
-    ("Update the last recalled", ControlTarget::UpdateSnapshot),
+    ("Update last recall", ControlTarget::UpdateSnapshot),
 ];
 
 /// The cue list's and the show's actions a control can fire.

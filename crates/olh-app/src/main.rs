@@ -136,10 +136,12 @@ fn main() {
                 inactive_frame_interval: None,
                 ..Default::default()
             };
-            let opened = gpui_kit::open_window(window_options, cx, move |_window, cx| {
+            let opened = gpui_kit::open_window(window_options, cx, move |window, cx| {
                 cx.new(|cx| {
                     let mut app = app::App::new(options, cx);
                     app.start_ticking(cx);
+                    // The close button asks about unsaved changes first.
+                    app.ask_before_closing(window, cx);
                     app
                 })
             });

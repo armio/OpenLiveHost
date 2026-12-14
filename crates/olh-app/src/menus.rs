@@ -45,15 +45,14 @@ pub fn init(cx: &mut Gpui) {
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    // As closing the window does: the app closes its plugins' editors,
-    // stops the audio and keeps its settings, then quits.
+    // As closing the window does: the app asks about unsaved changes
+    // first, and only then closes its plugins' editors, stops the audio
+    // and keeps its settings, and quits.
     cx.on_action(|_: &Quit, cx| {
-        let windows = cx.windows();
-        if windows.is_empty() {
+        if cx.try_global::<Target>().is_some() && !cx.windows().is_empty() {
+            send(cx, Action::Quit);
+        } else {
             cx.quit();
-        }
-        for window in windows {
-            let _ = window.update(cx, |_, window, _| window.remove_window());
         }
     });
     cx.on_action(|_: &NewSession, cx| send(cx, Action::NewSession));

@@ -578,6 +578,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether any cue is still waiting to do something, or fading: what
+    /// Stop cues would stop.
+    pub fn cues_running(&self) -> bool {
+        !self.player.pending.is_empty() || !self.player.fades.is_empty()
+    }
+
     /// Stop everything cues are still waiting to do, and every fade where
     /// it is.
     pub fn stop_all_cues(&mut self) {
