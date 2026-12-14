@@ -558,40 +558,16 @@ impl App {
 
     /// Carry out an action, asking first if it cannot be undone.
     pub(crate) fn apply(&mut self, action: Action) {
-        let leaving = match action {
-            Action::NewSession => Some(Leaving::New),
-            Action::OpenSession => Some(Leaving::Open),
-            Action::Quit => Some(Leaving::Quit),
-            _ => None,
-        };
-        // The way on once the session may be left, with or without saving.
-        let leave = |leaving: Leaving| match leaving {
-            Leaving::New => Action::NewSession,
-            Leaving::Open => Action::OpenSession,
-            Leaving::Quit => Action::QuitNow,
-        };
-        let pending = match leaving {
-            Some(leaving) if self.engine.is_modified() => Some(Pending::new(
-                questions::unsaved_changes(self.engine.name(), leaving),
-                Action::SaveThen(Box::new(leave(leaving))),
-                Some(leave(leaving)),
-            )),
-            Some(leaving) => {
-                self.run(leave(leaving));
-                return;
-            }
-            None => self
-                .question_for(&action)
-                .map(|question| Pending::new(question, action, None)),
-        };
-        match pending {
+        let unsaved = self.engine.is_modified();
+        let name = self.engine.name().to_string();
+        match plan(action, unsaved, &name, |action| self.question_for(action)) {
+            Plan::Run(action) => self.run(action),
             // One question at a time: another one waits until this is
             // answered (the first is not replaced under the user's finger).
-            Some(_) if self.confirming.is_some() => {
+            Plan::Ask(_) if self.confirming.is_some() => {
                 self.error("Answer the question on screen first");
             }
-            Some(pending) => self.confirming = Some(pending),
-            None => {}
+            Plan::Ask(pending) => self.confirming = Some(pending),
         }
     }
 
@@ -3445,4 +3421,94 @@ fn epoch_now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// What [`App::apply`] does with an action: run it now, or ask first.
+enum Plan {
+    Run(Action),
+    Ask(Pending),
+}
+
+/// Leaving a session with unsaved changes asks whether to save; an action
+/// that destroys something asks whether to; everything else is done at
+/// once.
+fn plan(
+    action: Action,
+    unsaved: bool,
+    session: &str,
+    question_for: impl FnOnce(&Action) -> Option<Confirmation>,
+) -> Plan {
+    let leaving = match action {
+        Action::NewSession => Leaving::New,
+        Action::OpenSession => Leaving::Open,
+        Action::Quit => Leaving::Quit,
+        _ => {
+            return match question_for(&action) {
+                Some(question) => Plan::Ask(Pending::new(question, action, None)),
+                None => Plan::Run(action),
+            }
+        }
+    };
+    if !unsaved {
+        return Plan::Run(leaving_action(leaving));
+    }
+    Plan::Ask(Pending::new(
+        questions::unsaved_changes(session, leaving),
+        Action::SaveThen(Box::new(leaving_action(leaving))),
+        Some(leaving_action(leaving)),
+    ))
+}
+
+/// The way on once the session may be left, with or without saving.
+fn leaving_action(leaving: Leaving) -> Action {
+    match leaving {
+        Leaving::New => Action::NewSession,
+        Leaving::Open => Action::OpenSession,
+        Leaving::Quit => Action::QuitNow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use olh_core::ChainId;
+
+    #[test]
+    fn an_action_with_nothing_to_ask_is_done_at_once() {
+        let never = |_: &Action| None;
+        assert!(matches!(
+            plan(Action::SetTempo(128.0), true, "Show", never),
+            Plan::Run(Action::SetTempo(t)) if t == 128.0
+        ));
+        assert!(matches!(
+            plan(Action::SetMute(ChainId(1), true), false, "Show", never),
+            Plan::Run(Action::SetMute(ChainId(1), true))
+        ));
+        // Leaving with nothing unsaved leaves.
+        assert!(matches!(
+            plan(Action::Quit, false, "Show", never),
+            Plan::Run(Action::QuitNow)
+        ));
+    }
+
+    #[test]
+    fn what_cannot_be_undone_is_asked_first() {
+        let ask = |_: &Action| Some(questions::remove_plugin("Trim", "Main"));
+        match plan(Action::RemoveChain(ChainId(1)), false, "Show", ask) {
+            Plan::Ask(pending) => {
+                assert!(matches!(pending.go, Action::RemoveChain(ChainId(1))));
+                assert!(pending.alternative.is_none());
+            }
+            Plan::Run(_) => panic!("removing was not asked"),
+        }
+        match plan(Action::Quit, true, "Show", |_: &Action| None) {
+            Plan::Ask(pending) => {
+                assert!(
+                    matches!(pending.go, Action::SaveThen(ref then) if matches!(**then, Action::QuitNow))
+                );
+                assert!(matches!(pending.alternative, Some(Action::QuitNow)));
+            }
+            Plan::Run(_) => panic!("quitting with unsaved changes was not asked"),
+        }
+    }
 }
